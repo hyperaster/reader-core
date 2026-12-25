@@ -1,5 +1,5 @@
 # Stage 1: Build React + TypeScript + Tailwind SPA
-FROM node:22-slim AS web-builder
+FROM --platform=$BUILDPLATFORM node:22-alpine AS web-builder
 WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi

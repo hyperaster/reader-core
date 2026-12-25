@@ -53,16 +53,23 @@ jobs:
           set -euo pipefail
           mkdir -p /tmp/mg-data /tmp/mg-lib && chmod 777 /tmp/mg-data /tmp/mg-lib
           python3 - <<'PY'
-          import io, os, zipfile
-          from PIL import Image
+          import os, struct, zipfile, zlib
           lib = '/tmp/mg-lib'
-          # 1. CBZ manga
-          buf = io.BytesIO()
-          Image.new('RGB', (600, 900), (243, 199, 4)).save(buf, format='JPEG')
-          img_bytes = buf.getvalue()
+          # Pure stdlib valid 64x96 PNG generator (no host PIL required)
+          def make_png(w=64, h=96):
+              raw = b''.join(b'\x00' + b'\xf3\xc7\x04' * w for _ in range(h))
+              def chunk(tag, data):
+                  return struct.pack('>I', len(data)) + tag + data + struct.pack('>I', zlib.crc32(tag + data) & 0xffffffff)
+              return (
+                  b'\x89PNG\r\n\x1a\n'
+                  + chunk(b'IHDR', struct.pack('>IIBBBBB', w, h, 8, 2, 0, 0, 0))
+                  + chunk(b'IDAT', zlib.compress(raw))
+                  + chunk(b'IEND', b'')
+              )
+          img_bytes = make_png()
           with zipfile.ZipFile(os.path.join(lib, 'SmokeManga.cbz'), 'w') as zf:
-              zf.writestr('001.jpg', img_bytes)
-              zf.writestr('002.jpg', img_bytes)
+              zf.writestr('001.png', img_bytes)
+              zf.writestr('002.png', img_bytes)
           # 2. TXT ebook
           with open(os.path.join(lib, 'SmokeNovel.txt'), 'w', encoding='utf-8') as f:
               f.write('第一章 开始\n测试小说正文内容。\n\n第二章 继续\n第二章正文内容。\n')
