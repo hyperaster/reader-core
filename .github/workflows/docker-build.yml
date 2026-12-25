@@ -1,4 +1,4 @@
-name: Build and Push Manga Core
+name: Build and Push Reader Core
 
 on:
   push:
@@ -9,12 +9,12 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional release tag (e.g. v0.1.2)
+        description: Optional release tag (e.g. v0.1.3)
         required: false
-        default: v0.1.2
+        default: v0.1.3
 
 concurrency:
-  group: manga-core-docker-build
+  group: reader-core-docker-build
   cancel-in-progress: false
 
 jobs:
@@ -46,7 +46,7 @@ jobs:
         with:
           context: .
           load: true
-          tags: manga-core:smoke
+          tags: reader-core:smoke
 
       - name: Smoke test container (Auth + RBAC + CBZ/EPUB/PDF/TXT + Sources + SIGTERM)
         run: |
@@ -86,11 +86,11 @@ jobs:
                   '<spine><itemref idref="c1"/></spine></package>')
               zf.writestr('OEBPS/ch1.xhtml', '<html><body><h1>Chapter 1</h1><p>Hello EPUB</p></body></html>')
           PY
-          docker run -d --name mg-smoke -p 11050:11050 \
+          docker run -d --name rd-smoke -p 11050:11050 \
             -v /tmp/mg-data:/data \
             -v /tmp/mg-lib:/LIBRARY \
-            manga-core:smoke
-          trap 'docker logs mg-smoke || true; docker rm -f mg-smoke || true' EXIT
+            reader-core:smoke
+          trap 'docker logs rd-smoke || true; docker rm -f rd-smoke || true' EXIT
           for i in $(seq 1 25); do
             curl -fsS http://127.0.0.1:11050/api/health && break
             sleep 1
@@ -120,7 +120,7 @@ jobs:
           # 1. SPA & icons
           st, raw = req('GET', '/')
           html = raw.decode('utf-8')
-          assert st == 200 and 'MANGA HUB' in html
+          assert st == 200 and 'READER HUB' in html
           assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', html)
           assert len(assets) >= 2
           for a in assets + ['/icons/icon-dark-256.png', '/icons/icon-light-256.png', '/assets/prts-mask.png']:
@@ -130,7 +130,7 @@ jobs:
           # 2. Health & setup
           st, raw = req('GET', '/api/health')
           h = json.loads(raw)
-          assert st == 200 and h['ok'] is True and h['version'] == '0.1.2'
+          assert st == 200 and h['ok'] is True and h['version'] == '0.1.3'
           st, raw = req('GET', '/api/library/books')
           assert st == 401 and json.loads(raw)['setup_required'] is True
           st, raw = req('POST', '/api/auth/setup', {'username': 'admin', 'password': 'strongpassword123'})
@@ -173,10 +173,10 @@ jobs:
           # 5. YAML source CRUD
           st, raw = req('GET', '/api/sources/yaml-spec')
           assert st == 200 and 'base_url' in json.loads(raw)['spec']
-          print('[OK] Manga Core container smoke test passed!')
+          print('[OK] Reader Core container smoke test passed!')
           PY
-          docker stop mg-smoke
-          code=$(docker inspect -f '{{.State.ExitCode}}' mg-smoke)
+          docker stop rd-smoke
+          code=$(docker inspect -f '{{.State.ExitCode}}' rd-smoke)
           test "$code" -eq 0
 
       - name: Login to Docker Hub
@@ -192,7 +192,7 @@ jobs:
           platforms: linux/amd64,linux/arm64
           push: true
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/manga-core:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/manga-core:${{ inputs.tag || 'v0.1.2' }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.1.3' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

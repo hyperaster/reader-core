@@ -41,7 +41,7 @@ const DEFAULT_FILTERS: FilterState = {
   sort: 'updated_desc',
 };
 
-const FILTER_STORAGE_KEY = 'mghub_library_filters_v2';
+const FILTER_STORAGE_KEY = 'rdhub_library_filters_v1';
 
 function loadSavedFilters(): FilterState {
   try {

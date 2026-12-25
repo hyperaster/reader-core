@@ -84,7 +84,7 @@ class PluginSourceAdapter(SourceAdapter):
         plugin_file = (config.PLUGINS_DIR / self.id / "source.py").resolve()
         if not plugin_file.is_file():
             raise FileNotFoundError(f"插件文件不存在: {plugin_file}")
-        spec = importlib.util.spec_from_file_location(f"mghub_plugin_{self.id}", str(plugin_file))
+        spec = importlib.util.spec_from_file_location(f"rdhub_plugin_{self.id}", str(plugin_file))
         if not spec or not spec.loader:
             raise RuntimeError("无法加载 Python 插件模块")
         mod = importlib.util.module_from_spec(spec)

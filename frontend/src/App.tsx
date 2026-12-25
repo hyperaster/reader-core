@@ -35,12 +35,12 @@ function parseInitialTab(): string {
   return VALID_TABS.has(h) ? h : 'library';
 }
 
-function MangaHubApp() {
-  const { pref, theme, cycleTheme } = useTheme('mghub_theme_v1');
+function ReaderHubApp() {
+  const { pref, theme, cycleTheme } = useTheme('rdhub_theme_v1');
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.1.2');
+  const [version, setVersion] = useState('0.1.3');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -64,7 +64,7 @@ function MangaHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.1.2');
+      setVersion(res.version || '0.1.3');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -89,15 +89,15 @@ function MangaHubApp() {
   // Dynamic browser document.title synced with active tab / open book / reader
   useEffect(() => {
     if (readerSession) {
-      document.title = `${readerSession.title} · MANGA HUB`;
+      document.title = `${readerSession.title} · READER HUB`;
       return;
     }
     if (selectedBookId && selectedBookTitle) {
-      document.title = `${selectedBookTitle} · MANGA HUB`;
+      document.title = `${selectedBookTitle} · READER HUB`;
       return;
     }
     const nav = NAV_ITEMS.find(n => n.id === activeTab);
-    document.title = nav ? `${nav.cn} · MANGA HUB` : 'MANGA HUB';
+    document.title = nav ? `${nav.cn} · READER HUB` : 'READER HUB';
   }, [activeTab, selectedBookId, selectedBookTitle, readerSession]);
 
   const handleLogout = useCallback(async () => {
@@ -132,7 +132,7 @@ function MangaHubApp() {
   if (booting) {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] grid place-items-center ef-mono text-[12px]">
-        INITIALIZING MANGA HUB...
+        INITIALIZING READER HUB...
       </div>
     );
   }
@@ -158,9 +158,9 @@ function MangaHubApp() {
   return (
     <>
       <AppShell
-        brandTitle="MANGA HUB"
+        brandTitle="READER HUB"
         brandVersion={`V${version}`}
-        brandSub="UNIFIED MANGA & E-BOOK CORE"
+        brandSub="UNIFIED MANGA & DOCUMENT READER"
         brandIconLight={`/icons/icon-light-256.png?v=${version}`}
         brandIconDark={`/icons/icon-dark-256.png?v=${version}`}
         navItems={NAV_ITEMS}
@@ -275,7 +275,7 @@ export default function App() {
     <ErrorBoundary>
       <ToastProvider position="top-center">
         <DialogProvider>
-          <MangaHubApp />
+          <ReaderHubApp />
         </DialogProvider>
       </ToastProvider>
     </ErrorBoundary>

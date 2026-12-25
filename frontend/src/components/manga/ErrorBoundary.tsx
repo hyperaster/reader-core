@@ -13,7 +13,7 @@ export class ErrorBoundary extends Component<{ children: ReactNode }, State> {
   }
 
   componentDidCatch(error: Error, info: ErrorInfo) {
-    console.error('[MANGA HUB UI Error]', error, info);
+    console.error('[READER HUB UI Error]', error, info);
   }
 
   render() {

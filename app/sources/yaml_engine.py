@@ -9,7 +9,7 @@ from lxml import html as lxml_html
 from ..core import http_client
 from .base import SourceAdapter
 
-YAML_SOURCE_SPEC = """# MANGA HUB 声明式书源规范 (YAML v1)
+YAML_SOURCE_SPEC = """# READER HUB 声明式书源规范 (YAML v1)
 # 纯扩展规则格式，不含任何内置第三方站点。
 id: my-source-id
 name: 示例书源

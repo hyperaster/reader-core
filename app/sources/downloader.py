@@ -33,7 +33,7 @@ def _build_comic_info_xml(book_title: str, chapter_title: str, author: str, page
         f"  <Title>{esc(chapter_title)}</Title>\n"
         f"  <Writer>{esc(author)}</Writer>\n"
         f"  <PageCount>{page_count}</PageCount>\n"
-        "  <Notes>Archived by MANGA HUB</Notes>\n"
+        "  <Notes>Archived by READER HUB</Notes>\n"
         "</ComicInfo>\n"
     )
 
@@ -105,7 +105,7 @@ def _process_job(job_id: int) -> None:
                 (len(pages), str(out_cbz), int(time.time()), job_id),
             )
         notify.send_ntfy(
-            "[MANGA HUB] 章节归档完成",
+            "[READER HUB] 章节归档完成",
             f"作品：{job['book_title']}\n章节：{job['chapter_title']} ({len(pages)}P)\n状态：已归档为 CBZ 并入库",
         )
     except Exception as exc:

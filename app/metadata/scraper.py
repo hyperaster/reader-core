@@ -194,7 +194,7 @@ def search_bangumi(query: str, limit: int = 6, use_proxy: bool = False) -> list[
             method="POST",
             headers={
                 "Content-Type": "application/json",
-                "User-Agent": "MangaHub/0.1.2 (https://github.com/hyperaster/manga-core)",
+                "User-Agent": "ReaderHub/0.1.3 (https://github.com/hyperaster/reader-core)",
             },
             body=payload,
             timeout=7.0,
@@ -219,7 +219,7 @@ def fetch_bangumi_detail(subject_id: str, use_proxy: bool = False) -> dict[str, 
     try:
         st, data, _ = http_client.fetch_json(
             url,
-            headers={"User-Agent": "MangaHub/0.1.2 (https://github.com/hyperaster/manga-core)"},
+            headers={"User-Agent": "ReaderHub/0.1.3 (https://github.com/hyperaster/reader-core)"},
             timeout=7.0,
             use_proxy=use_proxy,
         )

@@ -19,7 +19,7 @@ mimetypes.add_type("text/css", ".css")
 _MAX_BODY_BYTES = 64 * 1024 * 1024
 
 
-class MangaHubHandler(BaseHTTPRequestHandler):
+class ReaderHubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
 
     def log_message(self, format: str, *args: object) -> None:
@@ -130,7 +130,7 @@ class MangaHubHandler(BaseHTTPRequestHandler):
         self._dispatch("DELETE")
 
 
-class MangaHubServer(ThreadingHTTPServer):
+class ReaderHubServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     block_on_close = False
@@ -141,7 +141,7 @@ def main() -> None:
     downloader.ensure_worker()
     scheduler.start()
 
-    server = MangaHubServer((config.HOST, config.PORT), MangaHubHandler)
+    server = ReaderHubServer((config.HOST, config.PORT), ReaderHubHandler)
     shutdown_called = threading.Event()
 
     def _graceful(signum: int, _frame: object) -> None:

@@ -5,7 +5,7 @@ from .. import db
 from . import http_client
 
 
-def _encode_header(text: str, fallback: str = "[MANGA HUB]") -> str:
+def _encode_header(text: str, fallback: str = "[READER HUB]") -> str:
     clean = (text or "").strip() or fallback
     try:
         clean.encode("ascii")
@@ -24,7 +24,7 @@ def send_ntfy(title: str, message: str, tags: str = "books", priority: str = "de
     if not base or not topic:
         return False, "ntfy_url or ntfy_topic missing"
     url = f"{base}/{topic}"
-    prefixed = title if title.startswith("[") else f"[MANGA HUB] {title}"
+    prefixed = title if title.startswith("[") else f"[READER HUB] {title}"
     hdrs: dict[str, str] = {
         "Title": _encode_header(prefixed),
         "Tags": tags,
@@ -60,7 +60,7 @@ def test_ntfy(override: dict[str, Any] | None = None) -> tuple[bool, str]:
         return False, "请先填写 NTFY 服务地址与 Topic"
     url = f"{base}/{topic}"
     hdrs: dict[str, str] = {
-        "Title": _encode_header("[MANGA HUB] 通知通道测试"),
+        "Title": _encode_header("[READER HUB] 通知通道测试"),
         "Tags": "white_check_mark",
         "Content-Type": "text/plain; charset=utf-8",
     }

@@ -59,7 +59,7 @@ def check_cloud_shelf_updates(user_id: int | None = None) -> dict[str, Any]:
 
     if updated_titles:
         notify.send_ntfy(
-            "[MANGA HUB] 云端追更提醒",
+            "[READER HUB] 云端追更提醒",
             "\n".join(f"{i + 1}. {t}" for i, t in enumerate(updated_titles[:10])),
         )
     return {"checked": checked, "updated": len(updated_titles), "details": updated_titles, "errors": errors}
@@ -96,7 +96,7 @@ def start() -> None:
     if _thread and _thread.is_alive():
         return
     _stop_event.clear()
-    _thread = threading.Thread(target=_loop, daemon=True, name="mghub-scheduler")
+    _thread = threading.Thread(target=_loop, daemon=True, name="rdhub-scheduler")
     _thread.start()
 
 

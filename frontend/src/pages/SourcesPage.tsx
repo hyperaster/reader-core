@@ -360,7 +360,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 NO EXTENSIONS // 尚未安装任何云端扩展书源
               </div>
               <div className="text-[13px] text-[var(--text-2)] max-w-[540px]">
-                MANGA HUB 不预置任何第三方漫画站点。可点击右上角上传 `.ZIP` 插件包，或在上方添加扩展源仓库与 YAML 规则。
+                READER HUB 不预置任何第三方漫画站点。可点击右上角上传 `.ZIP` 插件包，或在上方添加扩展源仓库与 YAML 规则。
               </div>
               {isAdmin && (
                 <div className="flex gap-2 flex-wrap justify-center mt-1">

@@ -78,7 +78,7 @@ def generate_placeholder_cover(key: str, title: str, badge: str) -> str:
         draw.rectangle([204, 184, 270, 212], fill=(42, 46, 56))
         draw.rectangle([204, 226, 270, 254], fill=(42, 46, 56))
         draw.rectangle([204, 268, 270, 304], fill=(42, 46, 56))
-        safe = "".join(ch if ord(ch) < 128 else " " for ch in (title or "")).strip()[:28] or "MANGA HUB ARCHIVE"
+        safe = "".join(ch if ord(ch) < 128 else " " for ch in (title or "")).strip()[:28] or "READER HUB ARCHIVE"
         draw.rectangle([24, 460, 336, 510], fill=(32, 35, 42), outline=(64, 68, 78), width=1)
         draw.text((36, 478), safe, fill=(224, 228, 235))
         tmp = dst.parent / f".tmp_{key}_{threading.get_ident()}.webp"

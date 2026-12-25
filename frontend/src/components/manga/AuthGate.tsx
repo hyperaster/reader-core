@@ -53,10 +53,10 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
       <div className="ef-bg-grid" aria-hidden="true" />
       <div className="relative z-[1] w-full max-w-[430px] bg-[var(--surface)] border border-[var(--border-strong)] border-t-4 border-t-[var(--accent-ui)] shadow-[var(--card-shadow)]">
         <div className="px-5 py-4 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] flex items-center gap-3.5">
-          <img src={iconSrc} alt="MANGA HUB" className="w-[46px] h-[46px] border border-white/20 shrink-0" />
+          <img src={iconSrc} alt="READER HUB" className="w-[46px] h-[46px] border border-white/20 shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
-              <span className="font-extrabold text-[15px] tracking-[0.06em]">MANGA HUB</span>
+              <span className="font-extrabold text-[15px] tracking-[0.06em]">READER HUB</span>
               <span className="ef-mono text-[10.5px] px-1.5 py-[1px] bg-[#f3c704] text-[#181a1f] font-extrabold">
                 V{version}
               </span>
@@ -71,7 +71,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
           <div className="text-[12.5px] text-[var(--text-2)] leading-relaxed">
             {setupRequired
               ? '首次启动需创建管理员账号，创建后可配置本地漫画与文书书库，并支持添加多用户读者账号。'
-              : '请输入账号密码登录 MANGA HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
+              : '请输入账号密码登录 READER HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
           </div>
           <Field
             label="ACCOUNT // 账号名"

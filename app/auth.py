@@ -9,7 +9,7 @@ from typing import Any
 
 from . import db
 
-COOKIE_NAME = "mghub_session"
+COOKIE_NAME = "rdhub_session"
 TOKEN_TTL_SEC = 30 * 86400
 PBKDF2_ITERS = 210_000
 

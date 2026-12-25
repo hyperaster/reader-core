@@ -997,13 +997,13 @@ export function SettingsPage({
             <Button variant="outline" disabled={editSaving} onClick={() => setEditTarget(null)}>
               取消
             </Button>
-            <Button variant="accent" disabled={editSaving} type="submit" form="mghub-admin-user-edit">
+            <Button variant="accent" disabled={editSaving} type="submit" form="rdhub-admin-user-edit">
               {editSaving ? '保存中...' : '保存'}
             </Button>
           </>
         }
       >
-        <form id="mghub-admin-user-edit" onSubmit={handleAdminUserEdit} className="flex flex-col gap-3">
+        <form id="rdhub-admin-user-edit" onSubmit={handleAdminUserEdit} className="flex flex-col gap-3">
           {editTarget && (
             <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
               TARGET // {editTarget.target.username}
