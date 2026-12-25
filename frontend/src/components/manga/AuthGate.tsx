@@ -1,0 +1,115 @@
+import { useState, type FormEvent } from 'react';
+import { api, type User } from '../../api/client';
+import { Button, Field } from '../endfield';
+import type { ThemeMode } from '../../hooks/useTheme';
+
+interface AuthGateProps {
+  setupRequired: boolean;
+  version: string;
+  theme: ThemeMode;
+  onSuccess: (user: User) => void;
+}
+
+export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateProps) {
+  const [username, setUsername] = useState(setupRequired ? 'admin' : '');
+  const [password, setPassword] = useState('');
+  const [confirmPw, setConfirmPw] = useState('');
+  const [err, setErr] = useState('');
+  const [loading, setLoading] = useState(false);
+
+  const iconSrc = theme === 'light' ? '/icons/icon-light-256.png?v=0.1.0' : '/icons/icon-dark-256.png?v=0.1.0';
+
+  const submit = async (e: FormEvent) => {
+    e.preventDefault();
+    setErr('');
+    if (!username.trim()) {
+      setErr('请输入账号名');
+      return;
+    }
+    if (password.length < 6) {
+      setErr('密码至少需要 6 位');
+      return;
+    }
+    if (setupRequired && password !== confirmPw) {
+      setErr('两次输入的密码不一致');
+      return;
+    }
+    setLoading(true);
+    try {
+      const res = setupRequired
+        ? await api.setup(username.trim(), password)
+        : await api.login(username.trim(), password);
+      onSuccess(res.user);
+    } catch (e2) {
+      setErr(e2 instanceof Error ? e2.message : String(e2));
+    } finally {
+      setLoading(false);
+    }
+  };
+
+  return (
+    <div className="min-h-screen w-full bg-[var(--bg)] text-[var(--text)] relative grid place-items-center p-4">
+      <div className="ef-bg-grid" aria-hidden="true" />
+      <div className="relative z-[1] w-full max-w-[430px] bg-[var(--surface)] border border-[var(--border-strong)] border-t-4 border-t-[var(--accent-ui)] shadow-[var(--card-shadow)]">
+        <div className="px-5 py-4 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] flex items-center gap-3">
+          <img src={iconSrc} alt="MANGA HUB" className="w-10 h-10 border border-white/20 shrink-0" />
+          <div className="min-w-0">
+            <div className="flex items-center gap-2">
+              <span className="font-extrabold text-[15px] tracking-[0.06em]">MANGA HUB</span>
+              <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[#f3c704] text-[#181a1f] font-extrabold">
+                V{version}
+              </span>
+            </div>
+            <div className="ef-mono text-[10px] tracking-[0.1em] opacity-75">
+              {setupRequired ? 'INITIALIZE ADMIN // 首次管理员初始化' : 'ACCESS TERMINAL // 统一书库身份校验'}
+            </div>
+          </div>
+        </div>
+
+        <form onSubmit={submit} className="p-5 flex flex-col gap-3.5">
+          <div className="text-[12.5px] text-[var(--text-2)] leading-relaxed">
+            {setupRequired
+              ? '首次启动需创建管理员账号，创建后可扫描本地漫画/电子书总书库，并支持创建多用户普通读者账号。'
+              : '请输入账号密码登录 MANGA HUB，所有书架与阅读进度按用户独立隔离保存。'}
+          </div>
+          <Field
+            label="账号名"
+            value={username}
+            onChange={e => setUsername(e.target.value)}
+            autoComplete="username"
+            autoFocus
+            required
+          />
+          <Field
+            label="密码（至少 6 位）"
+            passwordToggle
+            value={password}
+            onChange={e => setPassword(e.target.value)}
+            autoComplete={setupRequired ? 'new-password' : 'current-password'}
+            minLength={6}
+            required
+          />
+          {setupRequired && (
+            <Field
+              label="确认密码"
+              passwordToggle
+              value={confirmPw}
+              onChange={e => setConfirmPw(e.target.value)}
+              autoComplete="new-password"
+              minLength={6}
+              required
+            />
+          )}
+          {err && (
+            <div className="px-3 py-2 bg-[var(--danger-bg)] border border-[var(--danger)] text-[var(--danger)] text-[12px] font-bold">
+              {err}
+            </div>
+          )}
+          <Button type="submit" variant="accent" disabled={loading} className="w-full mt-1">
+            {loading ? '提交中...' : setupRequired ? '创建管理员并进入书库' : '登录系统'}
+          </Button>
+        </form>
+      </div>
+    </div>
+  );
+}

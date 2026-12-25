@@ -1,0 +1,100 @@
+import importlib.util
+import io
+import json
+import os
+import re
+import shutil
+import zipfile
+from pathlib import Path
+from typing import Any
+
+from .. import config
+from .base import SourceAdapter
+
+_ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+
+
+def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
+    config.ensure_dirs()
+    with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
+        names = zf.namelist()
+        manifest_member = next((n for n in names if os.path.basename(n) == "manifest.json"), "")
+        if not manifest_member:
+            raise ValueError("插件压缩包缺少 manifest.json")
+        manifest = json.loads(zf.read(manifest_member).decode("utf-8"))
+        pid = str(manifest.get("id") or "").strip().lower()
+        name = str(manifest.get("name") or pid).strip()
+        if not _ID_RE.match(pid):
+            raise ValueError("manifest.json 中的 id 必须为 2~49 位小写字母/数字/连字符")
+
+        root_prefix = os.path.dirname(manifest_member)
+        target = (config.PLUGINS_DIR / pid).resolve()
+        if os.path.commonpath([str(config.PLUGINS_DIR.resolve()), str(target)]) != str(config.PLUGINS_DIR.resolve()):
+            raise PermissionError("非法插件目录")
+        shutil.rmtree(target, ignore_errors=True)
+        target.mkdir(parents=True, exist_ok=True)
+
+        for member in names:
+            if member.endswith("/") or "__MACOSX" in member:
+                continue
+            rel = member[len(root_prefix):].lstrip("/") if root_prefix and member.startswith(root_prefix) else member
+            if not rel or rel.startswith("/") or ".." in Path(rel).parts:
+                continue
+            dst = (target / rel).resolve()
+            if os.path.commonpath([str(target), str(dst)]) != str(target):
+                continue
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_bytes(zf.read(member))
+
+        if not (target / "source.py").is_file():
+            shutil.rmtree(target, ignore_errors=True)
+            raise ValueError("插件压缩包缺少 source.py 入口文件")
+
+        return {
+            "id": pid,
+            "name": name,
+            "version": str(manifest.get("version") or "1.0.0"),
+            "base_url": str(manifest.get("base_url") or ""),
+            "lang": str(manifest.get("lang") or "zh"),
+            "nsfw": bool(manifest.get("nsfw", False)),
+        }
+
+
+class PluginSourceAdapter(SourceAdapter):
+    def __init__(self, row: dict[str, Any]):
+        super().__init__(row)
+        plugin_file = (config.PLUGINS_DIR / self.id / "source.py").resolve()
+        if not plugin_file.is_file():
+            raise FileNotFoundError(f"插件文件不存在: {plugin_file}")
+        spec = importlib.util.spec_from_file_location(f"mghub_plugin_{self.id}", str(plugin_file))
+        if not spec or not spec.loader:
+            raise RuntimeError("无法加载 Python 插件模块")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        cls = getattr(mod, "Source", None)
+        if cls is None:
+            raise RuntimeError("插件 source.py 必须导出 Source 类")
+        self._impl = cls(row)
+
+    def image_headers(self) -> dict[str, str]:
+        if hasattr(self._impl, "image_headers"):
+            return dict(self._impl.image_headers())
+        return super().image_headers()
+
+    def popular(self, page: int = 1) -> list[dict[str, Any]]:
+        return list(self._impl.popular(page=page))
+
+    def latest(self, page: int = 1) -> list[dict[str, Any]]:
+        return list(self._impl.latest(page=page)) if hasattr(self._impl, "latest") else self.popular(page=page)
+
+    def search(self, query: str, page: int = 1) -> list[dict[str, Any]]:
+        return list(self._impl.search(query=query, page=page))
+
+    def detail(self, remote_id: str) -> dict[str, Any]:
+        return dict(self._impl.detail(remote_id))
+
+    def chapters(self, remote_id: str) -> list[dict[str, Any]]:
+        return list(self._impl.chapters(remote_id))
+
+    def pages(self, remote_chapter_id: str) -> list[str]:
+        return list(self._impl.pages(remote_chapter_id))

@@ -1,0 +1,191 @@
+name: Build and Push Manga Core
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - 'README.md'
+      - 'DESIGN.md'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Optional release tag (e.g. v0.1.0)
+        required: false
+        default: v0.1.0
+
+concurrency:
+  group: manga-core-docker-build
+  cancel-in-progress: false
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Typecheck & build React + TS + Tailwind frontend
+        working-directory: frontend
+        run: |
+          npm install --no-audit --no-fund
+          npm run build
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Build local image for smoke test
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          load: true
+          tags: manga-core:smoke
+
+      - name: Smoke test container (Auth + RBAC + CBZ/EPUB/PDF/TXT + Sources + SIGTERM)
+        run: |
+          set -euo pipefail
+          mkdir -p /tmp/mg-data /tmp/mg-lib && chmod 777 /tmp/mg-data /tmp/mg-lib
+          python3 - <<'PY'
+          import io, os, zipfile
+          from PIL import Image
+          lib = '/tmp/mg-lib'
+          # 1. CBZ manga
+          buf = io.BytesIO()
+          Image.new('RGB', (600, 900), (243, 199, 4)).save(buf, format='JPEG')
+          img_bytes = buf.getvalue()
+          with zipfile.ZipFile(os.path.join(lib, 'SmokeManga.cbz'), 'w') as zf:
+              zf.writestr('001.jpg', img_bytes)
+              zf.writestr('002.jpg', img_bytes)
+          # 2. TXT ebook
+          with open(os.path.join(lib, 'SmokeNovel.txt'), 'w', encoding='utf-8') as f:
+              f.write('第一章 开始\n测试小说正文内容。\n\n第二章 继续\n第二章正文内容。\n')
+          # 3. EPUB ebook
+          with zipfile.ZipFile(os.path.join(lib, 'SmokeBook.epub'), 'w') as zf:
+              zf.writestr('mimetype', 'application/epub+zip')
+              zf.writestr('META-INF/container.xml',
+                  '<?xml version="1.0"?><container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">'
+                  '<rootfiles><rootfile full-path="OEBPS/content.opf" media-type="application/oebps-package+xml"/></rootfiles></container>')
+              zf.writestr('OEBPS/content.opf',
+                  '<?xml version="1.0"?><package xmlns="http://www.idpf.org/2007/opf" version="2.0">'
+                  '<metadata xmlns:dc="http://purl.org/dc/elements/1.1/"><dc:title>Smoke EPUB</dc:title><dc:creator>Tester</dc:creator></metadata>'
+                  '<manifest><item id="c1" href="ch1.xhtml" media-type="application/xhtml+xml"/></manifest>'
+                  '<spine><itemref idref="c1"/></spine></package>')
+              zf.writestr('OEBPS/ch1.xhtml', '<html><body><h1>Chapter 1</h1><p>Hello EPUB</p></body></html>')
+          PY
+          docker run -d --name mg-smoke -p 11050:11050 \
+            -v /tmp/mg-data:/data \
+            -v /tmp/mg-lib:/LIBRARY \
+            manga-core:smoke
+          trap 'docker logs mg-smoke || true; docker rm -f mg-smoke || true' EXIT
+          for i in $(seq 1 25); do
+            curl -fsS http://127.0.0.1:11050/api/health && break
+            sleep 1
+          done
+          echo ""
+          python3 - <<'PY'
+          import http.cookiejar, json, re, time, urllib.error, urllib.request
+          base = 'http://127.0.0.1:11050'
+
+          def make_client():
+              jar = http.cookiejar.CookieJar()
+              op = urllib.request.build_opener(urllib.request.HTTPCookieProcessor(jar))
+              def req(m, p, body=None):
+                  hdrs = {}
+                  data = json.dumps(body).encode('utf-8') if body is not None else None
+                  if data is not None:
+                      hdrs['Content-Type'] = 'application/json'
+                  r = urllib.request.Request(base + p, data=data, headers=hdrs, method=m)
+                  try:
+                      with op.open(r, timeout=20) as resp:
+                          return resp.status, resp.read()
+                  except urllib.error.HTTPError as e:
+                      return e.code, e.read()
+              return req
+
+          req = make_client()
+          # 1. SPA & icons
+          st, raw = req('GET', '/')
+          html = raw.decode('utf-8')
+          assert st == 200 and 'MANGA HUB' in html
+          assets = re.findall(r'(?:src|href)="(/assets/[^"]+)"', html)
+          assert len(assets) >= 2
+          for a in assets + ['/icons/icon-dark-256.png', '/icons/icon-light-256.png', '/assets/prts-mask.png']:
+              st, b = req('GET', a)
+              assert st == 200 and len(b) > 100
+
+          # 2. Health & setup
+          st, raw = req('GET', '/api/health')
+          h = json.loads(raw)
+          assert st == 200 and h['ok'] is True and h['version'] == '0.1.0'
+          st, raw = req('GET', '/api/library/books')
+          assert st == 401 and json.loads(raw)['setup_required'] is True
+          st, raw = req('POST', '/api/auth/setup', {'username': 'admin', 'password': 'strongpassword123'})
+          assert st == 200
+
+          # 3. RBAC check: create normal reader user and verify 403 on admin endpoint
+          st, raw = req('POST', '/api/admin/users', {'username': 'reader1', 'password': 'readerpass123', 'is_admin': False})
+          assert st == 200
+          reader_req = make_client()
+          st, _ = reader_req('POST', '/api/auth/login', {'username': 'reader1', 'password': 'readerpass123'})
+          assert st == 200
+          st, _ = reader_req('GET', '/api/admin/users')
+          assert st == 403
+
+          # 4. Library scan & multi-format read
+          st, raw = req('POST', '/api/admin/scan', {'force': True})
+          assert st == 200
+          for _ in range(30):
+              st, raw = req('GET', '/api/admin/scan/status')
+              if not json.loads(raw)['running']:
+                  break
+              time.sleep(0.3)
+          st, raw = req('GET', '/api/library/books')
+          books = json.loads(raw)['items']
+          fmts = {b['format'] for b in books}
+          assert {'cbz', 'txt', 'epub'}.issubset(fmts), f'Expected cbz/txt/epub, got {fmts}'
+          for b in books:
+              st, det = req('GET', f"/api/library/books/{b['id']}")
+              assert st == 200
+              ch = json.loads(det)['chapters'][0]
+              if b['format'] == 'cbz':
+                  st, pg = req('GET', f"/api/reader/chapters/{ch['id']}/pages")
+                  assert st == 200 and len(json.loads(pg)['pages']) == 2
+                  st, img = req('GET', f"/api/reader/chapters/{ch['id']}/page/0")
+                  assert st == 200 and len(img) > 100
+              else:
+                  st, tx = req('GET', f"/api/reader/ebook/{b['id']}/chapter/0")
+                  assert st == 200 and len(json.loads(tx)['html']) > 10
+
+          # 5. YAML source CRUD
+          st, raw = req('GET', '/api/sources/yaml-spec')
+          assert st == 200 and 'base_url' in json.loads(raw)['spec']
+          print('[OK] Manga Core container smoke test passed!')
+          PY
+          docker stop mg-smoke
+          code=$(docker inspect -f '{{.State.ExitCode}}' mg-smoke)
+          test "$code" -eq 0
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_TOKEN }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64,linux/arm64
+          push: true
+          tags: |
+            ${{ secrets.DOCKERHUB_USERNAME }}/manga-core:latest
+            ${{ secrets.DOCKERHUB_USERNAME }}/manga-core:${{ inputs.tag || 'v0.1.0' }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max

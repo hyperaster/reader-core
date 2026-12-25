@@ -1,0 +1,151 @@
+import mimetypes
+import os
+import signal
+import sys
+import threading
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+from . import APP_NAME, APP_VERSION, config, db
+from .api.router import handle_api
+from .core import scheduler
+from .sources import downloader
+
+mimetypes.add_type("image/webp", ".webp")
+mimetypes.add_type("application/javascript", ".js")
+mimetypes.add_type("text/css", ".css")
+
+
+class MangaHubHandler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format: str, *args: object) -> None:
+        return
+
+    def _read_body(self) -> bytes:
+        clen = int(self.headers.get("Content-Length") or "0")
+        if clen <= 0:
+            return b""
+        if clen > 64 * 1024 * 1024:
+            return b""
+        return self.rfile.read(clen)
+
+    def _send_bytes(
+        self,
+        status: int,
+        data: bytes,
+        content_type: str,
+        extra_headers: dict[str, str] | None = None,
+        head_only: bool = False,
+    ) -> None:
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("X-Content-Type-Options", "nosniff")
+        if extra_headers:
+            for k, v in extra_headers.items():
+                self.send_header(k, v)
+        self.end_headers()
+        if not head_only and data:
+            try:
+                self.wfile.write(data)
+            except BrokenPipeError:
+                pass
+
+    def _serve_static(self, raw_path: str, head_only: bool = False) -> None:
+        parsed = urlparse(raw_path)
+        rel = unquote(parsed.path).lstrip("/")
+        web_root = config.WEB_DIR.resolve()
+        if not web_root.exists():
+            self._send_bytes(503, b"Frontend bundle not built", "text/plain; charset=utf-8", head_only=head_only)
+            return
+
+        target = (web_root / (rel or "index.html")).resolve()
+        if os.path.commonpath([str(web_root), str(target)]) != str(web_root):
+            self._send_bytes(403, b"Forbidden", "text/plain; charset=utf-8", head_only=head_only)
+            return
+
+        if not target.is_file():
+            # SPA fallback for non-asset routes
+            if rel.startswith(("assets/", "icons/")):
+                self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
+                return
+            target = web_root / "index.html"
+            if not target.is_file():
+                self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
+                return
+
+        mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
+        if mime.startswith("text/") or mime == "application/javascript":
+            mime += "; charset=utf-8"
+        cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache"
+        self._send_bytes(200, target.read_bytes(), mime, {"Cache-Control": cache}, head_only=head_only)
+
+    def _dispatch(self, method: str) -> None:
+        try:
+            if self.path.startswith("/api/") or self.path == "/api":
+                hdrs = {k.lower(): v for k, v in self.headers.items()}
+                body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else b""
+                resp = handle_api(method, self.path, hdrs, body)
+                self._send_bytes(resp.status, resp.body, resp.content_type, resp.headers, head_only=(method == "HEAD"))
+                return
+            if method in ("GET", "HEAD"):
+                self._serve_static(self.path, head_only=(method == "HEAD"))
+                return
+            self._send_bytes(405, b"Method Not Allowed", "text/plain; charset=utf-8")
+        finally:
+            db.close_thread_conn()
+
+    def do_GET(self) -> None:
+        self._dispatch("GET")
+
+    def do_HEAD(self) -> None:
+        self._dispatch("HEAD")
+
+    def do_POST(self) -> None:
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:
+        self._dispatch("PUT")
+
+    def do_DELETE(self) -> None:
+        self._dispatch("DELETE")
+
+
+class MangaHubServer(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+    block_on_close = False
+
+
+def main() -> None:
+    db.init_db()
+    downloader.ensure_worker()
+    scheduler.start()
+
+    server = MangaHubServer((config.HOST, config.PORT), MangaHubHandler)
+    shutdown_called = threading.Event()
+
+    def _graceful(signum: int, _frame: object) -> None:
+        if shutdown_called.is_set():
+            return
+        shutdown_called.set()
+        print(f"[{APP_NAME}] Received signal {signum}, shutting down cleanly...", flush=True)
+        scheduler.stop()
+        threading.Thread(target=server.shutdown, daemon=True).start()
+
+    signal.signal(signal.SIGTERM, _graceful)
+    signal.signal(signal.SIGINT, _graceful)
+
+    print(f"[{APP_NAME} v{APP_VERSION}] Listening on http://{config.HOST}:{config.PORT}", flush=True)
+    try:
+        server.serve_forever(poll_interval=0.5)
+    finally:
+        scheduler.stop()
+        server.server_close()
+    sys.exit(0)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,310 @@
+import json
+import sqlite3
+import threading
+import time
+from contextlib import contextmanager
+from typing import Any, Iterator
+
+from . import config
+
+DEFAULT_SETTINGS: dict[str, Any] = {
+    "library_root": str(config.LIBRARY_DIR),
+    "scan_depth": 4,
+    "auto_scan_hours": 6,
+    "browse_layout": "pagination",
+    "page_size": 30,
+    "default_reader_mode": "webtoon",
+    "webp_transcode": True,
+    "thumb_cache_max_mb": 512,
+    "extract_cache_max_mb": 1024,
+    "proxy_enabled": False,
+    "proxy_url": "",
+    "ntfy_enabled": False,
+    "ntfy_url": "",
+    "ntfy_topic": "",
+    "ntfy_token": "",
+    "cloud_poll_hours": 4,
+    "download_dir": "",
+    "show_r18_default": True,
+}
+
+_local = threading.local()
+_write_lock = threading.RLock()
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(str(config.DB_PATH), timeout=30.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL")
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute("PRAGMA foreign_keys=ON")
+    conn.execute("PRAGMA busy_timeout=15000")
+    return conn
+
+
+def get_conn() -> sqlite3.Connection:
+    conn = getattr(_local, "conn", None)
+    if conn is None:
+        conn = _connect()
+        _local.conn = conn
+    return conn
+
+
+def close_thread_conn() -> None:
+    conn = getattr(_local, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+        _local.conn = None
+
+
+@contextmanager
+def write_tx() -> Iterator[sqlite3.Connection]:
+    with _write_lock:
+        conn = get_conn()
+        try:
+            yield conn
+            conn.commit()
+        except Exception:
+            conn.rollback()
+            raise
+
+
+def init_db() -> None:
+    config.ensure_dirs()
+    with write_tx() as conn:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS users (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                password_hash TEXT NOT NULL,
+                is_admin INTEGER NOT NULL DEFAULT 0,
+                token_version INTEGER NOT NULL DEFAULT 1,
+                prefs_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value_json TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS books (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                kind TEXT NOT NULL DEFAULT 'manga',
+                format TEXT NOT NULL DEFAULT 'dir',
+                title TEXT NOT NULL,
+                original_title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                description TEXT NOT NULL DEFAULT '',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                rating_age TEXT NOT NULL DEFAULT 'all',
+                region TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'ongoing',
+                root_path TEXT UNIQUE NOT NULL,
+                dir_mtime REAL NOT NULL DEFAULT 0,
+                cover_path TEXT NOT NULL DEFAULT '',
+                cover_hash TEXT NOT NULL DEFAULT '',
+                chapter_count INTEGER NOT NULL DEFAULT 0,
+                page_count INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                manual_override INTEGER NOT NULL DEFAULT 0,
+                source_type TEXT NOT NULL DEFAULT 'local',
+                source_id TEXT NOT NULL DEFAULT '',
+                remote_id TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_books_kind ON books(kind);
+            CREATE INDEX IF NOT EXISTS idx_books_format ON books(format);
+            CREATE INDEX IF NOT EXISTS idx_books_updated ON books(updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS chapters (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                title TEXT NOT NULL,
+                chapter_num REAL NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                file_path TEXT NOT NULL,
+                format TEXT NOT NULL DEFAULT 'dir',
+                page_count INTEGER NOT NULL DEFAULT 0,
+                size_bytes INTEGER NOT NULL DEFAULT 0,
+                mtime REAL NOT NULL DEFAULT 0,
+                is_solid INTEGER NOT NULL DEFAULT 0,
+                remote_id TEXT NOT NULL DEFAULT '',
+                is_downloaded INTEGER NOT NULL DEFAULT 1,
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_chapters_book ON chapters(book_id, sort_order);
+
+            CREATE TABLE IF NOT EXISTS user_progress (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                chapter_id INTEGER NOT NULL DEFAULT 0,
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                chapter_title TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                scroll_pct REAL NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'reading',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, book_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON user_progress(user_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS shelves (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE(user_id, name)
+            );
+
+            CREATE TABLE IF NOT EXISTS shelf_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                shelf_id INTEGER NOT NULL REFERENCES shelves(id) ON DELETE CASCADE,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                item_type TEXT NOT NULL DEFAULT 'local',
+                book_id INTEGER REFERENCES books(id) ON DELETE CASCADE,
+                cloud_source_id TEXT NOT NULL DEFAULT '',
+                cloud_remote_id TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                author TEXT NOT NULL DEFAULT '',
+                cover_url TEXT NOT NULL DEFAULT '',
+                track_updates INTEGER NOT NULL DEFAULT 0,
+                latest_chapter TEXT NOT NULL DEFAULT '',
+                known_chapter_count INTEGER NOT NULL DEFAULT 0,
+                unread_count INTEGER NOT NULL DEFAULT 0,
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                added_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_user ON shelf_items(user_id, shelf_id);
+
+            CREATE TABLE IF NOT EXISTS sources (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                adapter_type TEXT NOT NULL DEFAULT 'yaml',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                base_url TEXT NOT NULL DEFAULT '',
+                lang TEXT NOT NULL DEFAULT 'zh',
+                nsfw INTEGER NOT NULL DEFAULT 0,
+                yaml_content TEXT NOT NULL DEFAULT '',
+                config_json TEXT NOT NULL DEFAULT '{}',
+                use_proxy INTEGER NOT NULL DEFAULT 0,
+                repo_url TEXT NOT NULL DEFAULT '',
+                version TEXT NOT NULL DEFAULT '1.0.0',
+                last_status TEXT NOT NULL DEFAULT 'unknown',
+                last_error TEXT NOT NULL DEFAULT '',
+                last_latency_ms INTEGER NOT NULL DEFAULT 0,
+                last_checked_at INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS source_repos (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                url TEXT UNIQUE NOT NULL,
+                item_count INTEGER NOT NULL DEFAULT 0,
+                last_synced_at INTEGER NOT NULL DEFAULT 0,
+                last_error TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS download_jobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                remote_book_id TEXT NOT NULL,
+                remote_chapter_id TEXT NOT NULL,
+                book_title TEXT NOT NULL,
+                chapter_title TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'queued',
+                progress INTEGER NOT NULL DEFAULT 0,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                output_path TEXT NOT NULL DEFAULT '',
+                error_msg TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_dl_jobs_updated ON download_jobs(updated_at DESC);
+            """
+        )
+
+        # Ensure default settings rows exist
+        for k, v in DEFAULT_SETTINGS.items():
+            conn.execute(
+                "INSERT OR IGNORE INTO settings (key, value_json) VALUES (?, ?)",
+                (k, json.dumps(v, ensure_ascii=False)),
+            )
+
+
+def get_meta(key: str, default: str = "") -> str:
+    row = get_conn().execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+    return row["value"] if row else default
+
+
+def set_meta(key: str, value: str) -> None:
+    with write_tx() as conn:
+        conn.execute(
+            "INSERT INTO meta (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            (key, value),
+        )
+
+
+def get_settings() -> dict[str, Any]:
+    out = dict(DEFAULT_SETTINGS)
+    rows = get_conn().execute("SELECT key, value_json FROM settings").fetchall()
+    for r in rows:
+        try:
+            out[r["key"]] = json.loads(r["value_json"])
+        except Exception:
+            pass
+    return out
+
+
+def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
+    cur = get_settings()
+    with write_tx() as conn:
+        for k, v in patch.items():
+            if k not in DEFAULT_SETTINGS:
+                continue
+            cur[k] = v
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (k, json.dumps(v, ensure_ascii=False)),
+            )
+    return cur
+
+
+def ensure_default_shelf(user_id: int) -> int:
+    conn = get_conn()
+    row = conn.execute(
+        "SELECT id FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
+        (user_id,),
+    ).fetchone()
+    if row:
+        return int(row["id"])
+    now = int(time.time())
+    with write_tx() as wconn:
+        cur = wconn.execute(
+            "INSERT OR IGNORE INTO shelves (user_id, name, sort_order, created_at) VALUES (?, ?, 0, ?)",
+            (user_id, "默认书架", now),
+        )
+        if cur.lastrowid:
+            return int(cur.lastrowid)
+        row2 = wconn.execute(
+            "SELECT id FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
+            (user_id,),
+        ).fetchone()
+        return int(row2["id"]) if row2 else 0

@@ -1,0 +1,91 @@
+/* MANGA HUB specific tactical utility styles (zero border-radius, strict Endfield tokens) */
+
+.mg-poster-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+@media (min-width: 640px) {
+  .mg-poster-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+  }
+}
+
+@media (min-width: 1024px) {
+  .mg-poster-grid {
+    grid-template-columns: repeat(5, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+
+@media (min-width: 1536px) {
+  .mg-poster-grid {
+    grid-template-columns: repeat(6, minmax(0, 1fr));
+    gap: 16px;
+  }
+}
+
+.mg-book-card {
+  background: var(--surface);
+  border: 1px solid var(--border-strong);
+  display: flex;
+  flex-direction: column;
+  transition: border-color 140ms ease, transform 140ms ease;
+  cursor: pointer;
+  overflow: hidden;
+  min-width: 0;
+}
+
+.mg-book-card:hover {
+  border-color: var(--accent-ui);
+}
+
+.mg-book-cover {
+  position: relative;
+  aspect-ratio: 2 / 3;
+  background: var(--surface-3);
+  overflow: hidden;
+}
+
+.mg-book-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* Reflowable E-Book typography */
+.ef-ebook-article {
+  word-break: break-word;
+  overflow-wrap: anywhere;
+}
+
+.ef-ebook-article h1,
+.ef-ebook-article h2,
+.ef-ebook-article h3 {
+  font-weight: 800;
+  margin: 0.4em 0 0.8em;
+  line-height: 1.35;
+}
+
+.ef-ebook-article p {
+  margin: 0 0 1em;
+  text-indent: 2em;
+}
+
+.ef-ebook-article img {
+  max-width: 100%;
+  height: auto;
+  display: block;
+  margin: 1.2em auto;
+  border: 1px solid rgba(128, 128, 128, 0.25);
+}
+
+.ef-ebook-article blockquote {
+  margin: 1em 0;
+  padding: 0.6em 1em;
+  border-left: 3px solid var(--accent-ui);
+  opacity: 0.9;
+}
