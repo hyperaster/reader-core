@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, formatBytes, type AppSettings, type User } from '../api/client';
+import { api, formatBytes, type AppSettings, type LibraryRootConfig, type User } from '../api/client';
 import {
   Button,
   Dropdown,
@@ -225,15 +225,115 @@ export function SettingsPage({ currentUser, onSettingsUpdated }: SettingsPagePro
 
         {/* Panel 02: Library & Smart Cache (Admin) */}
         {isAdmin && (
-          <Panel idx="02" title="书库路径与智能缓存" tag={dirtyPanel.library ? '未保存' : 'STORAGE'} tagTone={dirtyPanel.library ? 'warn' : ''}>
+          <Panel idx="02" title="多书库路径与智能缓存" tag={dirtyPanel.library ? '未保存' : 'STORAGE'} tagTone={dirtyPanel.library ? 'warn' : ''}>
             <div className="flex flex-col gap-3">
               <Field
-                label="本地书库根目录 (LIBRARY_DIR)"
+                label="默认书库根目录（当下方多书库列表为空时生效）"
                 value={form.library_root || ''}
                 onChange={e => patchField('library', 'library_root', e.target.value)}
               />
+
+              {/* Multi-Root Libraries Editor */}
+              <div className="flex flex-col gap-2 p-3 bg-[var(--surface-2)] border border-[var(--border)]">
+                <div className="flex items-center justify-between gap-2">
+                  <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+                    LIBRARIES // 多书库分库配置 ({(form.library_roots || []).length})
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      const next: LibraryRootConfig[] = [
+                        ...(form.library_roots || []),
+                        { name: '新书库', path: '/LIBRARY', kind_hint: 'auto', structure: 'auto' },
+                      ];
+                      patchField('library', 'library_roots', next);
+                    }}
+                  >
+                    + 添加分库
+                  </Button>
+                </div>
+                {(form.library_roots || []).length === 0 ? (
+                  <div className="text-[12px] text-[var(--text-2)]">
+                    未配置多分库时将扫描上方默认根目录；可添加多个独立分库（如电子书分类库、漫画合集库）以避免误扫同级无关目录。
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2">
+                    {(form.library_roots || []).map((lr, idx) => (
+                      <div key={idx} className="p-2.5 bg-[var(--surface)] border border-[var(--border-strong)] flex flex-col gap-2">
+                        <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
+                          <Field
+                            label="分库名称"
+                            value={lr.name}
+                            onChange={e => {
+                              const next = [...(form.library_roots || [])];
+                              next[idx] = { ...lr, name: e.target.value };
+                              patchField('library', 'library_roots', next);
+                            }}
+                            placeholder="电子书库 / 漫画书库"
+                          />
+                          <Field
+                            label="容器内目录路径"
+                            value={lr.path}
+                            onChange={e => {
+                              const next = [...(form.library_roots || [])];
+                              next[idx] = { ...lr, path: e.target.value };
+                              patchField('library', 'library_roots', next);
+                            }}
+                            placeholder="/LIBRARY/BOOKS"
+                          />
+                        </div>
+                        <div className="flex flex-wrap items-center justify-between gap-2">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <Dropdown
+                              size="sm"
+                              value={lr.kind_hint}
+                              onChange={v => {
+                                const next = [...(form.library_roots || [])];
+                                next[idx] = { ...lr, kind_hint: v as LibraryRootConfig['kind_hint'] };
+                                patchField('library', 'library_roots', next);
+                              }}
+                              options={[
+                                { value: 'auto', label: '类型：自动识别' },
+                                { value: 'ebook', label: '类型：电子书库' },
+                                { value: 'manga', label: '类型：漫画书库' },
+                              ]}
+                            />
+                            <Dropdown
+                              size="sm"
+                              value={lr.structure}
+                              onChange={v => {
+                                const next = [...(form.library_roots || [])];
+                                next[idx] = { ...lr, structure: v as LibraryRootConfig['structure'] };
+                                patchField('library', 'library_roots', next);
+                              }}
+                              options={[
+                                { value: 'auto', label: '结构：自动兼容' },
+                                { value: 'categorized', label: '结构：分类目录+多卷系列' },
+                                { value: 'collections', label: '结构：作者合集/单本两级' },
+                                { value: 'flat', label: '结构：平铺单本' },
+                              ]}
+                            />
+                          </div>
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            onClick={() => {
+                              const next = (form.library_roots || []).filter((_, i) => i !== idx);
+                              patchField('library', 'library_roots', next);
+                            }}
+                          >
+                            移除
+                          </Button>
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
               <Field
-                label="云端 CBZ 归档目录（留空则直接写入书库根目录）"
+                label="云端 CBZ 归档目录（留空则直接写入默认书库根目录）"
                 value={form.download_dir || ''}
                 onChange={e => patchField('library', 'download_dir', e.target.value)}
                 placeholder="/LIBRARY"
@@ -285,6 +385,7 @@ export function SettingsPage({ currentUser, onSettingsUpdated }: SettingsPagePro
                   onClick={() =>
                     void savePanel('library', [
                       'library_root',
+                      'library_roots',
                       'download_dir',
                       'scan_depth',
                       'auto_scan_hours',

@@ -38,15 +38,24 @@ export function BookCard({ book, onClick }: BookCardProps) {
               R-18
             </span>
           )}
+          {book.rating_age === 'r15' && (
+            <span className="ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[rgba(255,184,0,0.92)] text-[#181a1f] border border-[#ffb800]">
+              R-15
+            </span>
+          )}
         </div>
 
-        {/* Top-right chapter / page count */}
+        {/* Top-right chapter / volume / page count */}
         <div className="absolute top-2 right-2 ef-mono text-[10px] font-bold px-1.5 py-0.5 bg-[rgba(18,20,25,0.86)] text-white/90 border border-white/15">
           {isEbook
-            ? book.format === 'pdf'
-              ? `${book.page_count} 页`
-              : `${book.chapter_count} 章`
-            : `${book.chapter_count} 话`}
+            ? book.is_multi_volume
+              ? `${book.chapter_count} 卷`
+              : book.format === 'pdf'
+                ? `${book.page_count} 页`
+                : `${book.chapter_count} 章`
+            : book.chapter_count > 1
+              ? `${book.chapter_count} 话`
+              : `${book.page_count} 页`}
         </div>
 
         {/* Bottom reading progress bar */}
@@ -72,21 +81,34 @@ export function BookCard({ book, onClick }: BookCardProps) {
             </span>
           )}
         </div>
-        {(book.region || (book.tags && book.tags.length > 0)) && (
+        {(book.category || book.collection || book.region || (book.tags && book.tags.length > 0)) && (
           <div className="flex flex-wrap gap-1 mt-0.5">
-            {book.region && (
+            {book.category && (
+              <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-2)] truncate max-w-[90px]">
+                {book.category}
+              </span>
+            )}
+            {book.collection && (
+              <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--accent-ui)] truncate max-w-[90px]">
+                {book.collection}
+              </span>
+            )}
+            {!book.category && book.region && (
               <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-2)]">
                 {book.region}
               </span>
             )}
-            {(book.tags || []).slice(0, 2).map(tag => (
-              <span
-                key={tag}
-                className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)] truncate max-w-[90px]"
-              >
-                {tag}
-              </span>
-            ))}
+            {(book.tags || [])
+              .filter(t => t !== book.category && t !== book.collection)
+              .slice(0, 2)
+              .map(tag => (
+                <span
+                  key={tag}
+                  className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)] truncate max-w-[84px]"
+                >
+                  {tag}
+                </span>
+              ))}
           </div>
         )}
       </div>

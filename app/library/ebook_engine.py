@@ -275,7 +275,7 @@ def read_epub_asset(path: Path, rel_member: str) -> tuple[bytes, str]:
         return zf.read(clean), mime
 
 
-def render_epub_chapter(path: Path, book_id: int, chapter_index: int) -> dict[str, Any]:
+def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_chapter_id: int = 0) -> dict[str, Any]:
     info = parse_epub(path)
     chapters = info.get("chapters") or []
     if chapter_index < 0 or chapter_index >= len(chapters):
@@ -283,11 +283,16 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int) -> dict[st
     ch = chapters[chapter_index]
     member = ch["member"]
     ch_dir = posixpath.dirname(member)
+    qs_suffix = f"?chapter_id={volume_chapter_id}" if volume_chapter_id > 0 else ""
 
     with zipfile.ZipFile(path, "r") as zf:
         raw = zf.read(member)
 
-    doc = lxml_html.fromstring(raw.decode("utf-8", errors="replace"))
+    try:
+        doc = lxml_html.fromstring(raw)
+    except Exception:
+        cleaned_str = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8", errors="replace"))
+        doc = lxml_html.fromstring(cleaned_str)
     # Remove unsafe tags
     for bad in doc.xpath(".//script|.//iframe|.//object|.//embed|.//form|.//style|.//link"):
         parent = bad.getparent()
@@ -307,7 +312,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int) -> dict[st
         if not src or src.startswith(("http://", "https://", "data:")):
             continue
         resolved = _resolve_epub_href(ch_dir, src)
-        img.set("src", f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}")
+        img.set("src", f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}")
         img.set("loading", "lazy")
 
     # Handle SVG <image xlink:href="...">
@@ -317,7 +322,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int) -> dict[st
                 src = str(simg.attrib[attr]).strip()
                 if src and not src.startswith(("http://", "https://", "data:")):
                     resolved = _resolve_epub_href(ch_dir, src)
-                    simg.attrib[attr] = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}"
+                    simg.attrib[attr] = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}"
 
     body = doc.find("body")
     inner_html = (
@@ -346,11 +351,20 @@ def pdf_page_count(path: Path) -> int:
         finally:
             pdf.close()
     except ImportError:
-        # Lightweight regex fallback to count /Type /Page tokens when pypdfium2 is not installed
+        # Fast O(1) tail/head inspection for /Pages /Count without reading multi-100MB PDFs into RAM
         try:
-            raw = path.read_bytes()
-            cnt = len(re.findall(rb"/Type\s*/Page\b", raw))
-            return max(1, cnt)
+            sz = path.stat().st_size
+            with open(path, "rb") as f:
+                head = f.read(min(65536, sz))
+                tail = b""
+                if sz > 65536:
+                    f.seek(max(0, sz - 131072))
+                    tail = f.read(131072)
+            chunk = tail + head
+            counts = [int(m) for m in re.findall(rb"/Type\s*/Pages\b[^>]{0,200}?/Count\s+(\d+)", chunk)]
+            if not counts:
+                counts = [int(m) for m in re.findall(rb"/Count\s+(\d+)", chunk)]
+            return max(counts) if counts else 1
         except Exception:
             return 1
     except Exception:

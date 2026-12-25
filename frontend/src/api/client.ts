@@ -26,7 +26,7 @@ export interface BookItem {
   author: string;
   description: string;
   tags: string[];
-  rating_age: 'all' | 'r18';
+  rating_age: 'all' | 'r15' | 'r18';
   region: string;
   status: string;
   root_path: string;
@@ -34,11 +34,29 @@ export interface BookItem {
   chapter_count: number;
   page_count: number;
   size_bytes: number;
+  library_name?: string;
+  category?: string;
+  collection?: string;
+  lang?: string;
+  publish_date?: string;
+  is_multi_volume?: boolean;
   manual_override?: boolean;
   in_shelf?: boolean;
   shelf_item_id?: number | null;
   progress?: ProgressInfo | null;
   updated_at: number;
+}
+
+export interface LibraryRootConfig {
+  name: string;
+  path: string;
+  kind_hint: 'auto' | 'ebook' | 'manga';
+  structure: 'auto' | 'categorized' | 'collections' | 'flat';
+}
+
+export interface FacetEntry {
+  name: string;
+  count: number;
 }
 
 export interface ChapterItem {
@@ -179,6 +197,7 @@ export interface DownloadJob {
 
 export interface AppSettings {
   library_root: string;
+  library_roots: LibraryRootConfig[];
   scan_depth: number;
   auto_scan_hours: number;
   browse_layout: 'pagination' | 'waterfall';
@@ -214,6 +233,8 @@ export interface ReaderSession {
   cloudChapters?: CloudChapterItem[];
   // For ebook
   initialScrollPct?: number;
+  volumeChapterId?: number;
+  volumes?: ChapterItem[];
 }
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
@@ -263,6 +284,20 @@ export const api = {
 
   // Library
   libraryStats: () => req<{ ok: boolean; stats: LibraryStats }>('/api/library/stats'),
+  libraryFacets: (params: Record<string, string> = {}) => {
+    const sp = new URLSearchParams();
+    Object.entries(params).forEach(([k, v]) => {
+      if (v) sp.set(k, v);
+    });
+    const qs = sp.toString();
+    return req<{
+      ok: boolean;
+      libraries: FacetEntry[];
+      categories: FacetEntry[];
+      collections: FacetEntry[];
+      langs: FacetEntry[];
+    }>(`/api/library/facets${qs ? `?${qs}` : ''}`);
+  },
   listBooks: (params: Record<string, string | number>) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
@@ -285,13 +320,13 @@ export const api = {
     req<{ ok: boolean; chapter_id: number; format: string; is_solid: boolean; pages: { index: number; name: string; url: string }[] }>(
       `/api/reader/chapters/${chapterId}/pages`,
     ),
-  ebookToc: (bookId: number) =>
-    req<{ ok: boolean; book_id: number; format: string; title: string; toc: { index: number; title: string }[] }>(
-      `/api/reader/ebook/${bookId}/toc`,
+  ebookToc: (bookId: number, chapterId?: number) =>
+    req<{ ok: boolean; book_id: number; chapter_id?: number; format: string; title: string; toc: { index: number; title: string }[] }>(
+      `/api/reader/ebook/${bookId}/toc${chapterId ? `?chapter_id=${chapterId}` : ''}`,
     ),
-  ebookChapter: (bookId: number, idx: number) =>
+  ebookChapter: (bookId: number, idx: number, chapterId?: number) =>
     req<{ ok: boolean; index: number; total: number; title: string; html: string }>(
-      `/api/reader/ebook/${bookId}/chapter/${idx}`,
+      `/api/reader/ebook/${bookId}/chapter/${idx}${chapterId ? `?chapter_id=${chapterId}` : ''}`,
     ),
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),

@@ -9,6 +9,7 @@ from . import config
 
 DEFAULT_SETTINGS: dict[str, Any] = {
     "library_root": str(config.LIBRARY_DIR),
+    "library_roots": [],
     "scan_depth": 4,
     "auto_scan_hours": 6,
     "browse_layout": "pagination",
@@ -121,6 +122,12 @@ def init_db() -> None:
                 source_type TEXT NOT NULL DEFAULT 'local',
                 source_id TEXT NOT NULL DEFAULT '',
                 remote_id TEXT NOT NULL DEFAULT '',
+                library_name TEXT NOT NULL DEFAULT '',
+                category TEXT NOT NULL DEFAULT '',
+                collection TEXT NOT NULL DEFAULT '',
+                lang TEXT NOT NULL DEFAULT '',
+                publish_date TEXT NOT NULL DEFAULT '',
+                is_multi_volume INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -240,6 +247,23 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_dl_jobs_updated ON download_jobs(updated_at DESC);
             """
         )
+
+        # Ensure schema migrations for existing v0.1.0 databases
+        cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(books)").fetchall()}
+        migrations = [
+            ("library_name", "TEXT NOT NULL DEFAULT ''"),
+            ("category", "TEXT NOT NULL DEFAULT ''"),
+            ("collection", "TEXT NOT NULL DEFAULT ''"),
+            ("lang", "TEXT NOT NULL DEFAULT ''"),
+            ("publish_date", "TEXT NOT NULL DEFAULT ''"),
+            ("is_multi_volume", "INTEGER NOT NULL DEFAULT 0"),
+        ]
+        for col_name, col_def in migrations:
+            if col_name not in cols:
+                conn.execute(f"ALTER TABLE books ADD COLUMN {col_name} {col_def}")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_lib ON books(library_name)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_cat ON books(category)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_col ON books(collection)")
 
         # Ensure default settings rows exist
         for k, v in DEFAULT_SETTINGS.items():

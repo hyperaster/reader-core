@@ -33,9 +33,11 @@ export function BookDetailModal({
   // Metadata edit form
   const [editTitle, setEditTitle] = useState('');
   const [editAuthor, setEditAuthor] = useState('');
+  const [editCategory, setEditCategory] = useState('');
+  const [editCollection, setEditCollection] = useState('');
   const [editRegion, setEditRegion] = useState('');
   const [editTags, setEditTags] = useState('');
-  const [editRating, setEditRating] = useState<'all' | 'r18'>('all');
+  const [editRating, setEditRating] = useState<'all' | 'r15' | 'r18'>('all');
   const [editDesc, setEditDesc] = useState('');
   const [saving, setSaving] = useState(false);
 
@@ -47,6 +49,8 @@ export function BookDetailModal({
       setChapters(res.chapters);
       setEditTitle(res.book.title);
       setEditAuthor(res.book.author || '');
+      setEditCategory(res.book.category || '');
+      setEditCollection(res.book.collection || '');
       setEditRegion(res.book.region || '');
       setEditTags((res.book.tags || []).join(', '));
       setEditRating(res.book.rating_age || 'all');
@@ -73,6 +77,21 @@ export function BookDetailModal({
   const startReading = (chapterIdx = 0, pageIdx = 0) => {
     if (!book) return;
     if (book.format === 'epub' || book.format === 'txt') {
+      if (book.is_multi_volume) {
+        const vol = chapters[Math.max(0, Math.min(chapterIdx, chapters.length - 1))];
+        onOpenReader({
+          mode: 'ebook',
+          sourceType: 'local',
+          bookId: book.id,
+          title: book.title,
+          format: book.format,
+          volumeChapterId: vol?.id,
+          volumes: chapters,
+          chapterIndex: book.progress?.chapter_id === vol?.id ? book.progress.chapter_index || 0 : 0,
+          initialScrollPct: book.progress?.chapter_id === vol?.id ? book.progress.scroll_pct : 0,
+        });
+        return;
+      }
       onOpenReader({
         mode: 'ebook',
         sourceType: 'local',
@@ -107,7 +126,7 @@ export function BookDetailModal({
       startReading(0, 0);
       return;
     }
-    if (book.format === 'epub' || book.format === 'txt') {
+    if ((book.format === 'epub' || book.format === 'txt') && !book.is_multi_volume) {
       startReading(p.chapter_index || 0, 0);
     } else {
       const idx = chapters.findIndex(c => c.id === p.chapter_id);
@@ -139,6 +158,8 @@ export function BookDetailModal({
       await api.updateBookMeta(book.id, {
         title: editTitle,
         author: editAuthor,
+        category: editCategory,
+        collection: editCollection,
         region: editRegion,
         tags: editTags,
         rating_age: editRating,
@@ -214,14 +235,17 @@ export function BookDetailModal({
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field label="作品标题" value={editTitle} onChange={e => setEditTitle(e.target.value)} />
             <Field label="作者" value={editAuthor} onChange={e => setEditAuthor(e.target.value)} />
+            <Field label="分类（如：政经文史 / 单行本 / 同人志）" value={editCategory} onChange={e => setEditCategory(e.target.value)} />
+            <Field label="合集（如：KAKAO / #MISC）" value={editCollection} onChange={e => setEditCollection(e.target.value)} />
             <Field label="地区 / 出版方" value={editRegion} onChange={e => setEditRegion(e.target.value)} placeholder="日本 / 欧美 / 国漫 / 出版社" />
             <div className="flex flex-col gap-1.5">
               <label className="text-[12.5px] font-bold text-[var(--text)]">分级标签</label>
               <Dropdown
                 value={editRating}
-                onChange={v => setEditRating(v as 'all' | 'r18')}
+                onChange={v => setEditRating(v as 'all' | 'r15' | 'r18')}
                 options={[
                   { value: 'all', label: '全年龄 (ALL)' },
+                  { value: 'r15', label: 'R-15 分级' },
                   { value: 'r18', label: '成人分级 (R-18)' },
                 ]}
               />
@@ -262,14 +286,31 @@ export function BookDetailModal({
                   className={`ef-mono text-[11px] font-bold px-2 py-0.5 border ${
                     book.rating_age === 'r18'
                       ? 'bg-[var(--danger-bg)] border-[var(--danger)] text-[var(--danger)]'
-                      : 'bg-[var(--ok-bg)] border-[var(--ok)] text-[var(--ok)]'
+                      : book.rating_age === 'r15'
+                        ? 'bg-[rgba(255,184,0,0.16)] border-[var(--warn)] text-[var(--warn)]'
+                        : 'bg-[var(--ok-bg)] border-[var(--ok)] text-[var(--ok)]'
                   }`}
                 >
-                  {book.rating_age === 'r18' ? 'R-18' : '全年龄'}
+                  {book.rating_age === 'r18' ? 'R-18' : book.rating_age === 'r15' ? 'R-15' : '全年龄'}
                 </span>
-                {book.region && (
+                {book.library_name && (
                   <span className="ef-mono text-[11px] px-2 py-0.5 bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-2)]">
-                    {book.region}
+                    {book.library_name}
+                  </span>
+                )}
+                {book.category && (
+                  <span className="ef-mono text-[11px] px-2 py-0.5 bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text)] font-bold">
+                    {book.category}
+                  </span>
+                )}
+                {book.collection && (
+                  <span className="ef-mono text-[11px] px-2 py-0.5 bg-[var(--surface-2)] border border-[var(--accent-ui)] text-[var(--accent-ui)] font-bold">
+                    合集：{book.collection}
+                  </span>
+                )}
+                {book.publish_date && (
+                  <span className="ef-mono text-[11px] px-2 py-0.5 bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)]">
+                    {book.publish_date}
                   </span>
                 )}
               </div>

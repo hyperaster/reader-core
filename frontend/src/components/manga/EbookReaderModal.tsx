@@ -24,6 +24,8 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
   useScrollLock(active);
 
   const [toc, setToc] = useState<{ index: number; title: string }[]>([]);
+  const [activeVolId, setActiveVolId] = useState<number>(0);
+  const [volumeTitle, setVolumeTitle] = useState('');
   const [chapterIdx, setChapterIdx] = useState(0);
   const [chapterTitle, setChapterTitle] = useState('');
   const [htmlContent, setHtmlContent] = useState('');
@@ -40,13 +42,23 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
 
   useEffect(() => {
     if (!active || !session?.bookId) return;
-    let cancelled = false;
+    setActiveVolId(session.volumeChapterId || 0);
     setChapterIdx(session.chapterIndex || 0);
     setDrawerOpen(false);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [active, session?.bookId, session?.volumeChapterId]);
+
+  useEffect(() => {
+    if (!active || !session?.bookId) return;
+    let cancelled = false;
     void api
-      .ebookToc(session.bookId)
+      .ebookToc(session.bookId, activeVolId || undefined)
       .then(res => {
-        if (!cancelled) setToc(res.toc);
+        if (!cancelled) {
+          setToc(res.toc);
+          setVolumeTitle(res.title || session.title);
+          if (res.chapter_id && !activeVolId) setActiveVolId(res.chapter_id);
+        }
       })
       .catch(e => {
         if (!cancelled) toast(e instanceof Error ? e.message : String(e));
@@ -55,14 +67,14 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId]);
+  }, [active, session?.bookId, activeVolId]);
 
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
     setLoading(true);
     void api
-      .ebookChapter(session.bookId, chapterIdx)
+      .ebookChapter(session.bookId, chapterIdx, activeVolId || undefined)
       .then(res => {
         if (cancelled) return;
         setChapterTitle(res.title);
@@ -87,7 +99,7 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId, chapterIdx]);
+  }, [active, session?.bookId, activeVolId, chapterIdx]);
 
   // Save reading progress
   useEffect(() => {
@@ -98,7 +110,7 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
       void api
         .saveProgress({
           book_id: session.bookId,
-          chapter_id: 0,
+          chapter_id: activeVolId || 0,
           chapter_index: chapterIdx,
           chapter_title: chapterTitle || toc[chapterIdx]?.title || `第 ${chapterIdx + 1} 章`,
           page_index: chapterIdx,
@@ -112,7 +124,7 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     };
-  }, [active, session?.bookId, chapterIdx, chapterTitle, toc, scrollPct, onProgressSaved]);
+  }, [active, session?.bookId, activeVolId, chapterIdx, chapterTitle, toc, scrollPct, onProgressSaved]);
 
   // Keyboard shortcuts
   useEffect(() => {
@@ -158,7 +170,7 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
             {session.format.toUpperCase()}
           </span>
           <div className="min-w-0">
-            <div className="text-[13.5px] font-extrabold truncate">{session.title}</div>
+            <div className="text-[13.5px] font-extrabold truncate">{volumeTitle || session.title}</div>
             <div className="ef-mono text-[10.5px] opacity-70 truncate">
               {chapterTitle || '加载中'} · {toc.length > 0 ? `${chapterIdx + 1} / ${toc.length} 章` : ''}
             </div>
@@ -270,6 +282,34 @@ export function EbookReaderModal({ session, onClose, onProgressSaved }: EbookRea
             </button>
           </div>
           <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+            {session.volumes && session.volumes.length > 1 && (
+              <div className="mb-2 pb-2 border-b" style={{ borderColor: pal.border }}>
+                <div className="ef-mono text-[10px] font-bold opacity-65 px-2 py-1">VOLUMES // 分卷切换 ({session.volumes.length})</div>
+                <div className="max-h-[180px] overflow-y-auto flex flex-col gap-1">
+                  {session.volumes.map((v, vi) => {
+                    const isCurVol = v.id === activeVolId;
+                    return (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => {
+                          setActiveVolId(v.id);
+                          setChapterIdx(0);
+                        }}
+                        className={`w-full text-left px-2.5 py-1.5 text-[12px] font-bold border cursor-pointer truncate ${
+                          isCurVol
+                            ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                            : 'bg-transparent border-transparent hover:border-[#f3c704]'
+                        }`}
+                        style={isCurVol ? undefined : { color: pal.fg }}
+                      >
+                        {String(vi + 1).padStart(2, '0')} · {v.title}
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            )}
             {toc.map(item => {
               const cur = item.index === chapterIdx;
               return (

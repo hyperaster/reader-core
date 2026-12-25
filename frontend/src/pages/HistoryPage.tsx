@@ -39,6 +39,8 @@ export function HistoryPage({ refreshTick, onSelectLocalBook, onOpenReader }: Hi
           bookId: det.book.id,
           title: det.book.title,
           format: det.book.format,
+          volumeChapterId: det.book.is_multi_volume ? it.chapter_id || det.chapters[0]?.id : undefined,
+          volumes: det.book.is_multi_volume ? det.chapters : undefined,
           chapterIndex: it.chapter_index || 0,
           initialScrollPct: it.scroll_pct || 0,
         });

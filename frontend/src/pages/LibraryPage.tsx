@@ -4,6 +4,7 @@ import {
   formatBytes,
   type AppSettings,
   type BookItem,
+  type FacetEntry,
   type LibraryStats,
 } from '../api/client';
 import { Button, Dropdown, HeroBanner, KpiCard, OptionGroup, Panel, useToast } from '../components/endfield';
@@ -30,6 +31,10 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
 
   const [q, setQ] = useState('');
   const [searchInput, setSearchInput] = useState('');
+  const [libraryFilter, setLibraryFilter] = useState('');
+  const [categoryFilter, setCategoryFilter] = useState('');
+  const [collectionFilter, setCollectionFilter] = useState('');
+  const [langFilter, setLangFilter] = useState('');
   const [kind, setKind] = useState('');
   const [fmt, setFmt] = useState('');
   const [rating, setRating] = useState('');
@@ -37,15 +42,31 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
   const [sort, setSort] = useState('updated');
   const [scanning, setScanning] = useState(false);
 
+  const [facets, setFacets] = useState<{
+    libraries: FacetEntry[];
+    categories: FacetEntry[];
+    collections: FacetEntry[];
+    langs: FacetEntry[];
+  }>({ libraries: [], categories: [], collections: [], langs: [] });
+
   const pollRef = useRef<number | null>(null);
 
   const loadStats = useCallback(async () => {
     try {
-      const res = await api.libraryStats();
+      const [res, fRes] = await Promise.all([
+        api.libraryStats(),
+        api.libraryFacets({ library: libraryFilter, kind }),
+      ]);
       setStats(res.stats);
       setScanning(Boolean(res.stats.scan?.running));
+      setFacets({
+        libraries: fRes.libraries,
+        categories: fRes.categories,
+        collections: fRes.collections,
+        langs: fRes.langs,
+      });
     } catch {}
-  }, []);
+  }, [libraryFilter, kind]);
 
   const loadBooks = useCallback(
     async (targetPage: number, append = false) => {
@@ -54,6 +75,10 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
         const res = await api.listBooks({
           q,
           kind,
+          library: libraryFilter,
+          category: categoryFilter,
+          collection: collectionFilter,
+          lang: langFilter,
           format: fmt,
           rating,
           status: readStatus,
@@ -71,7 +96,7 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
         setLoading(false);
       }
     },
-    [q, kind, fmt, rating, readStatus, sort, pageSize, toast],
+    [q, kind, libraryFilter, categoryFilter, collectionFilter, langFilter, fmt, rating, readStatus, sort, pageSize, toast],
   );
 
   useEffect(() => {
@@ -210,7 +235,61 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
             />
           </div>
 
+          {/* Multi-library quick bar when multiple roots are configured */}
+          {facets.libraries.length > 1 && (
+            <div className="flex flex-wrap items-center gap-1.5">
+              <OptionGroup
+                value={libraryFilter}
+                onChange={v => {
+                  setLibraryFilter(v);
+                  setCategoryFilter('');
+                  setCollectionFilter('');
+                }}
+                options={[
+                  { value: '', label: `全部书库 (${stats?.total_books ?? total})` },
+                  ...facets.libraries.map(l => ({ value: l.name, label: `${l.name} (${l.count})` })),
+                ]}
+              />
+            </div>
+          )}
+
           <div className="flex flex-wrap items-center gap-2">
+            {facets.categories.length > 0 && (
+              <Dropdown
+                size="sm"
+                value={categoryFilter}
+                onChange={setCategoryFilter}
+                active={Boolean(categoryFilter)}
+                options={[
+                  { value: '', label: '全部分类' },
+                  ...facets.categories.map(c => ({ value: c.name, label: `${c.name} (${c.count})` })),
+                ]}
+              />
+            )}
+            {facets.collections.length > 0 && (
+              <Dropdown
+                size="sm"
+                value={collectionFilter}
+                onChange={setCollectionFilter}
+                active={Boolean(collectionFilter)}
+                options={[
+                  { value: '', label: '全部合集' },
+                  ...facets.collections.map(c => ({ value: c.name, label: `${c.name} (${c.count})` })),
+                ]}
+              />
+            )}
+            {facets.langs.length > 0 && (
+              <Dropdown
+                size="sm"
+                value={langFilter}
+                onChange={setLangFilter}
+                active={Boolean(langFilter)}
+                options={[
+                  { value: '', label: '全部语言' },
+                  ...facets.langs.map(l => ({ value: l.name, label: `${l.name} (${l.count})` })),
+                ]}
+              />
+            )}
             <Dropdown
               size="sm"
               value={fmt}
@@ -234,7 +313,8 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
               active={Boolean(rating)}
               options={[
                 { value: '', label: '全部分级' },
-                { value: 'all', label: '全年龄 (ALL)' },
+                { value: 'all', label: '全年龄 (G/ALL)' },
+                { value: 'r15', label: 'R-15 分级' },
                 { value: 'r18', label: '成人分级 (R-18)' },
               ]}
             />
@@ -256,12 +336,31 @@ export function LibraryPage({ isAdmin, settings, refreshTick, onSelectBook }: Li
               onChange={setSort}
               options={[
                 { value: 'updated', label: '排序：最近入库' },
+                { value: 'date', label: '排序：出版日期' },
                 { value: 'recent', label: '排序：最近阅读' },
                 { value: 'title', label: '排序：书名 A-Z' },
-                { value: 'chapters', label: '排序：章节最多' },
+                { value: 'chapters', label: '排序：章节/卷数' },
                 { value: 'size', label: '排序：体积最大' },
               ]}
             />
+            {(libraryFilter || categoryFilter || collectionFilter || langFilter || fmt || rating || readStatus || kind) && (
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  setLibraryFilter('');
+                  setCategoryFilter('');
+                  setCollectionFilter('');
+                  setLangFilter('');
+                  setKind('');
+                  setFmt('');
+                  setRating('');
+                  setReadStatus('');
+                }}
+              >
+                重置筛选
+              </Button>
+            )}
           </div>
         </div>
       </Panel>
