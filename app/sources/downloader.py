@@ -77,6 +77,7 @@ def _process_job(job_id: int) -> None:
                     headers=hdrs,
                     timeout=30.0,
                     use_proxy=adapter.use_proxy,
+                    allow_private=False,
                 )
                 if st >= 400 or not raw:
                     raise RuntimeError(f"第 {idx + 1} 页下载失败 (HTTP {st})")
@@ -104,8 +105,8 @@ def _process_job(job_id: int) -> None:
                 (len(pages), str(out_cbz), int(time.time()), job_id),
             )
         notify.send_ntfy(
-            "MANGA HUB 章节归档完成",
-            f"《{job['book_title']}》- {job['chapter_title']} ({len(pages)} 页) 已归档为 CBZ 并入库。",
+            "[MANGA HUB] 章节归档完成",
+            f"作品：{job['book_title']}\n章节：{job['chapter_title']} ({len(pages)}P)\n状态：已归档为 CBZ 并入库",
         )
     except Exception as exc:
         with db.write_tx() as conn:
@@ -116,14 +117,18 @@ def _process_job(job_id: int) -> None:
 
 
 def _worker_loop() -> None:
-    while True:
-        job_id = _job_queue.get()
-        try:
-            _process_job(job_id)
-        except Exception:
-            pass
-        finally:
-            _job_queue.task_done()
+    try:
+        while True:
+            job_id = _job_queue.get()
+            try:
+                _process_job(job_id)
+            except Exception:
+                pass
+            finally:
+                db.close_thread_conn()
+                _job_queue.task_done()
+    finally:
+        db.close_thread_conn()
 
 
 def ensure_worker() -> None:
@@ -132,6 +137,21 @@ def ensure_worker() -> None:
         if _worker_started:
             return
         _worker_started = True
+        # Re-queue orphaned jobs interrupted by container restart
+        try:
+            now = int(time.time())
+            with db.write_tx() as conn:
+                conn.execute(
+                    "UPDATE download_jobs SET status = 'queued', updated_at = ? WHERE status = 'downloading'",
+                    (now,),
+                )
+            rows = db.get_conn().execute(
+                "SELECT id FROM download_jobs WHERE status = 'queued' ORDER BY id ASC"
+            ).fetchall()
+            for r in rows:
+                _job_queue.put(int(r["id"]))
+        except Exception:
+            pass
         t = threading.Thread(target=_worker_loop, daemon=True, name="cbz-downloader")
         t.start()
 

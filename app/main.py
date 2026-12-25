@@ -1,10 +1,10 @@
+import json
 import mimetypes
 import os
 import signal
 import sys
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from pathlib import Path
 from urllib.parse import unquote, urlparse
 
 from . import APP_NAME, APP_VERSION, config, db
@@ -16,6 +16,8 @@ mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
+_MAX_BODY_BYTES = 64 * 1024 * 1024
+
 
 class MangaHubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
@@ -23,13 +25,21 @@ class MangaHubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
-    def _read_body(self) -> bytes:
-        clen = int(self.headers.get("Content-Length") or "0")
-        if clen <= 0:
-            return b""
-        if clen > 64 * 1024 * 1024:
-            return b""
-        return self.rfile.read(clen)
+    def _read_body(self) -> tuple[bytes, int]:
+        raw_cl = self.headers.get("Content-Length")
+        if not raw_cl:
+            return b"", 0
+        try:
+            clen = int(raw_cl)
+        except ValueError:
+            return b"", 400
+        if clen < 0:
+            return b"", 400
+        if clen > _MAX_BODY_BYTES:
+            return b"", 413
+        if clen == 0:
+            return b"", 0
+        return self.rfile.read(clen), 0
 
     def _send_bytes(
         self,
@@ -50,7 +60,7 @@ class MangaHubHandler(BaseHTTPRequestHandler):
         if not head_only and data:
             try:
                 self.wfile.write(data)
-            except BrokenPipeError:
+            except (BrokenPipeError, ConnectionResetError):
                 pass
 
     def _serve_static(self, raw_path: str, head_only: bool = False) -> None:
@@ -67,7 +77,6 @@ class MangaHubHandler(BaseHTTPRequestHandler):
             return
 
         if not target.is_file():
-            # SPA fallback for non-asset routes
             if rel.startswith(("assets/", "icons/")):
                 self._send_bytes(404, b"Not Found", "text/plain; charset=utf-8", head_only=head_only)
                 return
@@ -79,14 +88,22 @@ class MangaHubHandler(BaseHTTPRequestHandler):
         mime = mimetypes.guess_type(target.name)[0] or "application/octet-stream"
         if mime.startswith("text/") or mime == "application/javascript":
             mime += "; charset=utf-8"
-        cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache"
+        cache = "public, max-age=31536000, immutable" if rel.startswith("assets/") else "no-cache, must-revalidate"
         self._send_bytes(200, target.read_bytes(), mime, {"Cache-Control": cache}, head_only=head_only)
 
     def _dispatch(self, method: str) -> None:
         try:
             if self.path.startswith("/api/") or self.path == "/api":
                 hdrs = {k.lower(): v for k, v in self.headers.items()}
-                body = self._read_body() if method in ("POST", "PUT", "PATCH", "DELETE") else b""
+                hdrs["x-remote-addr"] = self.client_address[0] if self.client_address else ""
+                body = b""
+                if method in ("POST", "PUT", "PATCH", "DELETE"):
+                    body, err_code = self._read_body()
+                    if err_code:
+                        msg = "请求体超过 64 MB 上限" if err_code == 413 else "非法的 Content-Length 请求头"
+                        raw = json.dumps({"ok": False, "error": msg}, ensure_ascii=False).encode("utf-8")
+                        self._send_bytes(err_code, raw, "application/json; charset=utf-8")
+                        return
                 resp = handle_api(method, self.path, hdrs, body)
                 self._send_bytes(resp.status, resp.body, resp.content_type, resp.headers, head_only=(method == "HEAD"))
                 return

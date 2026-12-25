@@ -1,7 +1,6 @@
 import html
 import io
 import mimetypes
-import os
 import posixpath
 import re
 import threading
@@ -20,10 +19,95 @@ _CHAPTER_HEADING_RE = re.compile(
     re.M,
 )
 
+_ISBN_RE = re.compile(r"(?:97[89][\-\s]?)?\d[\-\s]?\d{2,5}[\-\s]?\d{2,7}[\-\s]?[\dXx]")
+_PDF_GARBAGE_AUTHOR_RE = re.compile(
+    r"(camscanner|扫描全能王|adobe|microsoft|wps|calibre|foxit|acrobat|indesign|phantompdf|unknown|admin|user|lenovo|hp\b)",
+    re.I,
+)
+_PDF_GARBAGE_TITLE_RE = re.compile(
+    r"(^microsoft word|^untitled|^document\d*|^scan\d*|camscanner|\.docx?$|\.pdf$|\.pptx?$|^slide\s*\d+)",
+    re.I,
+)
+
 _epub_cache_lock = threading.Lock()
 _epub_cache: dict[tuple[str, float, int], dict[str, Any]] = {}
 _txt_cache_lock = threading.Lock()
 _txt_cache: dict[tuple[str, float, int], list[dict[str, str]]] = {}
+_pdfium_lock = threading.Lock()
+
+_UNSAFE_TAGS_XPATH = (
+    ".//script|.//iframe|.//object|.//embed|.//form|.//input|.//button|.//textarea|"
+    ".//style|.//link|.//meta|.//base|.//applet|.//noscript|"
+    ".//*[local-name()='script']|.//*[local-name()='animate']|.//*[local-name()='set']|"
+    ".//*[local-name()='foreignObject']"
+)
+
+
+def detect_script_language(text: str) -> str:
+    """Detect ZH / JA / EN from title or text content."""
+    s = (text or "").strip()
+    if not s:
+        return ""
+    kana = sum(1 for c in s if ("\u3040" <= c <= "\u30ff") or ("\uff66" <= c <= "\uff9f"))
+    if kana >= 2:
+        return "JA"
+    han = sum(1 for c in s if "\u4e00" <= c <= "\u9fff")
+    latin = sum(1 for c in s if ("a" <= c.lower() <= "z"))
+    if han >= 2:
+        return "ZH"
+    if latin >= 3:
+        return "EN"
+    if han >= 1:
+        return "ZH"
+    return ""
+
+
+def normalize_lang_code(raw: str) -> str:
+    v = (raw or "").strip().lower()
+    if not v:
+        return ""
+    if v.startswith(("zh", "chi", "zho", "cn")):
+        return "ZH"
+    if v.startswith(("ja", "jp", "jpn")):
+        return "JA"
+    if v.startswith(("en", "eng")):
+        return "EN"
+    return ""
+
+
+def _extract_isbn(text: str) -> str:
+    if not text:
+        return ""
+    for m in _ISBN_RE.finditer(text):
+        digits = re.sub(r"[^0-9Xx]", "", m.group(0)).upper()
+        if len(digits) in (10, 13):
+            return digits
+    return ""
+
+
+def _parse_date_str(raw: str) -> str:
+    s = (raw or "").strip()
+    if not s:
+        return ""
+    # PDF D:20240510...
+    m_pdf = re.match(r"^D:(\d{4})(\d{2})?(\d{2})?", s)
+    if m_pdf:
+        y = int(m_pdf.group(1))
+        if 1900 <= y <= 2100:
+            mo = m_pdf.group(2) or "01"
+            da = m_pdf.group(3) or "01"
+            return f"{y:04d}-{mo}-{da}"
+    m_iso = re.search(r"(\d{4})[-/年](\d{1,2})(?:[-/月](\d{1,2}))?", s)
+    if m_iso:
+        y = int(m_iso.group(1))
+        if 1900 <= y <= 2100:
+            mo = int(m_iso.group(2))
+            da = int(m_iso.group(3) or 1)
+            return f"{y:04d}-{mo:02d}-{da:02d}"
+    m_yr = re.search(r"\b(19\d{2}|20\d{2})\b", s)
+    if m_yr:
+        return m_yr.group(1)
+    return ""
 
 
 def _detect_txt_encoding(raw: bytes) -> str:
@@ -65,7 +149,6 @@ def parse_txt_chapters(path: Path) -> list[dict[str, str]]:
             body = text[start:end].strip()
             chapters.append({"title": title, "content": body})
     else:
-        # Chunk into ~8000-char chapters on paragraph boundaries
         chunk_size = 8000
         paragraphs = [p.strip() for p in text.split("\n") if p.strip()]
         buf: list[str] = []
@@ -87,6 +170,15 @@ def parse_txt_chapters(path: Path) -> list[dict[str, str]]:
             _txt_cache.clear()
         _txt_cache[key] = chapters
     return chapters
+
+
+def estimate_txt_pages(path: Path) -> int:
+    try:
+        chs = parse_txt_chapters(path)
+        total_chars = sum(len(c.get("content") or "") for c in chs)
+        return max(1, (total_chars + 599) // 600)
+    except Exception:
+        return 1
 
 
 def render_txt_chapter_html(chapter: dict[str, str]) -> str:
@@ -114,9 +206,14 @@ def parse_epub(path: Path) -> dict[str, Any]:
         "title": path.stem,
         "author": "",
         "description": "",
+        "publisher": "",
+        "isbn": "",
+        "lang": "",
+        "publish_date": "",
         "tags": [],
         "cover_member": "",
         "chapters": [],
+        "estimated_pages": 1,
     }
     with zipfile.ZipFile(path, "r") as zf:
         names = set(zf.namelist())
@@ -140,17 +237,32 @@ def parse_epub(path: Path) -> dict[str, Any]:
         opf_dir = posixpath.dirname(opf_path)
         opf_root = etree.fromstring(zf.read(opf_path))
 
+        def all_dc(name: str) -> list[str]:
+            return [str(v).strip() for v in opf_root.xpath(f".//*[local-name()='{name}']/text()") if str(v).strip()]
+
         def first_dc(name: str) -> str:
-            vals = opf_root.xpath(f".//*[local-name()='{name}']/text()")
-            return str(vals[0]).strip() if vals else ""
+            vals = all_dc(name)
+            return vals[0] if vals else ""
 
         if first_dc("title"):
             meta["title"] = first_dc("title")
         if first_dc("creator"):
             meta["author"] = first_dc("creator")
         if first_dc("description"):
-            meta["description"] = re.sub(r"<[^>]+>", "", first_dc("description")).strip()[:1200]
-        subjects = [str(s).strip() for s in opf_root.xpath(".//*[local-name()='subject']/text()") if str(s).strip()]
+            desc = re.sub(r"<[^>]+>", " ", first_dc("description"))
+            meta["description"] = re.sub(r"\s+", " ", desc).strip()[:1600]
+        if first_dc("publisher"):
+            meta["publisher"] = first_dc("publisher")[:120]
+        if first_dc("language"):
+            meta["lang"] = normalize_lang_code(first_dc("language"))
+        if first_dc("date"):
+            meta["publish_date"] = _parse_date_str(first_dc("date"))
+        for ident in all_dc("identifier"):
+            isbn = _extract_isbn(ident)
+            if isbn:
+                meta["isbn"] = isbn
+                break
+        subjects = all_dc("subject")
         if subjects:
             meta["tags"] = list(dict.fromkeys(subjects))[:12]
 
@@ -159,7 +271,6 @@ def parse_epub(path: Path) -> dict[str, Any]:
         nav_member = ""
         cover_id = ""
 
-        # Check OPF2 <meta name="cover" content="id"/>
         for m in opf_root.xpath(".//*[local-name()='meta']"):
             if (m.get("name") or "").lower() == "cover" and m.get("content"):
                 cover_id = str(m.get("content")).strip()
@@ -192,7 +303,6 @@ def parse_epub(path: Path) -> dict[str, Any]:
                     meta["cover_member"] = info["href"]
                     break
 
-        # Build TOC label map (href -> title)
         label_map: dict[str, str] = {}
         if ncx_member and ncx_member in names:
             try:
@@ -220,6 +330,7 @@ def parse_epub(path: Path) -> dict[str, Any]:
                 pass
 
         chapters: list[dict[str, str]] = []
+        total_html_bytes = 0
         spine_refs = opf_root.xpath(".//*[local-name()='spine']/*[local-name()='itemref']/@idref")
         for idx, idref in enumerate(spine_refs):
             info = manifest.get(str(idref))
@@ -228,10 +339,20 @@ def parse_epub(path: Path) -> dict[str, Any]:
             member = info["href"]
             if member not in names:
                 continue
+            try:
+                zi = zf.getinfo(member)
+                total_html_bytes += max(0, int(zi.file_size))
+            except KeyError:
+                pass
             title = label_map.get(member) or ""
             if not title:
                 try:
-                    doc = lxml_html.fromstring(zf.read(member))
+                    raw_m = zf.read(member)
+                    try:
+                        doc = lxml_html.fromstring(raw_m)
+                    except Exception:
+                        cleaned_s = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw_m.decode("utf-8", errors="replace"))
+                        doc = lxml_html.fromstring(cleaned_s)
                     h = doc.xpath(".//h1|.//h2|.//title")
                     if h:
                         title = " ".join(h[0].text_content().split()).strip()[:80]
@@ -242,6 +363,8 @@ def parse_epub(path: Path) -> dict[str, Any]:
             chapters.append({"title": title, "member": member})
 
         meta["chapters"] = chapters
+        # Estimate realistic virtual page count from uncompressed XHTML byte length (~1800 bytes per page)
+        meta["estimated_pages"] = max(len(chapters), (total_html_bytes + 1799) // 1800, 1)
 
     with _epub_cache_lock:
         if len(_epub_cache) > 128:
@@ -275,6 +398,15 @@ def read_epub_asset(path: Path, rel_member: str) -> tuple[bytes, str]:
         return zf.read(clean), mime
 
 
+def _is_unsafe_uri(val: str) -> bool:
+    v = re.sub(r"[\s\x00-\x1f]+", "", (val or "")).lower()
+    if v.startswith(("javascript:", "vbscript:", "file:")):
+        return True
+    if v.startswith("data:") and not v.startswith(("data:image/png", "data:image/jpeg", "data:image/webp", "data:image/gif")):
+        return True
+    return False
+
+
 def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_chapter_id: int = 0) -> dict[str, Any]:
     info = parse_epub(path)
     chapters = info.get("chapters") or []
@@ -293,20 +425,21 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
     except Exception:
         cleaned_str = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8", errors="replace"))
         doc = lxml_html.fromstring(cleaned_str)
-    # Remove unsafe tags
-    for bad in doc.xpath(".//script|.//iframe|.//object|.//embed|.//form|.//style|.//link"):
+
+    # Strict allowlist-oriented sanitization
+    for bad in doc.xpath(_UNSAFE_TAGS_XPATH):
         parent = bad.getparent()
         if parent is not None:
             parent.remove(bad)
-    # Remove inline event handlers and javascript: links
+
     for el in doc.iter():
         for attr in list(el.attrib.keys()):
             low = attr.lower()
-            if low.startswith("on") or low == "style":
+            if low.startswith("on") or low in ("style", "srcdoc", "formaction"):
                 del el.attrib[attr]
-            elif low in ("href", "src") and el.attrib[attr].strip().lower().startswith("javascript:"):
+            elif (low in ("href", "src", "action") or low.endswith("href")) and _is_unsafe_uri(el.attrib[attr]):
                 del el.attrib[attr]
-    # Rewrite relative image paths to authenticated EPUB asset endpoint
+
     for img in doc.xpath(".//img[@src]"):
         src = str(img.get("src") or "").strip()
         if not src or src.startswith(("http://", "https://", "data:")):
@@ -315,7 +448,6 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
         img.set("src", f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}")
         img.set("loading", "lazy")
 
-    # Handle SVG <image xlink:href="...">
     for simg in doc.xpath(".//*[local-name()='image']"):
         for attr in list(simg.attrib.keys()):
             if attr.endswith("href"):
@@ -341,17 +473,116 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
     }
 
 
+def search_ebook_text(path: Path, fmt: str, query: str, max_hits: int = 40) -> list[dict[str, Any]]:
+    q = (query or "").strip()
+    if not q or len(q) < 1:
+        return []
+    q_low = q.lower()
+    hits: list[dict[str, Any]] = []
+
+    if fmt == "txt":
+        chs = parse_txt_chapters(path)
+        for idx, c in enumerate(chs):
+            text = c.get("content") or ""
+            low = text.lower()
+            pos = 0
+            while len(hits) < max_hits:
+                f = low.find(q_low, pos)
+                if f < 0:
+                    break
+                start = max(0, f - 36)
+                end = min(len(text), f + len(q) + 56)
+                snippet = re.sub(r"\s+", " ", text[start:end]).strip()
+                hits.append({"chapter_index": idx, "chapter_title": c["title"], "snippet": snippet})
+                pos = f + len(q)
+                break  # 1 representative hit per chapter first, or continue if short
+            if len(hits) >= max_hits:
+                break
+        return hits
+
+    if fmt == "epub":
+        info = parse_epub(path)
+        chs = info.get("chapters") or []
+        with zipfile.ZipFile(path, "r") as zf:
+            for idx, c in enumerate(chs):
+                if len(hits) >= max_hits:
+                    break
+                try:
+                    raw = zf.read(c["member"])
+                    try:
+                        doc = lxml_html.fromstring(raw)
+                    except Exception:
+                        doc = lxml_html.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8", errors="replace")))
+                    text = re.sub(r"\s+", " ", doc.text_content()).strip()
+                except Exception:
+                    continue
+                low = text.lower()
+                f = low.find(q_low)
+                if f >= 0:
+                    start = max(0, f - 36)
+                    end = min(len(text), f + len(q) + 56)
+                    hits.append(
+                        {
+                            "chapter_index": idx,
+                            "chapter_title": c["title"],
+                            "snippet": text[start:end].strip(),
+                        }
+                    )
+        return hits
+    return []
+
+
+def extract_pdf_metadata(path: Path) -> dict[str, Any]:
+    """Extract cleaned PDF Info metadata guarded by global PDFium lock (filters scanner noise)."""
+    out: dict[str, Any] = {}
+    try:
+        import pypdfium2 as pdfium  # type: ignore
+
+        with _pdfium_lock:
+            pdf = pdfium.PdfDocument(str(path))
+            try:
+                raw_meta = pdf.get_metadata_dict() if hasattr(pdf, "get_metadata_dict") else {}
+            finally:
+                pdf.close()
+        if not isinstance(raw_meta, dict):
+            return out
+        author = str(raw_meta.get("Author") or "").strip()
+        creator = str(raw_meta.get("Creator") or "").strip()
+        if (author and _PDF_GARBAGE_AUTHOR_RE.search(author)) or (creator and _PDF_GARBAGE_AUTHOR_RE.search(creator)):
+            return out
+        title = str(raw_meta.get("Title") or "").strip()
+        if title and not _PDF_GARBAGE_TITLE_RE.search(title) and len(title) <= 120:
+            out["title"] = title
+        if author and len(author) <= 80:
+            out["author"] = author
+        subj = str(raw_meta.get("Subject") or "").strip()
+        if subj and not _PDF_GARBAGE_TITLE_RE.search(subj) and subj.lower() != title.lower():
+            if len(subj) >= 20:
+                out["description"] = subj[:1200]
+            else:
+                out.setdefault("tags", []).append(subj)
+        kw = str(raw_meta.get("Keywords") or "").strip()
+        if kw and not _PDF_GARBAGE_TITLE_RE.search(kw):
+            out.setdefault("tags", []).extend([t.strip() for t in re.split(r"[,，;；]", kw) if t.strip()][:8])
+        pub_dt = _parse_date_str(str(raw_meta.get("CreationDate") or ""))
+        if pub_dt:
+            out["publish_date"] = pub_dt
+    except Exception:
+        pass
+    return out
+
+
 def pdf_page_count(path: Path) -> int:
     try:
         import pypdfium2 as pdfium  # type: ignore
 
-        pdf = pdfium.PdfDocument(str(path))
-        try:
-            return len(pdf)
-        finally:
-            pdf.close()
+        with _pdfium_lock:
+            pdf = pdfium.PdfDocument(str(path))
+            try:
+                return max(1, len(pdf))
+            finally:
+                pdf.close()
     except ImportError:
-        # Fast O(1) tail/head inspection for /Pages /Count without reading multi-100MB PDFs into RAM
         try:
             sz = path.stat().st_size
             with open(path, "rb") as f:
@@ -377,21 +608,23 @@ def render_pdf_page(path: Path, page_index: int, dpi: int = 150, webp: bool = Fa
     except ImportError as exc:
         raise RuntimeError("当前运行环境未安装 pypdfium2，请使用 Docker 镜像运行 PDF 渲染") from exc
 
-    pdf = pdfium.PdfDocument(str(path))
-    try:
-        if page_index < 0 or page_index >= len(pdf):
-            raise IndexError("PDF 页码越界")
-        page = pdf[page_index]
-        scale = max(0.75, min(3.0, dpi / 72.0))
-        bitmap = page.render(scale=scale)
-        pil_img: Image.Image = bitmap.to_pil()
-        if pil_img.mode != "RGB":
-            pil_img = pil_img.convert("RGB")
-        buf = io.BytesIO()
-        if webp:
-            pil_img.save(buf, format="WEBP", quality=85, method=1)
-            return buf.getvalue(), "image/webp"
-        pil_img.save(buf, format="PNG")
-        return buf.getvalue(), "image/png"
-    finally:
-        pdf.close()
+    with _pdfium_lock:
+        pdf = pdfium.PdfDocument(str(path))
+        try:
+            if page_index < 0 or page_index >= len(pdf):
+                raise IndexError("PDF 页码越界")
+            page = pdf[page_index]
+            scale = max(0.75, min(3.0, dpi / 72.0))
+            bitmap = page.render(scale=scale)
+            pil_img: Image.Image = bitmap.to_pil()
+        finally:
+            pdf.close()
+
+    if pil_img.mode != "RGB":
+        pil_img = pil_img.convert("RGB")
+    buf = io.BytesIO()
+    if webp:
+        pil_img.save(buf, format="WEBP", quality=85, method=1)
+        return buf.getvalue(), "image/webp"
+    pil_img.save(buf, format="PNG")
+    return buf.getvalue(), "image/png"

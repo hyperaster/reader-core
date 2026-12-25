@@ -17,7 +17,8 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
   const [err, setErr] = useState('');
   const [loading, setLoading] = useState(false);
 
-  const iconSrc = theme === 'light' ? '/icons/icon-light-256.png?v=0.1.0' : '/icons/icon-dark-256.png?v=0.1.0';
+  const iconSrc =
+    theme === 'light' ? `/icons/icon-light-256.png?v=${version}` : `/icons/icon-dark-256.png?v=${version}`;
 
   const submit = async (e: FormEvent) => {
     e.preventDefault();
@@ -51,17 +52,17 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
     <div className="min-h-screen w-full bg-[var(--bg)] text-[var(--text)] relative grid place-items-center p-4">
       <div className="ef-bg-grid" aria-hidden="true" />
       <div className="relative z-[1] w-full max-w-[430px] bg-[var(--surface)] border border-[var(--border-strong)] border-t-4 border-t-[var(--accent-ui)] shadow-[var(--card-shadow)]">
-        <div className="px-5 py-4 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] flex items-center gap-3">
-          <img src={iconSrc} alt="MANGA HUB" className="w-10 h-10 border border-white/20 shrink-0" />
+        <div className="px-5 py-4 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] flex items-center gap-3.5">
+          <img src={iconSrc} alt="MANGA HUB" className="w-[46px] h-[46px] border border-white/20 shrink-0" />
           <div className="min-w-0">
             <div className="flex items-center gap-2">
               <span className="font-extrabold text-[15px] tracking-[0.06em]">MANGA HUB</span>
-              <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[#f3c704] text-[#181a1f] font-extrabold">
+              <span className="ef-mono text-[10.5px] px-1.5 py-[1px] bg-[#f3c704] text-[#181a1f] font-extrabold">
                 V{version}
               </span>
             </div>
             <div className="ef-mono text-[10px] tracking-[0.1em] opacity-75">
-              {setupRequired ? 'INITIALIZE ADMIN // 首次管理员初始化' : 'ACCESS TERMINAL // 统一书库身份校验'}
+              {setupRequired ? 'ADMIN // 首次管理员初始化' : 'ACCESS // 统一书库身份校验'}
             </div>
           </div>
         </div>
@@ -69,11 +70,11 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
         <form onSubmit={submit} className="p-5 flex flex-col gap-3.5">
           <div className="text-[12.5px] text-[var(--text-2)] leading-relaxed">
             {setupRequired
-              ? '首次启动需创建管理员账号，创建后可扫描本地漫画/电子书总书库，并支持创建多用户普通读者账号。'
-              : '请输入账号密码登录 MANGA HUB，所有书架与阅读进度按用户独立隔离保存。'}
+              ? '首次启动需创建管理员账号，创建后可配置本地漫画与文书书库，并支持添加多用户读者账号。'
+              : '请输入账号密码登录 MANGA HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
           </div>
           <Field
-            label="账号名"
+            label="ACCOUNT // 账号名"
             value={username}
             onChange={e => setUsername(e.target.value)}
             autoComplete="username"
@@ -81,17 +82,18 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
             required
           />
           <Field
-            label="密码（至少 6 位）"
+            label="PASSWORD // 登录密码"
             passwordToggle
             value={password}
             onChange={e => setPassword(e.target.value)}
             autoComplete={setupRequired ? 'new-password' : 'current-password'}
+            hint="密码长度至少为 6 位。"
             minLength={6}
             required
           />
           {setupRequired && (
             <Field
-              label="确认密码"
+              label="CONFIRM // 确认密码"
               passwordToggle
               value={confirmPw}
               onChange={e => setConfirmPw(e.target.value)}

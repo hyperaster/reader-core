@@ -4,12 +4,11 @@ import re
 import shutil
 import time
 from typing import Any
-from urllib.parse import urljoin
+from urllib.parse import quote, urljoin
 
 from .. import config, db
 from ..core import http_client
 from .base import SourceAdapter
-from .bridge_adapter import OpdsBridgeAdapter, SuwayomiBridgeAdapter
 from .plugin_loader import PluginSourceAdapter
 from .yaml_engine import YamlSourceAdapter, validate_yaml_source
 
@@ -17,7 +16,9 @@ _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 
 
 def list_sources() -> list[dict[str, Any]]:
-    rows = db.get_conn().execute("SELECT * FROM sources ORDER BY created_at DESC").fetchall()
+    rows = db.get_conn().execute(
+        "SELECT * FROM sources WHERE adapter_type IN ('yaml', 'plugin') ORDER BY created_at DESC"
+    ).fetchall()
     out: list[dict[str, Any]] = []
     for r in rows:
         d = dict(r)
@@ -48,17 +49,31 @@ def build_adapter(source_id: str) -> SourceAdapter:
         return YamlSourceAdapter(row)
     if atype == "plugin":
         return PluginSourceAdapter(row)
-    if atype == "suwayomi":
-        return SuwayomiBridgeAdapter(row)
-    if atype == "opds":
-        return OpdsBridgeAdapter(row)
     raise ValueError(f"不支持的书源类型: {atype}")
+
+
+def make_signed_image_url(source_id: str, raw_url: str) -> str:
+    if not raw_url:
+        return ""
+    sig = http_client.sign_proxy_url(source_id, raw_url)
+    return f"/api/sources/{quote(source_id, safe='')}/image?url={quote(raw_url, safe='')}&sig={sig}"
+
+
+def attach_signed_covers(source_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for it in items:
+        d = dict(it)
+        raw_cov = str(d.get("cover_url") or "")
+        if raw_cov and raw_cov.startswith(("http://", "https://")):
+            d["proxied_cover_url"] = make_signed_image_url(source_id, raw_cov)
+        out.append(d)
+    return out
 
 
 def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, Any]:
     atype = str(payload.get("adapter_type") or "yaml").strip().lower()
-    if atype not in ("yaml", "plugin", "suwayomi", "opds"):
-        raise ValueError("adapter_type 仅支持 yaml / plugin / suwayomi / opds")
+    if atype not in ("yaml", "plugin"):
+        raise ValueError("仅支持 yaml 规则源与 plugin 扩展插件包")
 
     yaml_content = str(payload.get("yaml_content") or "")
     parsed_yaml: dict[str, Any] = {}
@@ -75,24 +90,18 @@ def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, A
     name = str(payload.get("name") or parsed_yaml.get("name") or sid).strip()
     base_url = str(payload.get("base_url") or parsed_yaml.get("base_url") or "").strip()
     if base_url:
-        http_client.validate_http_url(base_url)
-    elif atype in ("suwayomi", "opds"):
-        raise ValueError(f"{atype.upper()} 桥接书源必须填写有效的服务 URL")
+        http_client.validate_http_url(base_url, allow_private=False)
 
     lang = str(payload.get("lang") or parsed_yaml.get("lang") or "zh").strip()
     nsfw = 1 if bool(payload.get("nsfw", parsed_yaml.get("nsfw", False))) else 0
     enabled = 1 if bool(payload.get("enabled", True)) else 0
     use_proxy = 1 if bool(payload.get("use_proxy", False)) else 0
-    version = str(payload.get("version") or parsed_yaml.get("version") or "1.0.0").strip()
+    version = str(payload.get("version") or parsed_yaml.get("version") or "0.1.0").strip()
     repo_url = str(payload.get("repo_url") or "").strip()
     cfg_obj = payload.get("config") if isinstance(payload.get("config"), dict) else {}
     now = int(time.time())
 
     with db.write_tx() as conn:
-        exists = conn.execute("SELECT 1 FROM sources WHERE id = ?", (sid,)).fetchone()
-        if exists and not is_update:
-            # Upsert cleanly when installing from repo or overwriting same id
-            pass
         conn.execute(
             """
             INSERT INTO sources (
@@ -190,7 +199,7 @@ def aggregate_search(query: str, source_ids: list[str] | None = None, page: int 
 
     def _run(sid: str) -> list[dict[str, Any]]:
         ad = build_adapter(sid)
-        return ad.search(query=query, page=page)
+        return attach_signed_covers(sid, ad.search(query=query, page=page))
 
     with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(enabled))) as ex:
         futs = {ex.submit(_run, s["id"]): s for s in enabled}
@@ -209,7 +218,7 @@ def list_repos() -> list[dict[str, Any]]:
 
 
 def add_repo(url: str, name: str = "") -> dict[str, Any]:
-    clean_url = http_client.validate_http_url(url)
+    clean_url = http_client.validate_http_url(url, allow_private=False)
     now = int(time.time())
     rname = name.strip() or clean_url.split("/")[2]
     with db.write_tx() as conn:
@@ -234,11 +243,11 @@ def delete_repo(repo_id: int) -> None:
 def fetch_repo_catalog(repo_id: int, use_proxy: bool = False) -> dict[str, Any]:
     row = db.get_conn().execute("SELECT * FROM source_repos WHERE id = ?", (repo_id,)).fetchone()
     if not row:
-        raise KeyError("书源仓库不存在")
+        raise KeyError("扩展仓库不存在")
     url = str(row["url"])
     now = int(time.time())
     try:
-        st, data, _ = http_client.fetch_json(url, timeout=18.0, use_proxy=use_proxy)
+        st, data, _ = http_client.fetch_json(url, timeout=18.0, use_proxy=use_proxy, allow_private=False)
         if st >= 400:
             raise RuntimeError(f"HTTP {st}")
         raw_items = data.get("sources") if isinstance(data, dict) else (data if isinstance(data, list) else [])
@@ -250,6 +259,9 @@ def fetch_repo_catalog(repo_id: int, use_proxy: bool = False) -> dict[str, Any]:
             for k in ("yaml_url", "download_url"):
                 if item.get(k) and not str(item[k]).startswith(("http://", "https://")):
                     item[k] = urljoin(url, str(item[k]))
+            # Mark whether compatible with pure-Python engine (YAML / Python ZIP vs Android APK)
+            is_apk = bool(item.get("apk")) and not item.get("yaml_url") and not item.get("download_url")
+            item["compatible"] = not is_apk
             items.append(item)
         with db.write_tx() as conn:
             conn.execute(
@@ -266,14 +278,17 @@ def fetch_repo_catalog(repo_id: int, use_proxy: bool = False) -> dict[str, Any]:
         raise
 
 
-def fetch_proxied_image(source_id: str, target_url: str) -> tuple[bytes, str]:
-    http_client.validate_http_url(target_url)
+def fetch_proxied_image(source_id: str, target_url: str, sig: str) -> tuple[bytes, str]:
+    if not http_client.verify_proxy_url(source_id, target_url, sig):
+        raise PermissionError("图片代理签名校验失败")
+    http_client.validate_http_url(target_url, allow_private=False)
     ad = build_adapter(source_id)
     st, hdrs, raw, _ = http_client.fetch(
         target_url,
         headers=ad.image_headers(),
         timeout=25.0,
         use_proxy=ad.use_proxy,
+        allow_private=False,
     )
     if st >= 400:
         raise RuntimeError(f"图片代理失败 HTTP {st}")

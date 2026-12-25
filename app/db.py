@@ -14,8 +14,11 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "auto_scan_hours": 6,
     "browse_layout": "pagination",
     "page_size": 30,
-    "default_reader_mode": "webtoon",
+    "default_reader_mode": "rtl",
+    "default_ebook_mode": "paginated",
     "webp_transcode": True,
+    "show_card_badges": True,
+    "show_card_meta": True,
     "thumb_cache_max_mb": 512,
     "extract_cache_max_mb": 1024,
     "proxy_enabled": False,
@@ -27,6 +30,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "cloud_poll_hours": 4,
     "download_dir": "",
     "show_r18_default": True,
+    # Metadata scraper toggles (ported from emby-bookcover)
+    "auto_scrape": False,
+    "scrape_douban": True,
+    "scrape_bangumi": True,
+    "scrape_openbd": True,
+    "scrape_openlibrary": True,
+    "scrape_dlsite": True,
+    "skip_exam_scrape": True,
 }
 
 _local = threading.local()
@@ -73,6 +84,14 @@ def write_tx() -> Iterator[sqlite3.Connection]:
             raise
 
 
+def check_health() -> bool:
+    try:
+        row = get_conn().execute("SELECT 1 AS ok").fetchone()
+        return bool(row and row["ok"] == 1)
+    except Exception:
+        return False
+
+
 def init_db() -> None:
     config.ensure_dirs()
     with write_tx() as conn:
@@ -110,7 +129,7 @@ def init_db() -> None:
                 tags_json TEXT NOT NULL DEFAULT '[]',
                 rating_age TEXT NOT NULL DEFAULT 'all',
                 region TEXT NOT NULL DEFAULT '',
-                status TEXT NOT NULL DEFAULT 'ongoing',
+                status TEXT NOT NULL DEFAULT 'completed',
                 root_path TEXT UNIQUE NOT NULL,
                 dir_mtime REAL NOT NULL DEFAULT 0,
                 cover_path TEXT NOT NULL DEFAULT '',
@@ -128,6 +147,12 @@ def init_db() -> None:
                 lang TEXT NOT NULL DEFAULT '',
                 publish_date TEXT NOT NULL DEFAULT '',
                 is_multi_volume INTEGER NOT NULL DEFAULT 0,
+                publisher TEXT NOT NULL DEFAULT '',
+                isbn TEXT NOT NULL DEFAULT '',
+                community_rating REAL NOT NULL DEFAULT 0,
+                metadata_source TEXT NOT NULL DEFAULT '',
+                scraped_at INTEGER NOT NULL DEFAULT 0,
+                provider_ids_json TEXT NOT NULL DEFAULT '{}',
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
@@ -168,6 +193,28 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON user_progress(user_id, updated_at DESC);
 
+            CREATE TABLE IF NOT EXISTS user_book_prefs (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                prefs_json TEXT NOT NULL DEFAULT '{}',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, book_id)
+            );
+
+            CREATE TABLE IF NOT EXISTS user_bookmarks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
+                chapter_id INTEGER NOT NULL DEFAULT 0,
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                chapter_title TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0,
+                scroll_pct REAL NOT NULL DEFAULT 0,
+                label TEXT NOT NULL DEFAULT '',
+                created_at INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_bookmarks_user_book ON user_bookmarks(user_id, book_id, created_at DESC);
+
             CREATE TABLE IF NOT EXISTS shelves (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -196,6 +243,7 @@ def init_db() -> None:
                 added_at INTEGER NOT NULL
             );
             CREATE INDEX IF NOT EXISTS idx_shelf_items_user ON shelf_items(user_id, shelf_id);
+            CREATE INDEX IF NOT EXISTS idx_shelf_items_local_book ON shelf_items(user_id, item_type, book_id);
 
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY,
@@ -248,7 +296,7 @@ def init_db() -> None:
             """
         )
 
-        # Ensure schema migrations for existing v0.1.0 databases
+        # Safe schema migrations for existing v0.1.0 / v0.1.1 databases
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(books)").fetchall()}
         migrations = [
             ("library_name", "TEXT NOT NULL DEFAULT ''"),
@@ -257,6 +305,12 @@ def init_db() -> None:
             ("lang", "TEXT NOT NULL DEFAULT ''"),
             ("publish_date", "TEXT NOT NULL DEFAULT ''"),
             ("is_multi_volume", "INTEGER NOT NULL DEFAULT 0"),
+            ("publisher", "TEXT NOT NULL DEFAULT ''"),
+            ("isbn", "TEXT NOT NULL DEFAULT ''"),
+            ("community_rating", "REAL NOT NULL DEFAULT 0"),
+            ("metadata_source", "TEXT NOT NULL DEFAULT ''"),
+            ("scraped_at", "INTEGER NOT NULL DEFAULT 0"),
+            ("provider_ids_json", "TEXT NOT NULL DEFAULT '{}'"),
         ]
         for col_name, col_def in migrations:
             if col_name not in cols:
@@ -264,6 +318,12 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_lib ON books(library_name)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_cat ON books(category)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_col ON books(collection)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_author ON books(author)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_lang ON books(lang)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_pub ON books(publish_date DESC)")
+
+        # Remove legacy removed bridge sources (suwayomi / opds) cleanly if present
+        conn.execute("DELETE FROM sources WHERE adapter_type IN ('suwayomi', 'opds')")
 
         # Ensure default settings rows exist
         for k, v in DEFAULT_SETTINGS.items():

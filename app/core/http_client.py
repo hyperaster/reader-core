@@ -1,13 +1,15 @@
+import hashlib
+import hmac
+import ipaddress
+import socket
 import threading
 import time
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 
 import urllib3
 
-from .. import db
-
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+from .. import auth, db
 
 DEFAULT_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -19,9 +21,8 @@ _direct_pool: urllib3.PoolManager | None = None
 _proxy_pools: dict[str, urllib3.ProxyManager] = {}
 
 
-def _redirect_retry() -> urllib3.Retry:
-    # Follow HTTP 301/302/307/308 redirects cleanly without retrying transport errors
-    return urllib3.Retry(total=5, connect=0, read=0, status=0, other=0, redirect=5)
+def _no_redirect_retry() -> urllib3.Retry:
+    return urllib3.Retry(total=0, connect=0, read=0, status=0, other=0, redirect=False)
 
 
 def _get_pool(proxy_url: str = "") -> urllib3.PoolManager:
@@ -33,16 +34,14 @@ def _get_pool(proxy_url: str = "") -> urllib3.PoolManager:
                 p = urllib3.ProxyManager(
                     proxy_url,
                     maxsize=16,
-                    retries=_redirect_retry(),
-                    cert_reqs="CERT_NONE",
+                    retries=_no_redirect_retry(),
                 )
                 _proxy_pools[proxy_url] = p
             return p
         if _direct_pool is None:
             _direct_pool = urllib3.PoolManager(
                 maxsize=24,
-                retries=_redirect_retry(),
-                cert_reqs="CERT_NONE",
+                retries=_no_redirect_retry(),
             )
         return _direct_pool
 
@@ -56,12 +55,50 @@ def resolve_proxy(use_proxy: bool) -> str:
     return str(s.get("proxy_url") or "").strip()
 
 
-def validate_http_url(url: str) -> str:
+def is_private_or_loopback_host(host: str) -> bool:
+    h = (host or "").strip().lower().strip("[]")
+    if not h:
+        return True
+    if h in ("localhost", "localhost.localdomain") or h.endswith(".local") or h.endswith(".internal"):
+        return True
+    try:
+        ip = ipaddress.ip_address(h)
+        return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
+    except ValueError:
+        pass
+    try:
+        infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
+        for info in infos:
+            addr = info[4][0]
+            ip = ipaddress.ip_address(addr)
+            if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
+                return True
+    except OSError:
+        # Unresolvable host will fail cleanly during connect; only block known private IPs
+        return False
+    return False
+
+
+def validate_http_url(url: str, *, allow_private: bool = True) -> str:
     u = (url or "").strip()
     parsed = urlparse(u)
-    if parsed.scheme not in ("http", "https") or not parsed.netloc:
+    if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError("仅支持有效的 http/https URL")
+    if not allow_private and is_private_or_loopback_host(parsed.hostname):
+        raise PermissionError("拒绝访问内网或回环地址 (SSRF 防护)")
     return u
+
+
+def sign_proxy_url(source_id: str, target_url: str) -> str:
+    msg = f"img|{source_id}|{target_url}".encode("utf-8")
+    return hmac.new(auth.get_secret(), msg, hashlib.sha256).hexdigest()[:24]
+
+
+def verify_proxy_url(source_id: str, target_url: str, sig: str) -> bool:
+    if not sig:
+        return False
+    expected = sign_proxy_url(source_id, target_url)
+    return hmac.compare_digest(expected, sig)
 
 
 def fetch(
@@ -72,6 +109,8 @@ def fetch(
     timeout: float = 15.0,
     use_proxy: bool = False,
     proxy_url_override: str = "",
+    allow_private: bool = True,
+    max_redirects: int = 5,
 ) -> tuple[int, dict[str, str], bytes, int]:
     t0 = time.monotonic()
     hdrs = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
@@ -79,17 +118,33 @@ def fetch(
         hdrs.update(headers)
     proxy_url = proxy_url_override or resolve_proxy(use_proxy)
     pool = _get_pool(proxy_url)
-    resp = pool.request(
-        method.upper(),
-        url,
-        headers=hdrs,
-        body=body,
-        timeout=urllib3.Timeout(connect=min(8.0, timeout), read=timeout),
-        retries=_redirect_retry(),
-    )
-    elapsed_ms = int((time.monotonic() - t0) * 1000)
-    resp_headers = {k.lower(): v for k, v in resp.headers.items()}
-    return int(resp.status), resp_headers, resp.data, elapsed_ms
+
+    cur_url = validate_http_url(url, allow_private=allow_private)
+    cur_method = method.upper()
+    cur_body = body
+
+    for _ in range(max_redirects + 1):
+        resp = pool.request(
+            cur_method,
+            cur_url,
+            headers=hdrs,
+            body=cur_body,
+            timeout=urllib3.Timeout(connect=min(4.5, timeout), read=timeout),
+            retries=_no_redirect_retry(),
+        )
+        status = int(resp.status)
+        resp_headers = {k.lower(): v for k, v in resp.headers.items()}
+        if status in (301, 302, 303, 307, 308) and resp_headers.get("location"):
+            next_url = urljoin(cur_url, resp_headers["location"])
+            cur_url = validate_http_url(next_url, allow_private=allow_private)
+            if status == 303 or (status in (301, 302) and cur_method == "POST"):
+                cur_method = "GET"
+                cur_body = None
+            continue
+        elapsed_ms = int((time.monotonic() - t0) * 1000)
+        return status, resp_headers, resp.data, elapsed_ms
+
+    raise RuntimeError("重定向次数过多")
 
 
 def fetch_json(
@@ -99,9 +154,18 @@ def fetch_json(
     body: bytes | None = None,
     timeout: float = 15.0,
     use_proxy: bool = False,
+    allow_private: bool = True,
 ) -> tuple[int, Any, int]:
     import json
 
-    st, _, raw, ms = fetch(url, method=method, headers=headers, body=body, timeout=timeout, use_proxy=use_proxy)
+    st, _, raw, ms = fetch(
+        url,
+        method=method,
+        headers=headers,
+        body=body,
+        timeout=timeout,
+        use_proxy=use_proxy,
+        allow_private=allow_private,
+    )
     data = json.loads(raw.decode("utf-8", errors="replace")) if raw else {}
     return st, data, ms

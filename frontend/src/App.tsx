@@ -21,7 +21,7 @@ import { ShelfPage } from './pages/ShelfPage';
 import { SourcesPage } from './pages/SourcesPage';
 
 const NAV_ITEMS: NavItem[] = [
-  { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 / 本地总书库与电子书目录' },
+  { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 / 本地漫画与文书总书库' },
   { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 / 云端扩展书源与聚合检索' },
   { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 / 统一书架与追更归档' },
   { id: 'history', idx: '04', cn: '阅读记录', mobileCn: '记录', en: 'HISTORY', crumb: '04 / 最近阅读与进度续读' },
@@ -40,17 +40,22 @@ function MangaHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.1.0');
+  const [version, setVersion] = useState('0.1.2');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
     page_size: 30,
-    default_reader_mode: 'webtoon',
+    default_reader_mode: 'rtl',
+    default_ebook_mode: 'paginated',
     webp_transcode: true,
+    show_card_badges: true,
+    show_card_meta: true,
+    stream_mode: 'NONE',
   });
 
   const [activeTab, setActiveTab] = useState<string>(parseInitialTab);
   const [selectedBookId, setSelectedBookId] = useState<number | null>(null);
+  const [selectedBookTitle, setSelectedBookTitle] = useState<string>('');
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
 
@@ -59,7 +64,7 @@ function MangaHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.1.0');
+      setVersion(res.version || '0.1.2');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -81,6 +86,27 @@ function MangaHubApp() {
     void fetchSession();
   }, [fetchSession]);
 
+  // Dynamic browser document.title synced with active tab / open book / reader
+  useEffect(() => {
+    if (readerSession) {
+      document.title = `${readerSession.title} · MANGA HUB`;
+      return;
+    }
+    if (selectedBookId && selectedBookTitle) {
+      document.title = `${selectedBookTitle} · MANGA HUB`;
+      return;
+    }
+    const nav = NAV_ITEMS.find(n => n.id === activeTab);
+    document.title = nav ? `${nav.cn} · MANGA HUB` : 'MANGA HUB';
+  }, [activeTab, selectedBookId, selectedBookTitle, readerSession]);
+
+  const handleLogout = useCallback(async () => {
+    await api.logout();
+    setUser(null);
+    setSelectedBookId(null);
+    setReaderSession(null);
+  }, []);
+
   const routeHash = useMemo(() => `#/${activeTab}`, [activeTab]);
   const handleExternalHash = useCallback((hash: string) => {
     const clean = hash.replace(/^#\/?/, '').split('/')[0];
@@ -89,7 +115,14 @@ function MangaHubApp() {
 
   useNavHistory(
     [
-      { id: 'detail', active: selectedBookId !== null, onBack: () => setSelectedBookId(null) },
+      {
+        id: 'detail',
+        active: selectedBookId !== null,
+        onBack: () => {
+          setSelectedBookId(null);
+          setSelectedBookTitle('');
+        },
+      },
       { id: 'reader', active: readerSession !== null, onBack: () => setReaderSession(null) },
     ],
     routeHash,
@@ -148,24 +181,24 @@ function MangaHubApp() {
               const res = await api.updatePassword(curPw, newPw);
               setUser(res.user);
             }}
-            onLogout={async () => {
-              await api.logout();
-              setUser(null);
-            }}
+            onLogout={handleLogout}
           />
         }
         sysMeta={[
-          { label: 'CORE', value: `V${version}` },
-          { label: 'ROLE', value: user.is_admin ? 'ADMIN' : 'READER' },
-          { label: 'ENGINE', value: 'CBZ/7Z/EPUB/PDF' },
+          { label: 'ENGINE', value: 'PYTHON 3.12' },
+          { label: 'UI', value: 'REACT 19' },
+          { label: 'STREAM', value: settings.stream_mode || (settings.ntfy_enabled ? 'NTFY' : 'NONE') },
         ]}
       >
         {activeTab === 'library' && (
           <LibraryPage
-            isAdmin={user.is_admin}
             settings={settings}
             refreshTick={refreshTick}
-            onSelectBook={setSelectedBookId}
+            onSelectBook={id => {
+              setSelectedBookTitle('');
+              setSelectedBookId(id);
+            }}
+            onShelfChanged={bumpRefresh}
           />
         )}
         {activeTab === 'sources' && (
@@ -178,14 +211,20 @@ function MangaHubApp() {
         {activeTab === 'shelf' && (
           <ShelfPage
             refreshTick={refreshTick}
-            onSelectLocalBook={setSelectedBookId}
+            onSelectLocalBook={id => {
+              setSelectedBookTitle('');
+              setSelectedBookId(id);
+            }}
             onOpenReader={setReaderSession}
           />
         )}
         {activeTab === 'history' && (
           <HistoryPage
             refreshTick={refreshTick}
-            onSelectLocalBook={setSelectedBookId}
+            onSelectLocalBook={id => {
+              setSelectedBookTitle('');
+              setSelectedBookId(id);
+            }}
             onOpenReader={setReaderSession}
           />
         )}
@@ -193,6 +232,9 @@ function MangaHubApp() {
           <SettingsPage
             currentUser={user}
             onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
+            onUserUpdated={setUser}
+            onLogout={handleLogout}
+            onLibraryChanged={bumpRefresh}
           />
         )}
       </AppShell>
@@ -200,21 +242,27 @@ function MangaHubApp() {
       <BookDetailModal
         bookId={selectedBookId}
         isAdmin={user.is_admin}
-        onClose={() => setSelectedBookId(null)}
+        onClose={() => {
+          setSelectedBookId(null);
+          setSelectedBookTitle('');
+        }}
         onOpenReader={setReaderSession}
         onChanged={bumpRefresh}
+        onBookLoaded={setSelectedBookTitle}
       />
 
       <MangaReaderModal
         session={readerSession}
-        defaultMode={settings.default_reader_mode || 'webtoon'}
-        defaultWebp={settings.webp_transcode ?? true}
+        settings={settings}
+        onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
         onClose={() => setReaderSession(null)}
         onProgressSaved={bumpRefresh}
       />
 
       <EbookReaderModal
         session={readerSession}
+        settings={settings}
+        onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
         onClose={() => setReaderSession(null)}
         onProgressSaved={bumpRefresh}
       />
@@ -225,7 +273,7 @@ function MangaHubApp() {
 export default function App() {
   return (
     <ErrorBoundary>
-      <ToastProvider>
+      <ToastProvider position="top-center">
         <DialogProvider>
           <MangaHubApp />
         </DialogProvider>

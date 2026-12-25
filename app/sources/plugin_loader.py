@@ -12,12 +12,24 @@ from .. import config
 from .base import SourceAdapter
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
+_MAX_PLUGIN_FILES = 200
+_MAX_PLUGIN_UNCOMPRESSED = 32 * 1024 * 1024  # 32 MB anti-zip-bomb guard
 
 
 def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
     config.ensure_dirs()
+    if len(zip_bytes) > 20 * 1024 * 1024:
+        raise ValueError("插件压缩包超过 20 MB 限制")
+
     with zipfile.ZipFile(io.BytesIO(zip_bytes), "r") as zf:
-        names = zf.namelist()
+        infos = zf.infolist()
+        if len(infos) > _MAX_PLUGIN_FILES:
+            raise ValueError(f"插件包内文件数量超过上限 ({_MAX_PLUGIN_FILES})")
+        total_uncompressed = sum(max(0, i.file_size) for i in infos)
+        if total_uncompressed > _MAX_PLUGIN_UNCOMPRESSED:
+            raise ValueError("插件解压后体积超过 32 MB 安全限制")
+
+        names = [i.filename for i in infos]
         manifest_member = next((n for n in names if os.path.basename(n) == "manifest.json"), "")
         if not manifest_member:
             raise ValueError("插件压缩包缺少 manifest.json")
@@ -25,7 +37,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
         pid = str(manifest.get("id") or "").strip().lower()
         name = str(manifest.get("name") or pid).strip()
         if not _ID_RE.match(pid):
-            raise ValueError("manifest.json 中的 id 必须为 2~49 位小写字母/数字/连字符")
+            raise ValueError("manifest.json 中的 id 必须为 2~49 位小写字母、数字、下划线或连字符")
 
         root_prefix = os.path.dirname(manifest_member)
         target = (config.PLUGINS_DIR / pid).resolve()
@@ -34,6 +46,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
         shutil.rmtree(target, ignore_errors=True)
         target.mkdir(parents=True, exist_ok=True)
 
+        written_bytes = 0
         for member in names:
             if member.endswith("/") or "__MACOSX" in member:
                 continue
@@ -43,8 +56,13 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
             dst = (target / rel).resolve()
             if os.path.commonpath([str(target), str(dst)]) != str(target):
                 continue
+            raw_entry = zf.read(member)
+            written_bytes += len(raw_entry)
+            if written_bytes > _MAX_PLUGIN_UNCOMPRESSED:
+                shutil.rmtree(target, ignore_errors=True)
+                raise ValueError("插件解压后体积超过安全上限")
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_bytes(zf.read(member))
+            dst.write_bytes(raw_entry)
 
         if not (target / "source.py").is_file():
             shutil.rmtree(target, ignore_errors=True)
@@ -53,7 +71,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
         return {
             "id": pid,
             "name": name,
-            "version": str(manifest.get("version") or "1.0.0"),
+            "version": str(manifest.get("version") or "0.1.0"),
             "base_url": str(manifest.get("base_url") or ""),
             "lang": str(manifest.get("lang") or "zh"),
             "nsfw": bool(manifest.get("nsfw", False)),

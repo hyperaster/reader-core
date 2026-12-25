@@ -21,6 +21,7 @@ export interface BookItem {
   id: number;
   kind: 'manga' | 'ebook';
   format: string;
+  format_badge: string;
   title: string;
   original_title?: string;
   author: string;
@@ -39,6 +40,11 @@ export interface BookItem {
   collection?: string;
   lang?: string;
   publish_date?: string;
+  publisher?: string;
+  isbn?: string;
+  community_rating?: number;
+  metadata_source?: string;
+  scraped_at?: number;
   is_multi_volume?: boolean;
   manual_override?: boolean;
   in_shelf?: boolean;
@@ -59,6 +65,14 @@ export interface FacetEntry {
   count: number;
 }
 
+export interface LibraryFacets {
+  categories: FacetEntry[];
+  authors: FacetEntry[];
+  langs: FacetEntry[];
+  formats: FacetEntry[];
+  ratings: FacetEntry[];
+}
+
 export interface ChapterItem {
   id: number;
   book_id: number;
@@ -72,19 +86,6 @@ export interface ChapterItem {
   is_solid: boolean;
 }
 
-export interface LibraryStats {
-  total_books: number;
-  manga_count: number;
-  ebook_count: number;
-  total_chapters: number;
-  total_size_bytes: number;
-  reading_count: number;
-  completed_count: number;
-  shelf_count: number;
-  unread_cloud: number;
-  scan: ScanStatus;
-}
-
 export interface ScanStatus {
   running: boolean;
   started_at: number;
@@ -96,10 +97,52 @@ export interface ScanStatus {
   errors: string[];
 }
 
+export interface ScrapeStatus {
+  running: boolean;
+  started_at: number;
+  finished_at: number;
+  total: number;
+  processed: number;
+  scraped: number;
+  failed: number;
+  current_item: string;
+  last_error: string;
+}
+
+export interface ScrapeCandidate {
+  source: string;
+  provider_id: string;
+  title: string;
+  original_title?: string;
+  author?: string;
+  description?: string;
+  publisher?: string;
+  isbn?: string;
+  publish_date?: string;
+  community_rating?: number;
+  tags?: string[];
+  rating_age?: string;
+}
+
+export interface LibraryStats {
+  total_books: number;
+  manga_count: number;
+  ebook_count: number;
+  scraped_count: number;
+  total_chapters: number;
+  total_size_bytes: number;
+  reading_count: number;
+  completed_count: number;
+  shelf_count: number;
+  unread_cloud: number;
+  scan: ScanStatus;
+  scrape?: ScrapeStatus;
+}
+
 export interface SourceItem {
   id: string;
   name: string;
-  adapter_type: 'yaml' | 'plugin' | 'suwayomi' | 'opds';
+  adapter_type: 'yaml' | 'plugin';
   enabled: boolean;
   base_url: string;
   lang: string;
@@ -132,6 +175,7 @@ export interface CloudBookItem {
   author?: string;
   description?: string;
   cover_url: string;
+  proxied_cover_url?: string;
   tags?: string[];
 }
 
@@ -157,6 +201,7 @@ export interface ShelfItem {
   title: string;
   author: string;
   cover_url: string;
+  format_badge?: string;
   track_updates: boolean;
   latest_chapter: string;
   known_chapter_count: number;
@@ -164,7 +209,9 @@ export interface ShelfItem {
   local_kind?: 'manga' | 'ebook';
   local_format?: string;
   local_chapters?: number;
-  local_rating?: 'all' | 'r18';
+  local_pages?: number;
+  local_rating?: 'all' | 'r15' | 'r18';
+  local_lang?: string;
   prog_chapter_title?: string;
   prog_page_index?: number;
   prog_total_pages?: number;
@@ -177,9 +224,22 @@ export interface HistoryItem extends ProgressInfo {
   author: string;
   kind: 'manga' | 'ebook';
   format: string;
-  rating_age: 'all' | 'r18';
+  format_badge: string;
+  rating_age: 'all' | 'r15' | 'r18';
   chapter_count: number;
   cover_url: string;
+}
+
+export interface BookmarkItem {
+  id: number;
+  book_id: number;
+  chapter_id: number;
+  chapter_index: number;
+  chapter_title: string;
+  page_index: number;
+  scroll_pct: number;
+  label: string;
+  created_at: number;
 }
 
 export interface DownloadJob {
@@ -195,6 +255,9 @@ export interface DownloadJob {
   updated_at: number;
 }
 
+export type ImageReaderMode = 'rtl' | 'ltr' | 'rtl_spread' | 'ltr_spread' | 'webtoon' | 'webtoon_gap';
+export type EbookViewMode = 'paginated' | 'scroll';
+
 export interface AppSettings {
   library_root: string;
   library_roots: LibraryRootConfig[];
@@ -202,8 +265,11 @@ export interface AppSettings {
   auto_scan_hours: number;
   browse_layout: 'pagination' | 'waterfall';
   page_size: number;
-  default_reader_mode: 'webtoon' | 'rtl' | 'ltr' | 'spread';
+  default_reader_mode: ImageReaderMode;
+  default_ebook_mode: EbookViewMode;
   webp_transcode: boolean;
+  show_card_badges: boolean;
+  show_card_meta: boolean;
   thumb_cache_max_mb: number;
   extract_cache_max_mb: number;
   proxy_enabled: boolean;
@@ -215,6 +281,15 @@ export interface AppSettings {
   cloud_poll_hours: number;
   download_dir: string;
   show_r18_default: boolean;
+  auto_scrape: boolean;
+  scrape_douban: boolean;
+  scrape_bangumi: boolean;
+  scrape_openbd: boolean;
+  scrape_openlibrary: boolean;
+  scrape_dlsite: boolean;
+  skip_exam_scrape: boolean;
+  stream_mode?: 'NTFY' | 'NONE';
+  category_reader_defaults?: Record<string, Record<string, unknown>>;
 }
 
 export interface ReaderSession {
@@ -223,6 +298,9 @@ export interface ReaderSession {
   bookId?: number;
   title: string;
   format: string;
+  kind?: 'manga' | 'ebook';
+  category?: string;
+  lang?: string;
   // For local image chapters
   chapters?: ChapterItem[];
   chapterIndex?: number;
@@ -280,42 +358,75 @@ export const api = {
       body: JSON.stringify({ current_password, new_password }),
     }),
   updatePrefs: (prefs: Record<string, unknown>) =>
-    req<{ ok: boolean; prefs: Record<string, unknown> }>('/api/auth/prefs', { method: 'PUT', body: JSON.stringify(prefs) }),
+    req<{ ok: boolean; prefs: Record<string, unknown>; settings: Partial<AppSettings> }>('/api/auth/prefs', {
+      method: 'PUT',
+      body: JSON.stringify(prefs),
+    }),
 
   // Library
   libraryStats: () => req<{ ok: boolean; stats: LibraryStats }>('/api/library/stats'),
-  libraryFacets: (params: Record<string, string> = {}) => {
+  libraryFacets: (params: Record<string, string> = {}, signal?: AbortSignal) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v) sp.set(k, v);
     });
     const qs = sp.toString();
-    return req<{
-      ok: boolean;
-      libraries: FacetEntry[];
-      categories: FacetEntry[];
-      collections: FacetEntry[];
-      langs: FacetEntry[];
-    }>(`/api/library/facets${qs ? `?${qs}` : ''}`);
+    return req<{ ok: boolean } & LibraryFacets>(`/api/library/facets${qs ? `?${qs}` : ''}`, { signal });
   },
-  listBooks: (params: Record<string, string | number>) => {
+  listBooks: (params: Record<string, string | number>, signal?: AbortSignal) => {
     const sp = new URLSearchParams();
     Object.entries(params).forEach(([k, v]) => {
       if (v !== '' && v !== undefined && v !== null) sp.set(k, String(v));
     });
     return req<{ ok: boolean; items: BookItem[]; total: number; page: number; page_size: number; total_pages: number }>(
       `/api/library/books?${sp.toString()}`,
+      { signal },
     );
   },
   bookDetail: (id: number) => req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`),
   updateBookMeta: (id: number, patch: Record<string, unknown>) =>
     req<{ ok: boolean; book: BookItem }>(`/api/admin/books/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
-  deleteBook: (id: number) => req<{ ok: boolean }>(`/api/admin/books/${id}`, { method: 'DELETE' }),
   triggerScan: (force = false) =>
     req<{ ok: boolean; scan: ScanStatus }>('/api/admin/scan', { method: 'POST', body: JSON.stringify({ force }) }),
   scanStatus: () => req<{ ok: boolean } & ScanStatus>('/api/admin/scan/status'),
 
-  // Reader
+  // Metadata Scraper
+  triggerScrapeMissing: (limit = 300) =>
+    req<{ ok: boolean; scrape: ScrapeStatus }>('/api/admin/scrape/missing', {
+      method: 'POST',
+      body: JSON.stringify({ limit }),
+    }),
+  scrapeStatus: () => req<{ ok: boolean } & ScrapeStatus>('/api/admin/scrape/status'),
+  scrapeBook: (bookId: number) =>
+    req<{ ok: boolean; book: BookItem; source: string }>(`/api/admin/books/${bookId}/scrape`, {
+      method: 'POST',
+      body: '{}',
+    }),
+  searchScrapeCandidates: (bookId: number, q: string) =>
+    req<{ ok: boolean; items: ScrapeCandidate[] }>(
+      `/api/admin/books/${bookId}/scrape/search?q=${encodeURIComponent(q)}`,
+    ),
+  applyScrapeCandidate: (bookId: number, cand: ScrapeCandidate & { overwrite_title?: boolean }) =>
+    req<{ ok: boolean; book: BookItem }>(`/api/admin/books/${bookId}/scrape/apply`, {
+      method: 'POST',
+      body: JSON.stringify(cand),
+    }),
+
+  // Reader & Per-Book Memory & Bookmarks
+  getBookPrefs: (bookId: number) => req<{ ok: boolean; prefs: Record<string, unknown> }>(`/api/reader/book-prefs/${bookId}`),
+  saveBookPrefs: (bookId: number, patch: Record<string, unknown>) =>
+    req<{ ok: boolean; prefs: Record<string, unknown> }>(`/api/reader/book-prefs/${bookId}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
+  listBookmarks: (bookId: number) => req<{ ok: boolean; items: BookmarkItem[] }>(`/api/reader/bookmarks/${bookId}`),
+  addBookmark: (bookId: number, payload: Record<string, unknown>) =>
+    req<{ ok: boolean; item: BookmarkItem }>(`/api/reader/bookmarks/${bookId}`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  deleteBookmark: (bookId: number, bmId: number) =>
+    req<{ ok: boolean }>(`/api/reader/bookmarks/${bookId}/${bmId}`, { method: 'DELETE' }),
   chapterPages: (chapterId: number) =>
     req<{ ok: boolean; chapter_id: number; format: string; is_solid: boolean; pages: { index: number; name: string; url: string }[] }>(
       `/api/reader/chapters/${chapterId}/pages`,
@@ -328,11 +439,27 @@ export const api = {
     req<{ ok: boolean; index: number; total: number; title: string; html: string }>(
       `/api/reader/ebook/${bookId}/chapter/${idx}${chapterId ? `?chapter_id=${chapterId}` : ''}`,
     ),
+  ebookSearch: (bookId: number, q: string, chapterId?: number) => {
+    const sp = new URLSearchParams({ q });
+    if (chapterId) sp.set('chapter_id', String(chapterId));
+    return req<{ ok: boolean; hits: { chapter_index: number; chapter_title: string; snippet: string }[] }>(
+      `/api/reader/ebook/${bookId}/search?${sp.toString()}`,
+    );
+  },
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // History
-  history: () => req<{ ok: boolean; items: HistoryItem[] }>('/api/history'),
+  // History (paginated)
+  history: (page = 1, pageSize = 40) =>
+    req<{
+      ok: boolean;
+      items: HistoryItem[];
+      total: number;
+      reading_count: number;
+      completed_count: number;
+      page: number;
+      has_more: boolean;
+    }>(`/api/history?page=${page}&page_size=${pageSize}`),
   deleteHistory: (bookId: number) => req<{ ok: boolean }>(`/api/history/${bookId}`, { method: 'DELETE' }),
 
   // Shelves
@@ -340,6 +467,8 @@ export const api = {
     req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves'),
   createShelf: (name: string) =>
     req<{ ok: boolean; shelf: ShelfGroup }>('/api/shelves', { method: 'POST', body: JSON.stringify({ name }) }),
+  renameShelf: (id: number, name: string) =>
+    req<{ ok: boolean; shelf: ShelfGroup }>(`/api/shelves/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteShelf: (id: number) => req<{ ok: boolean }>(`/api/shelves/${id}`, { method: 'DELETE' }),
   addShelfItem: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; id: number }>('/api/shelves/items', { method: 'POST', body: JSON.stringify(payload) }),
@@ -350,7 +479,7 @@ export const api = {
       { method: 'POST', body: '{}' },
     ),
 
-  // Cloud Sources
+  // Cloud Sources (YAML + Python ZIP + Extension Repos)
   listSources: () => req<{ ok: boolean; items: SourceItem[] }>('/api/sources'),
   yamlSpec: () => req<{ ok: boolean; spec: string }>('/api/sources/yaml-spec'),
   createSource: (payload: Record<string, unknown>) =>
@@ -436,6 +565,7 @@ export const api = {
       settings: Partial<AppSettings>;
       cache?: { thumb_bytes: number; thumb_files: number; extracted_bytes: number; extracted_files: number };
       scan?: ScanStatus;
+      scrape?: ScrapeStatus;
       is_admin: boolean;
     }>('/api/settings'),
   saveSettings: (patch: Partial<AppSettings>) =>
@@ -453,6 +583,11 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ username, password, is_admin }),
     }),
+  updateUser: (id: number, patch: { username?: string; password?: string; is_admin?: boolean }) =>
+    req<{ ok: boolean; user: User }>(`/api/admin/users/${id}`, {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    }),
   deleteUser: (id: number) => req<{ ok: boolean }>(`/api/admin/users/${id}`, { method: 'DELETE' }),
 };
 
@@ -469,11 +604,24 @@ export function formatBytes(bytes: number): string {
 }
 
 export function formatRelTime(ts?: number): string {
-  if (!ts) return '未记录';
+  if (!ts) return '--';
   const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
   if (diff < 60) return '刚刚';
   if (diff < 3600) return `${Math.floor(diff / 60)} 分钟前`;
   if (diff < 86400) return `${Math.floor(diff / 3600)} 小时前`;
   if (diff < 30 * 86400) return `${Math.floor(diff / 86400)} 天前`;
   return new Date(ts * 1000).toLocaleDateString('zh-CN');
+}
+
+export function formatRelTimeEn(ts?: number): string {
+  if (!ts) return 'NONE';
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts);
+  if (diff < 60) return 'JUST NOW';
+  if (diff < 3600) return `${Math.floor(diff / 60)}M AGO`;
+  if (diff < 86400) return `${Math.floor(diff / 3600)}H AGO`;
+  if (diff < 30 * 86400) return `${Math.floor(diff / 86400)}D AGO`;
+  const d = new Date(ts * 1000);
+  const mm = String(d.getMonth() + 1).padStart(2, '0');
+  const dd = String(d.getDate()).padStart(2, '0');
+  return `${mm}-${dd}`;
 }

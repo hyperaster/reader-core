@@ -3,6 +3,7 @@ import hashlib
 import hmac
 import json
 import secrets
+import threading
 import time
 from typing import Any
 
@@ -12,13 +13,48 @@ COOKIE_NAME = "mghub_session"
 TOKEN_TTL_SEC = 30 * 86400
 PBKDF2_ITERS = 210_000
 
+_setup_lock = threading.Lock()
+_rate_lock = threading.Lock()
+_login_failures: dict[str, list[float]] = {}
+_LOGIN_WINDOW_SEC = 900.0
+_LOGIN_MAX_FAILS = 10
 
-def _get_secret() -> bytes:
+
+def get_secret() -> bytes:
     s = db.get_meta("auth_secret")
     if not s:
         s = secrets.token_hex(32)
         db.set_meta("auth_secret", s)
     return s.encode("utf-8")
+
+
+def check_login_rate_limit(key: str) -> tuple[bool, int]:
+    now = time.monotonic()
+    with _rate_lock:
+        arr = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SEC]
+        if not arr:
+            _login_failures.pop(key, None)
+            return True, 0
+        _login_failures[key] = arr
+        if len(arr) >= _LOGIN_MAX_FAILS:
+            retry_after = max(1, int(_LOGIN_WINDOW_SEC - (now - arr[0])))
+            return False, retry_after
+        return True, 0
+
+
+def record_login_failure(key: str) -> None:
+    now = time.monotonic()
+    with _rate_lock:
+        arr = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SEC]
+        arr.append(now)
+        _login_failures[key] = arr
+        if len(_login_failures) > 2048:
+            _login_failures.clear()
+
+
+def clear_login_failures(key: str) -> None:
+    with _rate_lock:
+        _login_failures.pop(key, None)
 
 
 def hash_password(password: str) -> str:
@@ -70,6 +106,13 @@ def get_user_by_username(username: str) -> dict[str, Any] | None:
     return dict(row) if row else None
 
 
+def create_first_admin(username: str, password: str) -> dict[str, Any]:
+    with _setup_lock:
+        if has_any_user():
+            raise RuntimeError("ALREADY_INITIALIZED")
+        return create_user(username, password, is_admin=True)
+
+
 def create_user(username: str, password: str, is_admin: bool = False) -> dict[str, Any]:
     uname = username.strip()
     if not uname or " " in uname or len(uname) > 48:
@@ -101,7 +144,7 @@ def issue_token(user: dict[str, Any]) -> str:
         "exp": int(time.time()) + TOKEN_TTL_SEC,
     }
     raw = base64.urlsafe_b64encode(json.dumps(payload, separators=(",", ":")).encode("utf-8")).decode("ascii")
-    sig = hmac.new(_get_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
+    sig = hmac.new(get_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
     return f"{raw}.{sig}"
 
 
@@ -110,7 +153,7 @@ def verify_token(token: str) -> dict[str, Any] | None:
         return None
     try:
         raw, sig = token.rsplit(".", 1)
-        expected = hmac.new(_get_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
+        expected = hmac.new(get_secret(), raw.encode("ascii"), hashlib.sha256).hexdigest()
         if not hmac.compare_digest(sig, expected):
             return None
         pad = "=" * ((4 - len(raw) % 4) % 4)
@@ -125,6 +168,15 @@ def verify_token(token: str) -> dict[str, Any] | None:
         return user
     except Exception:
         return None
+
+
+def revoke_user_sessions(user_id: int) -> None:
+    now = int(time.time())
+    with db.write_tx() as conn:
+        conn.execute(
+            "UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?",
+            (now, user_id),
+        )
 
 
 def parse_cookie_token(cookie_header: str) -> str:
@@ -193,12 +245,85 @@ def update_password(user_id: int, current_password: str, new_password: str) -> t
     return u, issue_token(u)
 
 
+def admin_update_user(
+    target_id: int,
+    *,
+    username: str | None = None,
+    password: str | None = None,
+    is_admin: bool | None = None,
+) -> tuple[dict[str, Any], bool]:
+    """Admin update user name / password / role with last-admin protection. Returns (user, token_rotated)."""
+    target = get_user_by_id(target_id)
+    if not target:
+        raise KeyError("用户不存在")
+
+    now = int(time.time())
+    rotate_token = False
+    with db.write_tx() as conn:
+        if username is not None:
+            uname = username.strip()
+            if not uname or " " in uname or len(uname) > 48:
+                raise ValueError("账号名不能为空、不能包含空格且不超过 48 个字符")
+            conflict = conn.execute(
+                "SELECT 1 FROM users WHERE username = ? AND id != ?",
+                (uname, target_id),
+            ).fetchone()
+            if conflict:
+                raise ValueError("该账号名已被占用")
+            conn.execute("UPDATE users SET username = ?, updated_at = ? WHERE id = ?", (uname, now, target_id))
+
+        if password is not None:
+            if len(password) < 6:
+                raise ValueError("新密码长度至少为 6 位")
+            pw_hash = hash_password(password)
+            conn.execute(
+                "UPDATE users SET password_hash = ?, token_version = token_version + 1, updated_at = ? WHERE id = ?",
+                (pw_hash, now, target_id),
+            )
+            rotate_token = True
+
+        if is_admin is not None and bool(is_admin) != bool(target["is_admin"]):
+            if not is_admin and target["is_admin"]:
+                admin_cnt = conn.execute("SELECT COUNT(1) AS c FROM users WHERE is_admin = 1").fetchone()["c"]
+                if int(admin_cnt) <= 1:
+                    raise ValueError("系统至少需要保留一名管理员账号")
+                rotate_token = True
+            conn.execute(
+                "UPDATE users SET is_admin = ?, token_version = token_version + ?, updated_at = ? WHERE id = ?",
+                (1 if is_admin else 0, 1 if rotate_token else 0, now, target_id),
+            )
+
+    updated = get_user_by_id(target_id)
+    assert updated is not None
+    return updated, rotate_token
+
+
+def admin_delete_user(target_id: int, actor_id: int) -> None:
+    if target_id == actor_id:
+        raise ValueError("不能删除当前登录的管理员账号")
+    target = get_user_by_id(target_id)
+    if not target:
+        raise KeyError("用户不存在")
+    with db.write_tx() as conn:
+        if target["is_admin"]:
+            admin_cnt = conn.execute("SELECT COUNT(1) AS c FROM users WHERE is_admin = 1").fetchone()["c"]
+            if int(admin_cnt) <= 1:
+                raise ValueError("系统至少需要保留一名管理员账号")
+        conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
+
+
 def update_user_prefs(user_id: int, patch: dict[str, Any]) -> dict[str, Any]:
     u = get_user_by_id(user_id)
     if not u:
         raise ValueError("用户不存在")
     prefs = dict(u.get("prefs") or {})
-    prefs.update(patch)
+    for k, v in patch.items():
+        if isinstance(v, dict) and isinstance(prefs.get(k), dict):
+            merged = dict(prefs[k])
+            merged.update(v)
+            prefs[k] = merged
+        else:
+            prefs[k] = v
     now = int(time.time())
     with db.write_tx() as conn:
         conn.execute(

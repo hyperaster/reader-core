@@ -59,8 +59,8 @@ def check_cloud_shelf_updates(user_id: int | None = None) -> dict[str, Any]:
 
     if updated_titles:
         notify.send_ntfy(
-            "MANGA HUB 云端追更提醒",
-            "检测到以下漫画有新章节：\n" + "\n".join(updated_titles[:10]),
+            "[MANGA HUB] 云端追更提醒",
+            "\n".join(f"{i + 1}. {t}" for i, t in enumerate(updated_titles[:10])),
         )
     return {"checked": checked, "updated": len(updated_titles), "details": updated_titles, "errors": errors}
 
@@ -68,22 +68,27 @@ def check_cloud_shelf_updates(user_id: int | None = None) -> dict[str, Any]:
 def _loop() -> None:
     last_scan = time.time()
     last_poll = time.time()
-    while not _stop_event.wait(60.0):
-        try:
-            s = db.get_settings()
-            now = time.time()
-            scan_hrs = max(0, int(s.get("auto_scan_hours") or 0))
-            if scan_hrs > 0 and (now - last_scan) >= scan_hrs * 3600:
-                last_scan = now
-                scanner.run_scan(force=False)
-                archive_engine.trim_extracted_cache()
-                thumb_cache.trim_thumb_cache()
-            poll_hrs = max(0, int(s.get("cloud_poll_hours") or 0))
-            if poll_hrs > 0 and (now - last_poll) >= poll_hrs * 3600:
-                last_poll = now
-                check_cloud_shelf_updates(user_id=None)
-        except Exception:
-            pass
+    try:
+        while not _stop_event.wait(60.0):
+            try:
+                s = db.get_settings()
+                now = time.time()
+                scan_hrs = max(0, int(s.get("auto_scan_hours") or 0))
+                if scan_hrs > 0 and (now - last_scan) >= scan_hrs * 3600:
+                    last_scan = now
+                    scanner.run_scan(force=False)
+                    archive_engine.trim_extracted_cache()
+                    thumb_cache.trim_thumb_cache()
+                poll_hrs = max(0, int(s.get("cloud_poll_hours") or 0))
+                if poll_hrs > 0 and (now - last_poll) >= poll_hrs * 3600:
+                    last_poll = now
+                    check_cloud_shelf_updates(user_id=None)
+            except Exception:
+                pass
+            finally:
+                db.close_thread_conn()
+    finally:
+        db.close_thread_conn()
 
 
 def start() -> None:

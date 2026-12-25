@@ -9,7 +9,20 @@ from urllib.parse import parse_qs, unquote, urlparse
 from .. import APP_NAME, APP_VERSION, auth, config, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
+from ..metadata import scraper as meta_scraper
 from ..sources import downloader, plugin_loader, registry, yaml_engine
+
+_ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
+_USER_PREF_KEYS = (
+    "browse_layout",
+    "page_size",
+    "default_reader_mode",
+    "default_ebook_mode",
+    "webp_transcode",
+    "show_card_badges",
+    "show_card_meta",
+    "category_reader_defaults",
+)
 
 
 class ApiResponse:
@@ -68,18 +81,65 @@ def _current_user(req_headers: dict[str, str]) -> dict[str, Any] | None:
     return auth.verify_token(tok)
 
 
-def _format_book_row(row: Any, progress: dict[str, Any] | None = None) -> dict[str, Any]:
+def _format_display_badge(fmt: str) -> str:
+    f = (fmt or "dir").lower()
+    if f in _ARCHIVE_FMT_SET:
+        return "ARC"
+    if f == "dir":
+        return "IMG"
+    return f.upper()
+
+
+def _format_book_row(
+    row: Any,
+    progress: dict[str, Any] | None = None,
+    *,
+    in_shelf: bool | None = None,
+    shelf_item_id: int | None = None,
+) -> dict[str, Any]:
     d = dict(row)
     try:
         d["tags"] = json.loads(d.pop("tags_json") or "[]")
     except Exception:
         d["tags"] = []
+    try:
+        d["provider_ids"] = json.loads(d.pop("provider_ids_json") or "{}")
+    except Exception:
+        d["provider_ids"] = {}
     d["manual_override"] = bool(d.get("manual_override"))
     d["is_multi_volume"] = bool(d.get("is_multi_volume"))
+    d["format_badge"] = _format_display_badge(str(d.get("format") or "dir"))
     d["cover_url"] = f"/api/library/cover/{d['id']}?v={int(d.get('updated_at') or 0)}"
-    if progress:
+    if progress is not None:
         d["progress"] = progress
+    if in_shelf is not None:
+        d["in_shelf"] = in_shelf
+        d["shelf_item_id"] = shelf_item_id
     return d
+
+
+def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], is_admin: bool) -> dict[str, Any]:
+    if is_admin:
+        merged = dict(global_s)
+    else:
+        merged = {
+            k: global_s.get(k)
+            for k in (
+                "browse_layout",
+                "page_size",
+                "default_reader_mode",
+                "default_ebook_mode",
+                "webp_transcode",
+                "show_card_badges",
+                "show_card_meta",
+                "show_r18_default",
+            )
+        }
+    for k in _USER_PREF_KEYS:
+        if k in user_prefs and user_prefs[k] is not None:
+            merged[k] = user_prefs[k]
+    merged["stream_mode"] = "NTFY" if global_s.get("ntfy_enabled") else "NONE"
+    return merged
 
 
 def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: bytes) -> ApiResponse:
@@ -87,10 +147,18 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
     path = parsed.path.rstrip("/") or "/"
     qs = parse_qs(parsed.query, keep_blank_values=True)
     is_https = req_headers.get("x-forwarded-proto", "").lower() == "https"
+    client_ip = (
+        req_headers.get("x-forwarded-for", "").split(",")[0].strip()
+        or req_headers.get("x-real-ip", "").strip()
+        or req_headers.get("x-remote-addr", "").strip()
+        or "unknown"
+    )
 
     try:
         # 1. Public Health & Auth endpoints
         if method == "GET" and path == "/api/health":
+            if not db.check_health():
+                return json_resp({"ok": False, "error": "database unavailable"}, status=503)
             return json_resp({"ok": True, "name": APP_NAME, "version": APP_VERSION})
 
         if method == "GET" and path == "/api/auth/me":
@@ -108,10 +176,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             )
 
         if method == "POST" and path == "/api/auth/setup":
-            if auth.has_any_user():
-                return err_resp("系统已初始化管理员，请直接登录", 409)
             data = _parse_json(body)
-            user = auth.create_user(str(data.get("username") or ""), str(data.get("password") or ""), is_admin=True)
+            try:
+                user = auth.create_first_admin(str(data.get("username") or ""), str(data.get("password") or ""))
+            except RuntimeError as exc:
+                if str(exc) == "ALREADY_INITIALIZED":
+                    return err_resp("系统已初始化管理员，请直接登录", 409)
+                raise
             tok = auth.issue_token(user)
             return json_resp(
                 {"ok": True, "user": user},
@@ -122,9 +193,15 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             data = _parse_json(body)
             uname = str(data.get("username") or "").strip()
             pw = str(data.get("password") or "")
+            rl_key = f"{client_ip}|{uname.lower()}"
+            allowed, retry_sec = auth.check_login_rate_limit(rl_key)
+            if not allowed:
+                return err_resp(f"登录失败次数过多，请 {retry_sec} 秒后再试", 429)
             raw_u = auth.get_user_by_username(uname)
             if not raw_u or not auth.verify_password(pw, raw_u["password_hash"]):
+                auth.record_login_failure(rl_key)
                 return err_resp("账号或密码错误", 401)
+            auth.clear_login_failures(rl_key)
             user = auth.get_user_by_id(int(raw_u["id"]))
             assert user is not None
             tok = auth.issue_token(user)
@@ -134,6 +211,9 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             )
 
         if method == "POST" and path == "/api/auth/logout":
+            cur_u = _current_user(req_headers)
+            if cur_u:
+                auth.revoke_user_sessions(int(cur_u["id"]))
             return json_resp({"ok": True}, headers={"Set-Cookie": auth.make_clear_cookie()})
 
         # All remaining /api/* require valid session
@@ -168,15 +248,29 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "PUT" and path == "/api/auth/prefs":
             data = _parse_json(body)
-            prefs = auth.update_user_prefs(uid, data)
-            return json_resp({"ok": True, "prefs": prefs})
+            filtered: dict[str, Any] = {}
+            for k in _USER_PREF_KEYS:
+                if k in data:
+                    val = data[k]
+                    if k == "page_size":
+                        iv = int(val)
+                        val = iv if iv in (30, 50, 80, 100) else 30
+                    elif k == "browse_layout":
+                        val = val if val in ("pagination", "waterfall") else "pagination"
+                    filtered[k] = val
+            prefs = auth.update_user_prefs(uid, filtered)
+            merged = _merge_user_settings(db.get_settings(), prefs, is_admin)
+            return json_resp({"ok": True, "prefs": prefs, "settings": merged})
 
         # 3. Local Library Endpoints
         if method == "GET" and path == "/api/library/stats":
             conn = db.get_conn()
-            total = conn.execute("SELECT COUNT(1) AS c, COALESCE(SUM(chapter_count),0) AS ch, COALESCE(SUM(size_bytes),0) AS sz FROM books").fetchone()
+            total = conn.execute(
+                "SELECT COUNT(1) AS c, COALESCE(SUM(chapter_count),0) AS ch, COALESCE(SUM(size_bytes),0) AS sz FROM books"
+            ).fetchone()
             manga_cnt = conn.execute("SELECT COUNT(1) AS c FROM books WHERE kind = 'manga'").fetchone()["c"]
             ebook_cnt = conn.execute("SELECT COUNT(1) AS c FROM books WHERE kind = 'ebook'").fetchone()["c"]
+            scraped_cnt = conn.execute("SELECT COUNT(1) AS c FROM books WHERE description != ''").fetchone()["c"]
             reading_cnt = conn.execute(
                 "SELECT COUNT(1) AS c FROM user_progress WHERE user_id = ? AND status = 'reading'", (uid,)
             ).fetchone()["c"]
@@ -194,6 +288,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         "total_books": int(total["c"]),
                         "manga_count": int(manga_cnt),
                         "ebook_count": int(ebook_cnt),
+                        "scraped_count": int(scraped_cnt),
                         "total_chapters": int(total["ch"]),
                         "total_size_bytes": int(total["sz"]),
                         "reading_count": int(reading_cnt),
@@ -201,30 +296,21 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         "shelf_count": int(shelf_cnt),
                         "unread_cloud": int(unread_cloud),
                         "scan": scanner.get_scan_status(),
+                        "scrape": meta_scraper.get_scrape_status(),
                     },
                 }
             )
 
         if method == "GET" and path == "/api/library/facets":
             conn = db.get_conn()
-            lib_f = _q1(qs, "library").strip()
             kind_f = _q1(qs, "kind").strip().lower()
             w = ["1=1"]
             p: list[Any] = []
-            if lib_f:
-                w.append("library_name = ?")
-                p.append(lib_f)
             if kind_f in ("manga", "ebook"):
                 w.append("kind = ?")
                 p.append(kind_f)
             wsql = " AND ".join(w)
 
-            libs = [
-                {"name": r["library_name"], "count": int(r["c"])}
-                for r in conn.execute(
-                    "SELECT library_name, COUNT(1) AS c FROM books WHERE library_name != '' GROUP BY library_name ORDER BY c DESC, library_name ASC"
-                ).fetchall()
-            ]
             cats = [
                 {"name": r["category"], "count": int(r["c"])}
                 for r in conn.execute(
@@ -232,10 +318,10 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     p,
                 ).fetchall()
             ]
-            cols = [
-                {"name": r["collection"], "count": int(r["c"])}
+            authors = [
+                {"name": r["author"], "count": int(r["c"])}
                 for r in conn.execute(
-                    f"SELECT collection, COUNT(1) AS c FROM books WHERE {wsql} AND collection != '' GROUP BY collection ORDER BY c DESC, collection ASC",
+                    f"SELECT author, COUNT(1) AS c FROM books WHERE {wsql} AND author != '' GROUP BY author ORDER BY c DESC, author ASC",
                     p,
                 ).fetchall()
             ]
@@ -246,7 +332,37 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     p,
                 ).fetchall()
             ]
-            return json_resp({"ok": True, "libraries": libs, "categories": cats, "collections": cols, "langs": langs})
+            # Dynamic format facets: group zip/cbz/rar/cbr/7z/cb7 into 'arc', EXCLUDE 'dir' completely!
+            fmt_rows = conn.execute(
+                f"SELECT format, COUNT(1) AS c FROM books WHERE {wsql} AND format != 'dir' GROUP BY format",
+                p,
+            ).fetchall()
+            fmt_acc: dict[str, int] = {}
+            for r in fmt_rows:
+                raw_f = str(r["format"] or "").lower()
+                bucket = "arc" if raw_f in _ARCHIVE_FMT_SET else raw_f
+                if bucket in ("arc", "epub", "pdf", "txt"):
+                    fmt_acc[bucket] = fmt_acc.get(bucket, 0) + int(r["c"])
+            fmt_order = ("arc", "epub", "pdf", "txt")
+            formats = [{"name": k, "count": fmt_acc[k]} for k in fmt_order if fmt_acc.get(k, 0) > 0]
+
+            ratings = [
+                {"name": r["rating_age"], "count": int(r["c"])}
+                for r in conn.execute(
+                    f"SELECT rating_age, COUNT(1) AS c FROM books WHERE {wsql} AND rating_age != '' GROUP BY rating_age ORDER BY c DESC",
+                    p,
+                ).fetchall()
+            ]
+            return json_resp(
+                {
+                    "ok": True,
+                    "categories": cats,
+                    "authors": authors,
+                    "langs": langs,
+                    "formats": formats,
+                    "ratings": ratings,
+                }
+            )
 
         if method == "GET" and path == "/api/library/books":
             q = _q1(qs, "q").strip()
@@ -254,43 +370,37 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             fmt = _q1(qs, "format").strip().lower()
             rating = _q1(qs, "rating").strip().lower()
             read_status = _q1(qs, "status").strip().lower()
-            library_f = _q1(qs, "library").strip()
             category_f = _q1(qs, "category").strip()
-            collection_f = _q1(qs, "collection").strip()
+            author_f = _q1(qs, "author").strip()
             lang_f = _q1(qs, "lang").strip().upper()
-            sort = _q1(qs, "sort", "updated").strip().lower()
+            sort = _q1(qs, "sort", "updated_desc").strip().lower()
             page = max(1, int(_q1(qs, "page", "1") or 1))
-            page_size = max(10, min(100, int(_q1(qs, "page_size", "30") or 30)))
+            page_size = max(1, min(100, int(_q1(qs, "page_size", "30") or 30)))
 
             where: list[str] = ["1=1"]
             params: list[Any] = []
             if q:
                 like = f"%{q}%"
-                where.append("(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ?)")
-                params.extend([like, like, like, like, like, like])
+                where.append(
+                    "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
+                )
+                params.extend([like, like, like, like, like, like, like])
             if kind in ("manga", "ebook"):
                 where.append("b.kind = ?")
                 params.append(kind)
-            if library_f:
-                where.append("b.library_name = ?")
-                params.append(library_f)
             if category_f:
                 where.append("b.category = ?")
                 params.append(category_f)
-            if collection_f:
-                where.append("b.collection = ?")
-                params.append(collection_f)
+            if author_f:
+                where.append("b.author = ?")
+                params.append(author_f)
             if lang_f:
                 where.append("b.lang = ?")
                 params.append(lang_f)
             if fmt:
-                if fmt == "zip":
-                    where.append("b.format IN ('zip','cbz')")
-                elif fmt == "rar":
-                    where.append("b.format IN ('rar','cbr')")
-                elif fmt == "7z":
-                    where.append("b.format IN ('7z','cb7')")
-                else:
+                if fmt == "arc":
+                    where.append("b.format IN ('zip','cbz','rar','cbr','7z','cb7')")
+                elif fmt in ("epub", "pdf", "txt"):
                     where.append("b.format = ?")
                     params.append(fmt)
             if rating in ("all", "r15", "r18"):
@@ -303,14 +413,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 params.append(read_status)
 
             order_map = {
+                "updated_desc": "b.updated_at DESC, b.id DESC",
+                "updated_asc": "b.updated_at ASC, b.id ASC",
                 "updated": "b.updated_at DESC, b.id DESC",
-                "date": "b.publish_date DESC, b.id DESC",
-                "title": "b.title COLLATE NOCASE ASC",
+                "title_asc": "b.title COLLATE NOCASE ASC, b.id ASC",
+                "title_desc": "b.title COLLATE NOCASE DESC, b.id DESC",
+                "title": "b.title COLLATE NOCASE ASC, b.id ASC",
+                "date_desc": "CASE WHEN b.publish_date = '' THEN 1 ELSE 0 END ASC, b.publish_date DESC, b.id DESC",
+                "date_asc": "CASE WHEN b.publish_date = '' THEN 1 ELSE 0 END ASC, b.publish_date ASC, b.id ASC",
+                "date": "CASE WHEN b.publish_date = '' THEN 1 ELSE 0 END ASC, b.publish_date DESC, b.id DESC",
                 "recent": "COALESCE(p.updated_at, 0) DESC, b.updated_at DESC",
-                "chapters": "b.chapter_count DESC, b.id DESC",
-                "size": "b.size_bytes DESC, b.id DESC",
+                "random": "RANDOM()",
             }
-            order_sql = order_map.get(sort, order_map["updated"])
+            order_sql = order_map.get(sort, order_map["updated_desc"])
             where_sql = " AND ".join(where)
 
             conn = db.get_conn()
@@ -331,19 +446,21 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                        p.total_pages AS prog_total_pages,
                        p.scroll_pct AS prog_scroll_pct,
                        p.status AS prog_status,
-                       p.updated_at AS prog_updated_at
+                       p.updated_at AS prog_updated_at,
+                       (SELECT si.id FROM shelf_items si WHERE si.user_id = ? AND si.item_type = 'local' AND si.book_id = b.id LIMIT 1) AS shelf_item_id
                 FROM books b
                 LEFT JOIN user_progress p ON p.book_id = b.id AND p.user_id = ?
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
                 """,
-                [uid, *params, page_size, offset],
+                [uid, uid, *params, page_size, offset],
             ).fetchall()
 
             items = []
             for r in rows:
                 rd = dict(r)
+                sid_val = rd.pop("shelf_item_id", None)
                 prog = None
                 if rd.get("prog_status"):
                     prog = {
@@ -360,7 +477,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     for k in list(rd.keys()):
                         if k.startswith("prog_"):
                             rd.pop(k, None)
-                items.append(_format_book_row(rd, prog))
+                items.append(
+                    _format_book_row(
+                        rd,
+                        prog,
+                        in_shelf=sid_val is not None,
+                        shelf_item_id=int(sid_val) if sid_val is not None else None,
+                    )
+                )
 
             return json_resp(
                 {
@@ -392,9 +516,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 "SELECT id, shelf_id FROM shelf_items WHERE user_id = ? AND item_type = 'local' AND book_id = ? LIMIT 1",
                 (uid, book_id),
             ).fetchone()
-            book_dict = _format_book_row(brow, dict(prow) if prow else None)
-            book_dict["in_shelf"] = bool(srow)
-            book_dict["shelf_item_id"] = int(srow["id"]) if srow else None
+            book_dict = _format_book_row(
+                brow,
+                dict(prow) if prow else None,
+                in_shelf=bool(srow),
+                shelf_item_id=int(srow["id"]) if srow else None,
+            )
             chapters = []
             for cr in ch_rows:
                 cd = dict(cr)
@@ -415,43 +542,123 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             key = brow["cover_hash"] or thumb_cache.make_key(f"book:{brow['root_path']}")
             dst = thumb_cache.thumb_path_for(key)
             if not dst.exists():
-                raw_cov: bytes | None = None
-                cpath_str = str(brow["cover_path"] or "")
-                if cpath_str and Path(cpath_str).is_file():
-                    try:
-                        raw_cov = Path(cpath_str).read_bytes()
-                    except OSError:
-                        raw_cov = None
-                if raw_cov is None:
-                    fmt = str(brow["format"])
-                    crow = db.get_conn().execute(
-                        "SELECT file_path, format FROM chapters WHERE book_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
-                        (book_id,),
-                    ).fetchone()
-                    target_path = Path(crow["file_path"]) if crow else Path(brow["root_path"])
-                    target_fmt = str(crow["format"]) if crow else fmt
-                    if target_fmt == "epub":
-                        raw_cov = ebook_engine.read_epub_cover(target_path)
-                    elif target_fmt == "pdf":
-                        try:
-                            raw_cov, _ = ebook_engine.render_pdf_page(target_path, 0, dpi=96, webp=False)
-                        except Exception:
-                            raw_cov = None
-                    elif target_fmt in ("dir", "cbz", "zip", "cbr", "rar", "cb7", "7z"):
-                        try:
-                            raw_cov, _ = archive_engine.read_page(target_path, target_fmt, 0)
-                        except Exception:
-                            raw_cov = None
-                if raw_cov:
-                    try:
-                        thumb_cache.save_cover_bytes(key, raw_cov)
-                    except Exception:
-                        thumb_cache.generate_placeholder_cover(key, brow["title"], brow["format"])
-                else:
-                    thumb_cache.generate_placeholder_cover(key, brow["title"], brow["format"])
+                # Single-flight guard per cover key so 50 parallel requests never duplicate heavy PDF/archive work
+                with thumb_cache.get_key_lock(f"gen:{key}"):
+                    if not dst.exists():
+                        raw_cov: bytes | None = None
+                        cpath_str = str(brow["cover_path"] or "")
+                        if cpath_str and Path(cpath_str).is_file():
+                            try:
+                                raw_cov = Path(cpath_str).read_bytes()
+                            except OSError:
+                                raw_cov = None
+                        if raw_cov is None:
+                            fmt = str(brow["format"])
+                            crow = db.get_conn().execute(
+                                "SELECT file_path, format FROM chapters WHERE book_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
+                                (book_id,),
+                            ).fetchone()
+                            target_path = Path(crow["file_path"]) if crow else Path(brow["root_path"])
+                            target_fmt = str(crow["format"]) if crow else fmt
+                            if target_fmt == "epub":
+                                raw_cov = ebook_engine.read_epub_cover(target_path)
+                            elif target_fmt == "pdf":
+                                try:
+                                    raw_cov, _ = ebook_engine.render_pdf_page(target_path, 0, dpi=96, webp=False)
+                                except Exception:
+                                    raw_cov = None
+                            elif target_fmt in ("dir", "cbz", "zip", "cbr", "rar", "cb7", "7z"):
+                                try:
+                                    raw_cov, _ = archive_engine.read_page(target_path, target_fmt, 0)
+                                except Exception:
+                                    raw_cov = None
+                        if raw_cov:
+                            try:
+                                thumb_cache.save_cover_bytes(key, raw_cov)
+                            except Exception:
+                                thumb_cache.generate_placeholder_cover(key, brow["title"], _format_display_badge(brow["format"]))
+                        else:
+                            thumb_cache.generate_placeholder_cover(key, brow["title"], _format_display_badge(brow["format"]))
             return bin_resp(dst.read_bytes(), "image/webp", cache_max_age=86400)
 
-        # 4. Reader APIs (Image Manga / PDF + Reflowable EPUB / TXT)
+        # 4. Reader APIs (Image Manga / PDF + Reflowable EPUB / TXT + Per-Book Prefs + Bookmarks)
+        m = re.fullmatch(r"/api/reader/book-prefs/(\d+)", path)
+        if m and method == "GET":
+            book_id = int(m.group(1))
+            row = db.get_conn().execute(
+                "SELECT prefs_json FROM user_book_prefs WHERE user_id = ? AND book_id = ?",
+                (uid, book_id),
+            ).fetchone()
+            prefs = json.loads(row["prefs_json"]) if row else {}
+            return json_resp({"ok": True, "prefs": prefs})
+
+        if m and method == "PUT":
+            book_id = int(m.group(1))
+            data = _parse_json(body)
+            row = db.get_conn().execute(
+                "SELECT prefs_json FROM user_book_prefs WHERE user_id = ? AND book_id = ?",
+                (uid, book_id),
+            ).fetchone()
+            cur = json.loads(row["prefs_json"]) if row else {}
+            cur.update(data)
+            now = int(time.time())
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    """
+                    INSERT INTO user_book_prefs (user_id, book_id, prefs_json, updated_at)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(user_id, book_id) DO UPDATE SET prefs_json=excluded.prefs_json, updated_at=excluded.updated_at
+                    """,
+                    (uid, book_id, json.dumps(cur, ensure_ascii=False), now),
+                )
+            return json_resp({"ok": True, "prefs": cur})
+
+        m = re.fullmatch(r"/api/reader/bookmarks/(\d+)", path)
+        if m and method == "GET":
+            book_id = int(m.group(1))
+            rows = db.get_conn().execute(
+                "SELECT * FROM user_bookmarks WHERE user_id = ? AND book_id = ? ORDER BY created_at DESC LIMIT 100",
+                (uid, book_id),
+            ).fetchall()
+            return json_resp({"ok": True, "items": [dict(r) for r in rows]})
+
+        if m and method == "POST":
+            book_id = int(m.group(1))
+            data = _parse_json(body)
+            now = int(time.time())
+            with db.write_tx() as wconn:
+                cur = wconn.execute(
+                    """
+                    INSERT INTO user_bookmarks (
+                        user_id, book_id, chapter_id, chapter_index, chapter_title,
+                        page_index, scroll_pct, label, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        uid,
+                        book_id,
+                        int(data.get("chapter_id") or 0),
+                        int(data.get("chapter_index") or 0),
+                        str(data.get("chapter_title") or "")[:120],
+                        max(0, int(data.get("page_index") or 0)),
+                        max(0.0, min(100.0, float(data.get("scroll_pct") or 0.0))),
+                        str(data.get("label") or "")[:120],
+                        now,
+                    ),
+                )
+                row = wconn.execute("SELECT * FROM user_bookmarks WHERE id = ?", (int(cur.lastrowid),)).fetchone()
+            return json_resp({"ok": True, "item": dict(row)})
+
+        m = re.fullmatch(r"/api/reader/bookmarks/(\d+)/(\d+)", path)
+        if m and method == "DELETE":
+            book_id, bm_id = int(m.group(1)), int(m.group(2))
+            with db.write_tx() as wconn:
+                wconn.execute(
+                    "DELETE FROM user_bookmarks WHERE id = ? AND book_id = ? AND user_id = ?",
+                    (bm_id, book_id, uid),
+                )
+            return json_resp({"ok": True})
+
         m = re.fullmatch(r"/api/reader/chapters/(\d+)/pages", path)
         if m and method == "GET":
             ch_id = int(m.group(1))
@@ -462,7 +669,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             cfmt = str(crow["format"])
             if cfmt == "pdf":
                 cnt = ebook_engine.pdf_page_count(cpath)
-                pages = [{"index": i, "name": f"第 {i + 1} 页", "url": f"/api/reader/chapters/{ch_id}/page/{i}"} for i in range(cnt)]
+                pages = [{"index": i, "name": f"P{i + 1}", "url": f"/api/reader/chapters/{ch_id}/page/{i}"} for i in range(cnt)]
             else:
                 names = archive_engine.list_pages(cpath, cfmt)
                 pages = [{"index": i, "name": nm, "url": f"/api/reader/chapters/{ch_id}/page/{i}"} for i, nm in enumerate(names)]
@@ -491,20 +698,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     pass
             return bin_resp(raw, mime, cache_max_age=3600)
 
-        m = re.fullmatch(r"/api/reader/ebook/(\d+)/toc", path)
-        if m and method == "GET":
-            book_id = int(m.group(1))
-            vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
+        def _resolve_ebook_target(book_id: int, vol_ch_id: int) -> tuple[Path, str, str, int]:
             brow = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             if not brow:
-                return err_resp("图书不存在", 404)
+                raise KeyError("图书不存在")
             bpath = Path(brow["root_path"])
             fmt = str(brow["format"])
             display_title = str(brow["title"])
             if vol_ch_id > 0:
-                crow = db.get_conn().execute("SELECT * FROM chapters WHERE id = ? AND book_id = ?", (vol_ch_id, book_id)).fetchone()
+                crow = db.get_conn().execute(
+                    "SELECT * FROM chapters WHERE id = ? AND book_id = ?", (vol_ch_id, book_id)
+                ).fetchone()
                 if not crow:
-                    return err_resp("分卷不存在", 404)
+                    raise KeyError("分卷不存在")
                 bpath = Path(crow["file_path"])
                 fmt = str(crow["format"])
                 display_title = str(crow["title"])
@@ -517,7 +723,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     bpath = Path(crow["file_path"])
                     fmt = str(crow["format"])
                     display_title = str(crow["title"])
+            return bpath, fmt, display_title, vol_ch_id
 
+        m = re.fullmatch(r"/api/reader/ebook/(\d+)/toc", path)
+        if m and method == "GET":
+            book_id = int(m.group(1))
+            vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
+            bpath, fmt, display_title, vol_ch_id = _resolve_ebook_target(book_id, vol_ch_id)
             if fmt == "epub":
                 info = ebook_engine.parse_epub(bpath)
                 toc = [{"index": i, "title": c["title"]} for i, c in enumerate(info.get("chapters") or [])]
@@ -533,25 +745,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             book_id = int(m.group(1))
             ch_idx = int(m.group(2))
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
-            brow = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
-            if not brow:
-                return err_resp("图书不存在", 404)
-            bpath = Path(brow["root_path"])
-            fmt = str(brow["format"])
-            if vol_ch_id > 0:
-                crow = db.get_conn().execute("SELECT * FROM chapters WHERE id = ? AND book_id = ?", (vol_ch_id, book_id)).fetchone()
-                if not crow:
-                    return err_resp("分卷不存在", 404)
-                bpath = Path(crow["file_path"])
-                fmt = str(crow["format"])
-            elif bool(brow["is_multi_volume"]):
-                crow = db.get_conn().execute(
-                    "SELECT * FROM chapters WHERE book_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1", (book_id,)
-                ).fetchone()
-                if crow:
-                    vol_ch_id = int(crow["id"])
-                    bpath = Path(crow["file_path"])
-                    fmt = str(crow["format"])
+            bpath, fmt, _, vol_ch_id = _resolve_ebook_target(book_id, vol_ch_id)
             if fmt == "epub":
                 res = ebook_engine.render_epub_chapter(bpath, book_id, ch_idx, volume_chapter_id=vol_ch_id)
                 return json_resp({"ok": True, **res})
@@ -570,27 +764,22 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 )
             return err_resp("该格式不支持流式阅读", 400)
 
+        m = re.fullmatch(r"/api/reader/ebook/(\d+)/search", path)
+        if m and method == "GET":
+            book_id = int(m.group(1))
+            vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
+            q = _q1(qs, "q").strip()
+            bpath, fmt, _, _ = _resolve_ebook_target(book_id, vol_ch_id)
+            hits = ebook_engine.search_ebook_text(bpath, fmt, q, max_hits=40)
+            return json_resp({"ok": True, "hits": hits})
+
         m = re.fullmatch(r"/api/reader/epub-asset/(\d+)/(.+)", path)
         if m and method == "GET":
             book_id = int(m.group(1))
             rel = unquote(m.group(2))
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
-            brow = db.get_conn().execute("SELECT root_path, format, is_multi_volume FROM books WHERE id = ?", (book_id,)).fetchone()
-            if not brow:
-                return err_resp("EPUB 不存在", 404)
-            target_path = Path(brow["root_path"])
-            if vol_ch_id > 0:
-                crow = db.get_conn().execute("SELECT file_path, format FROM chapters WHERE id = ? AND book_id = ?", (vol_ch_id, book_id)).fetchone()
-                if not crow or crow["format"] != "epub":
-                    return err_resp("EPUB 分卷不存在", 404)
-                target_path = Path(crow["file_path"])
-            elif bool(brow["is_multi_volume"]):
-                crow = db.get_conn().execute(
-                    "SELECT file_path FROM chapters WHERE book_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1", (book_id,)
-                ).fetchone()
-                if crow:
-                    target_path = Path(crow["file_path"])
-            elif brow["format"] != "epub":
+            target_path, fmt, _, _ = _resolve_ebook_target(book_id, vol_ch_id)
+            if fmt != "epub":
                 return err_resp("EPUB 不存在", 404)
             raw, mime = ebook_engine.read_epub_asset(target_path, rel)
             return bin_resp(raw, mime, cache_max_age=86400)
@@ -631,25 +820,59 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 )
             return json_resp({"ok": True})
 
-        # 5. History Endpoints (Per-User Isolated)
+        # 5. History Endpoints (Per-User Isolated, Paginated)
         if method == "GET" and path == "/api/history":
-            rows = db.get_conn().execute(
+            page = max(1, int(_q1(qs, "page", "1") or 1))
+            page_size = max(10, min(100, int(_q1(qs, "page_size", "40") or 40)))
+            offset = (page - 1) * page_size
+            conn = db.get_conn()
+            total_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ?",
+                    (uid,),
+                ).fetchone()["c"]
+            )
+            reading_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ? AND p.status = 'reading'",
+                    (uid,),
+                ).fetchone()["c"]
+            )
+            completed_cnt = int(
+                conn.execute(
+                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ? AND p.status = 'completed'",
+                    (uid,),
+                ).fetchone()["c"]
+            )
+            rows = conn.execute(
                 """
                 SELECT p.*, b.title, b.author, b.kind, b.format, b.rating_age, b.chapter_count, b.updated_at AS book_updated_at
                 FROM user_progress p
                 JOIN books b ON b.id = p.book_id
                 WHERE p.user_id = ?
                 ORDER BY p.updated_at DESC
-                LIMIT 200
+                LIMIT ? OFFSET ?
                 """,
-                (uid,),
+                (uid, page_size, offset),
             ).fetchall()
             items = []
             for r in rows:
                 d = dict(r)
+                d["format_badge"] = _format_display_badge(str(d.get("format") or "dir"))
                 d["cover_url"] = f"/api/library/cover/{d['book_id']}?v={int(d.get('book_updated_at') or 0)}"
                 items.append(d)
-            return json_resp({"ok": True, "items": items})
+            return json_resp(
+                {
+                    "ok": True,
+                    "items": items,
+                    "total": total_cnt,
+                    "reading_count": reading_cnt,
+                    "completed_count": completed_cnt,
+                    "page": page,
+                    "page_size": page_size,
+                    "has_more": (offset + len(items)) < total_cnt,
+                }
+            )
 
         m = re.fullmatch(r"/api/history/(\d+)", path)
         if m and method == "DELETE":
@@ -662,13 +885,18 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "GET" and path == "/api/shelves":
             default_sid = db.ensure_default_shelf(uid)
             conn = db.get_conn()
-            shelves = [dict(r) for r in conn.execute("SELECT * FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC", (uid,)).fetchall()]
+            shelves = [
+                dict(r)
+                for r in conn.execute(
+                    "SELECT * FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC", (uid,)
+                ).fetchall()
+            ]
             items_rows = conn.execute(
                 """
                 SELECT si.*,
                        b.title AS local_title, b.author AS local_author, b.kind AS local_kind,
-                       b.format AS local_format, b.chapter_count AS local_chapters, b.rating_age AS local_rating,
-                       b.updated_at AS local_updated_at,
+                       b.format AS local_format, b.chapter_count AS local_chapters, b.page_count AS local_pages,
+                       b.rating_age AS local_rating, b.lang AS local_lang, b.updated_at AS local_updated_at,
                        p.chapter_title AS prog_chapter_title, p.page_index AS prog_page_index,
                        p.total_pages AS prog_total_pages, p.status AS prog_status
                 FROM shelf_items si
@@ -686,7 +914,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 if d["item_type"] == "local" and d.get("book_id"):
                     d["title"] = d.get("local_title") or d["title"]
                     d["author"] = d.get("local_author") or d["author"]
+                    d["format_badge"] = _format_display_badge(str(d.get("local_format") or "dir"))
                     d["cover_url"] = f"/api/library/cover/{d['book_id']}?v={int(d.get('local_updated_at') or 0)}"
+                elif d["item_type"] == "cloud":
+                    d["format_badge"] = "CLOUD"
+                    raw_cov = str(d.get("cover_url") or "")
+                    if raw_cov.startswith(("http://", "https://")) and d.get("cloud_source_id"):
+                        d["cover_url"] = registry.make_signed_image_url(str(d["cloud_source_id"]), raw_cov)
                 items.append(d)
             return json_resp({"ok": True, "default_shelf_id": default_sid, "shelves": shelves, "items": items})
 
@@ -705,6 +939,22 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             return json_resp({"ok": True, "shelf": dict(row)})
 
         m = re.fullmatch(r"/api/shelves/(\d+)", path)
+        if m and method == "PUT":
+            sid = int(m.group(1))
+            data = _parse_json(body)
+            name = str(data.get("name") or "").strip()
+            if not name or len(name) > 40:
+                return err_resp("书架名称不能为空且不超过 40 字")
+            with db.write_tx() as conn:
+                cur = conn.execute(
+                    "UPDATE shelves SET name = ? WHERE id = ? AND user_id = ?",
+                    (name, sid, uid),
+                )
+                if cur.rowcount == 0:
+                    return err_resp("书架分组不存在", 404)
+                row = conn.execute("SELECT * FROM shelves WHERE id = ?", (sid,)).fetchone()
+            return json_resp({"ok": True, "shelf": dict(row)})
+
         if m and method == "DELETE":
             sid = int(m.group(1))
             with db.write_tx() as conn:
@@ -717,7 +967,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "POST" and path == "/api/shelves/items":
             data = _parse_json(body)
             shelf_id = int(data.get("shelf_id") or 0) or db.ensure_default_shelf(uid)
-            # Ensure shelf belongs to user
             srow = db.get_conn().execute("SELECT id FROM shelves WHERE id = ? AND user_id = ?", (shelf_id, uid)).fetchone()
             if not srow:
                 return err_resp("目标书架不存在", 404)
@@ -795,7 +1044,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             res = scheduler.check_cloud_shelf_updates(user_id=uid)
             return json_resp({"ok": True, **res})
 
-        # 7. Cloud Source Browsing & Reading Endpoints
+        # 7. Cloud Source Browsing & Reading Endpoints (HMAC-signed SSRF-safe image proxy)
         if method == "GET" and path == "/api/sources":
             return json_resp({"ok": True, "items": registry.list_sources()})
 
@@ -817,19 +1066,23 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             sid, action = unquote(m.group(1)), m.group(2)
             if action == "image":
                 target = _q1(qs, "url")
-                raw, ctype = registry.fetch_proxied_image(sid, target)
+                sig = _q1(qs, "sig")
+                raw, ctype = registry.fetch_proxied_image(sid, target, sig)
                 return bin_resp(raw, ctype, cache_max_age=3600)
             ad = registry.build_adapter(sid)
             page = max(1, int(_q1(qs, "page", "1") or 1))
             if action == "popular":
-                return json_resp({"ok": True, "items": ad.popular(page=page)})
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.popular(page=page))})
             if action == "latest":
-                return json_resp({"ok": True, "items": ad.latest(page=page)})
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.latest(page=page))})
             if action == "search":
-                return json_resp({"ok": True, "items": ad.search(_q1(qs, "q"), page=page)})
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.search(_q1(qs, "q"), page=page))})
             if action == "detail":
                 rid = _q1(qs, "remote_id")
-                return json_resp({"ok": True, "detail": ad.detail(rid)})
+                det = ad.detail(rid)
+                if det.get("cover_url") and str(det["cover_url"]).startswith(("http://", "https://")):
+                    det["proxied_cover_url"] = registry.make_signed_image_url(sid, str(det["cover_url"]))
+                return json_resp({"ok": True, "detail": det})
             if action == "chapters":
                 rid = _q1(qs, "remote_id")
                 return json_resp({"ok": True, "chapters": ad.chapters(rid)})
@@ -840,7 +1093,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     {
                         "index": i,
                         "raw_url": u,
-                        "url": f"/api/sources/{sid}/image?url={u}",
+                        "url": registry.make_signed_image_url(sid, u),
                     }
                     for i, u in enumerate(urls)
                 ]
@@ -862,25 +1115,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             )
             return json_resp({"ok": True, "job": job})
 
-        # 9. Settings (read)
+        # 9. Settings (read — merges per-user display/reader prefs!)
         if method == "GET" and path == "/api/settings":
             s = db.get_settings()
+            merged = _merge_user_settings(s, user.get("prefs") or {}, is_admin)
             if not is_admin:
-                # Non-admin receives display preferences only (no tokens/proxy/paths)
-                safe = {
-                    "browse_layout": s["browse_layout"],
-                    "page_size": s["page_size"],
-                    "default_reader_mode": s["default_reader_mode"],
-                    "webp_transcode": s["webp_transcode"],
-                    "show_r18_default": s["show_r18_default"],
-                }
-                return json_resp({"ok": True, "settings": safe, "is_admin": False})
+                return json_resp({"ok": True, "settings": merged, "is_admin": False})
             return json_resp(
                 {
                     "ok": True,
-                    "settings": s,
+                    "settings": merged,
                     "cache": thumb_cache.get_cache_stats(),
                     "scan": scanner.get_scan_status(),
+                    "scrape": meta_scraper.get_scrape_status(),
                     "is_admin": True,
                 }
             )
@@ -894,6 +1141,49 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "GET" and path == "/api/admin/scan/status":
             return json_resp({"ok": True, **scanner.get_scan_status()})
 
+        if method == "POST" and path == "/api/admin/scrape/missing":
+            data = _parse_json(body)
+            limit = max(1, min(1000, int(data.get("limit") or 300)))
+            st = meta_scraper.start_scrape_missing_async(limit=limit)
+            return json_resp({"ok": True, "scrape": st})
+
+        if method == "GET" and path == "/api/admin/scrape/status":
+            return json_resp({"ok": True, **meta_scraper.get_scrape_status()})
+
+        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape", path)
+        if m and method == "POST":
+            book_id = int(m.group(1))
+            brow = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not brow:
+                return err_resp("图书不存在", 404)
+            meta = meta_scraper.scrape_single_book_meta(dict(brow))
+            if not meta:
+                return json_resp({"ok": False, "error": "未匹配到可靠的在线元数据，可点击「手动检索匹配」尝试自定义关键词"}, status=404)
+            updated = meta_scraper.apply_scraped_to_book(book_id, meta, overwrite_title=False)
+            return json_resp({"ok": True, "book": _format_book_row(updated), "source": meta.get("source", "")})
+
+        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape/search", path)
+        if m and method == "GET":
+            book_id = int(m.group(1))
+            brow = db.get_conn().execute("SELECT title, lang FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not brow:
+                return err_resp("图书不存在", 404)
+            q = _q1(qs, "q").strip() or str(brow["title"])
+            cands = meta_scraper.search_manual_candidates(q, lang_hint=str(brow["lang"] or ""))
+            return json_resp({"ok": True, "items": cands})
+
+        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape/apply", path)
+        if m and method == "POST":
+            book_id = int(m.group(1))
+            data = _parse_json(body)
+            enriched = meta_scraper.enrich_candidate_detail(data)
+            updated = meta_scraper.apply_scraped_to_book(
+                book_id,
+                enriched,
+                overwrite_title=bool(data.get("overwrite_title", False)),
+            )
+            return json_resp({"ok": True, "book": _format_book_row(updated)})
+
         m = re.fullmatch(r"/api/admin/books/(\d+)", path)
         if m and method == "PUT":
             book_id = int(m.group(1))
@@ -905,13 +1195,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             title = str(data.get("title", brow["title"])).strip() or brow["title"]
             author = str(data.get("author", brow["author"])).strip()
             desc = str(data.get("description", brow["description"])).strip()
-            region = str(data.get("region", brow["region"])).strip()
-            status = str(data.get("status", brow["status"])).strip() or "completed"
+            publisher = str(data.get("publisher", brow["publisher"])).strip()
+            isbn = str(data.get("isbn", brow["isbn"])).strip()
+            publish_date = str(data.get("publish_date", brow["publish_date"])).strip()
+            lang = str(data.get("lang", brow["lang"])).strip().upper()
             rating_age = str(data.get("rating_age", brow["rating_age"])).strip()
             if rating_age not in ("all", "r15", "r18"):
                 rating_age = "all"
             category = str(data.get("category", brow["category"])).strip()
-            collection = str(data.get("collection", brow["collection"])).strip()
             tags = data.get("tags")
             if isinstance(tags, str):
                 tags_list = [t.strip() for t in re.split(r"[,，;/]", tags) if t.strip()]
@@ -925,24 +1216,32 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     """
                     UPDATE books
                     SET title = ?, author = ?, description = ?, tags_json = ?,
-                        rating_age = ?, region = ?, status = ?, category = ?, collection = ?, manual_override = 1, updated_at = ?
+                        rating_age = ?, publisher = ?, isbn = ?, publish_date = ?,
+                        lang = ?, category = ?, manual_override = 1, updated_at = ?
                     WHERE id = ?
                     """,
-                    (title, author, desc, json.dumps(tags_list[:20], ensure_ascii=False), rating_age, region, status, category, collection, now, book_id),
+                    (
+                        title,
+                        author,
+                        desc,
+                        json.dumps(tags_list[:20], ensure_ascii=False),
+                        rating_age,
+                        publisher,
+                        isbn,
+                        publish_date,
+                        lang,
+                        category,
+                        now,
+                        book_id,
+                    ),
                 )
             updated = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             return json_resp({"ok": True, "book": _format_book_row(updated)})
 
-        if m and method == "DELETE":
-            book_id = int(m.group(1))
-            with db.write_tx() as conn:
-                conn.execute("DELETE FROM books WHERE id = ?", (book_id,))
-            return json_resp({"ok": True})
-
         if method == "PUT" and path == "/api/admin/settings":
             data = _parse_json(body)
             if "proxy_url" in data and str(data["proxy_url"]).strip():
-                http_client.validate_http_url(str(data["proxy_url"]))
+                http_client.validate_http_url(str(data["proxy_url"]), allow_private=True)
             if "page_size" in data:
                 ps = int(data["page_size"])
                 if ps not in (30, 50, 80, 100):
@@ -950,7 +1249,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             if "browse_layout" in data and data["browse_layout"] not in ("pagination", "waterfall"):
                 data["browse_layout"] = "pagination"
             updated = db.update_settings(data)
-            return json_resp({"ok": True, "settings": updated})
+            merged = _merge_user_settings(updated, user.get("prefs") or {}, True)
+            return json_resp({"ok": True, "settings": merged})
 
         if method == "POST" and path == "/api/admin/ntfy/test":
             data = _parse_json(body)
@@ -968,7 +1268,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             )
             return json_resp({"ok": True, **res, "cache": thumb_cache.get_cache_stats()})
 
-        # Admin Multi-User RBAC Management
+        # Admin Multi-User RBAC Management (with rename, password reset, role toggle & last-admin guard)
         if method == "GET" and path == "/api/admin/users":
             rows = db.get_conn().execute(
                 "SELECT id, username, is_admin, created_at, updated_at FROM users ORDER BY id ASC"
@@ -986,15 +1286,26 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             return json_resp({"ok": True, "user": new_u})
 
         m = re.fullmatch(r"/api/admin/users/(\d+)", path)
+        if m and method == "PUT":
+            target_id = int(m.group(1))
+            data = _parse_json(body)
+            updated_u, rotated = auth.admin_update_user(
+                target_id,
+                username=str(data["username"]) if "username" in data and data["username"] is not None else None,
+                password=str(data["password"]) if "password" in data and data["password"] is not None else None,
+                is_admin=bool(data["is_admin"]) if "is_admin" in data and data["is_admin"] is not None else None,
+            )
+            hdrs: dict[str, str] = {}
+            if rotated and target_id == uid:
+                hdrs["Set-Cookie"] = auth.make_set_cookie(auth.issue_token(updated_u), secure=is_https)
+            return json_resp({"ok": True, "user": updated_u}, headers=hdrs)
+
         if m and method == "DELETE":
             target_id = int(m.group(1))
-            if target_id == uid:
-                return err_resp("不能删除当前登录的管理员账号", 400)
-            with db.write_tx() as conn:
-                conn.execute("DELETE FROM users WHERE id = ?", (target_id,))
+            auth.admin_delete_user(target_id, uid)
             return json_resp({"ok": True})
 
-        # Admin Cloud Sources & Repo Management
+        # Admin Cloud Sources & Extension Repo Management (YAML + Python ZIP only, no bridges)
         if method == "POST" and path == "/api/admin/sources":
             data = _parse_json(body)
             item = registry.save_source(data, is_update=False)
@@ -1070,8 +1381,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             use_proxy = bool(data.get("use_proxy", False))
             repo_url = str(data.get("repo_url") or "").strip()
             if yaml_url:
-                http_client.validate_http_url(yaml_url)
-                st, _, raw, _ = http_client.fetch(yaml_url, timeout=20.0, use_proxy=use_proxy)
+                http_client.validate_http_url(yaml_url, allow_private=False)
+                st, _, raw, _ = http_client.fetch(yaml_url, timeout=20.0, use_proxy=use_proxy, allow_private=False)
                 if st >= 400:
                     return err_resp(f"拉取 YAML 失败 HTTP {st}", 502)
                 item = registry.save_source(
@@ -1082,14 +1393,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         "yaml_content": raw.decode("utf-8", errors="replace"),
                         "use_proxy": use_proxy,
                         "repo_url": repo_url,
-                        "version": data.get("version") or "1.0.0",
+                        "version": data.get("version") or "0.1.0",
                         "enabled": True,
                     }
                 )
                 return json_resp({"ok": True, "item": item})
             if download_url:
-                http_client.validate_http_url(download_url)
-                st, _, raw, _ = http_client.fetch(download_url, timeout=30.0, use_proxy=use_proxy)
+                http_client.validate_http_url(download_url, allow_private=False)
+                st, _, raw, _ = http_client.fetch(download_url, timeout=30.0, use_proxy=use_proxy, allow_private=False)
                 if st >= 400:
                     return err_resp(f"拉取插件包失败 HTTP {st}", 502)
                 meta = plugin_loader.install_plugin_zip(raw)
@@ -1103,7 +1414,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     }
                 )
                 return json_resp({"ok": True, "item": item})
-            return err_resp("缺少 yaml_url 或 download_url")
+            return err_resp("缺少 yaml_url 或 download_url（纯 Python 运行时不支持直接安装 Android .apk 字节码扩展）")
 
         return err_resp(f"未找到接口: {method} {path}", 404)
 

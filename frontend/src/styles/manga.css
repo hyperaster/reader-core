@@ -1,35 +1,29 @@
-/* MANGA HUB specific tactical utility styles (zero border-radius, strict Endfield tokens) */
+/* MANGA HUB specific tactical utility styles (zero border-radius, strict Endfield v0.3.6 tokens) */
 
 .mg-poster-grid {
   display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  grid-template-columns: repeat(auto-fill, minmax(154px, 1fr));
+  gap: 14px;
 }
 
-@media (min-width: 640px) {
+@media (max-width: 767px) {
   .mg-poster-grid {
     grid-template-columns: repeat(3, minmax(0, 1fr));
-    gap: 14px;
+    gap: 10px;
   }
 }
 
-@media (min-width: 1024px) {
+@media (max-width: 520px) {
   .mg-poster-grid {
-    grid-template-columns: repeat(5, minmax(0, 1fr));
-    gap: 16px;
-  }
-}
-
-@media (min-width: 1536px) {
-  .mg-poster-grid {
-    grid-template-columns: repeat(6, minmax(0, 1fr));
-    gap: 16px;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 10px;
   }
 }
 
 .mg-book-card {
   background: var(--surface);
-  border: 1px solid var(--border-strong);
+  border: 1px solid var(--border);
+  box-shadow: var(--card-shadow);
   display: flex;
   flex-direction: column;
   transition: border-color 140ms ease, transform 140ms ease;
@@ -40,6 +34,7 @@
 
 .mg-book-card:hover {
   border-color: var(--accent-ui);
+  transform: translateY(-2px);
 }
 
 .mg-book-cover {
@@ -56,7 +51,30 @@
   display: block;
 }
 
-/* Reflowable E-Book typography */
+/* Telemetry bar (aligned with VOICE HUB SettingsPage) */
+.ef-telemetry {
+  padding: 10px 14px;
+  font-family: var(--mono);
+  font-size: 12px;
+  font-weight: 700;
+  background: var(--surface-2);
+  border: 1px solid var(--border-strong);
+  border-left: 3px solid var(--accent-ui);
+  color: var(--text);
+  word-break: break-word;
+}
+
+.ef-telemetry.ok {
+  border-left-color: var(--ok);
+  color: var(--ok);
+}
+
+.ef-telemetry.err {
+  border-left-color: var(--danger);
+  color: var(--danger);
+}
+
+/* Reflowable E-Book typography (Apple Books inspired, zero border-radius) */
 .ef-ebook-article {
   word-break: break-word;
   overflow-wrap: anywhere;
@@ -66,21 +84,24 @@
 .ef-ebook-article h2,
 .ef-ebook-article h3 {
   font-weight: 800;
-  margin: 0.4em 0 0.8em;
+  margin: 0.45em 0 0.8em;
   line-height: 1.35;
+  break-after: avoid;
 }
 
 .ef-ebook-article p {
-  margin: 0 0 1em;
+  margin: 0 0 0.9em;
   text-indent: 2em;
 }
 
 .ef-ebook-article img {
   max-width: 100%;
+  max-height: 76vh;
   height: auto;
   display: block;
-  margin: 1.2em auto;
-  border: 1px solid rgba(128, 128, 128, 0.25);
+  margin: 1em auto;
+  object-fit: contain;
+  break-inside: avoid;
 }
 
 .ef-ebook-article blockquote {
@@ -88,4 +109,20 @@
   padding: 0.6em 1em;
   border-left: 3px solid var(--accent-ui);
   opacity: 0.9;
+}
+
+/* Vertical Japanese light-novel writing mode */
+.ef-ebook-vertical {
+  writing-mode: vertical-rl;
+  text-orientation: mixed;
+}
+
+.ef-ebook-vertical .ef-ebook-article p {
+  margin: 0 0 0 0.9em;
+  text-indent: 1em;
+}
+
+.ef-ebook-vertical .ef-ebook-article img {
+  max-height: 82vh;
+  max-width: 72vw;
 }
