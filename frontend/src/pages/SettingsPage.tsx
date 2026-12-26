@@ -102,6 +102,17 @@ export function SettingsPage({
   const [editErr, setEditErr] = useState('');
   const [editSaving, setEditSaving] = useState(false);
 
+  const [isXl, setIsXl] = useState<boolean>(() =>
+    typeof window !== 'undefined' ? window.matchMedia('(min-width: 1280px)').matches : true,
+  );
+  useEffect(() => {
+    const mq = window.matchMedia('(min-width: 1280px)');
+    const onChange = (e: MediaQueryListEvent) => setIsXl(e.matches);
+    setIsXl(mq.matches);
+    mq.addEventListener('change', onChange);
+    return () => mq.removeEventListener('change', onChange);
+  }, []);
+
   const pollRef = useRef<number | null>(null);
   const hasDirty = Object.values(dirtyPanel).some(Boolean);
 
@@ -383,9 +394,9 @@ export function SettingsPage({
         />
       </div>
 
-      {/* Balanced 2-Column Top Grid (Display + Proxy stacked left, Reader right — zero blank voids!) */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
-        <div className="flex flex-col gap-4 min-w-0">
+      {/* 01-06 Settings Panels: single sequential column on half-screen, balanced shortest-column 2-col on fullscreen */}
+      {(() => {
+        const panelDisplay = (
           <Panel
             idx="01"
             title="DISPLAY // 界面显示设置"
@@ -438,9 +449,9 @@ export function SettingsPage({
               }
             />
           </Panel>
+        );
 
-          {/* 03 Network Proxy Settings (Admin Only — tucked directly under Display so PC columns pack tightly!) */}
-          {isAdmin && (
+        const panelProxy = isAdmin ? (
             <Panel
               idx="03"
               title="PROXY // 网络代理设置"
@@ -494,10 +505,9 @@ export function SettingsPage({
                 </Button>
               </div>
             </Panel>
-          )}
-        </div>
+        ) : null;
 
-        {/* 02 Reader & Transcode Settings */}
+        const panelReader = (
         <Panel
           idx="02"
           title="READER // 阅读转码设置"
@@ -641,10 +651,9 @@ export function SettingsPage({
             }
           />
         </Panel>
-      </div>
+        );
 
-      {/* 04 Scanner & Metadata Scraper (Admin Only) */}
-      {isAdmin && (
+        const panelScanner = isAdmin ? (
         <Panel
           idx="04"
           title="SCANNER // 扫盘刮削设置"
@@ -940,10 +949,9 @@ export function SettingsPage({
             </Button>
           </div>
         </Panel>
-      )}
+        ) : null;
 
-      {/* 05 NTFY Notification Settings (Admin Only) */}
-      {isAdmin && (
+        const panelNtfy = isAdmin ? (
         <Panel
           idx="05"
           title="NTFY // 通知推送设置"
@@ -1032,10 +1040,9 @@ export function SettingsPage({
           </div>
           {ntfyTest && <div className={`ef-telemetry ${ntfyTest.kind}`}>{ntfyTest.text}</div>}
         </Panel>
-      )}
+        ) : null;
 
-      {/* 06 Account & Role Management (Admin Only, Always Last) */}
-      {isAdmin && (
+        const panelAccount = isAdmin ? (
         <Panel
           idx="06"
           title="ACCOUNT // 账号权限管理"
@@ -1056,38 +1063,40 @@ export function SettingsPage({
                 toast(err instanceof Error ? err.message : String(err));
               }
             }}
-            className="grid grid-cols-1 md:grid-cols-4 gap-3 items-start"
+            className="flex flex-col gap-3"
           >
-            <Field
-              label="新账号名"
-              value={newUsername}
-              onChange={e => setNewUsername(e.target.value)}
-              hint="不含空格的登录用户名。"
-              required
-            />
-            <Field
-              label="初始密码"
-              passwordToggle
-              minLength={6}
-              value={newPassword}
-              onChange={e => setNewPassword(e.target.value)}
-              hint="密码长度不少于 6 位。"
-              required
-            />
-            <div className="flex flex-col gap-1.5">
-              <label className="text-[12.5px] font-bold text-[var(--text)]">账号角色</label>
-              <OptionGroup<'user' | 'admin'>
-                size="md"
-                value={newRole}
-                onChange={setNewRole}
-                options={[
-                  { value: 'user', label: '普通用户' },
-                  { value: 'admin', label: '管理员' },
-                ]}
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field
+                label="新账号名"
+                value={newUsername}
+                onChange={e => setNewUsername(e.target.value)}
+                hint="不含空格的登录用户名。"
+                required
+              />
+              <Field
+                label="初始密码"
+                passwordToggle
+                minLength={6}
+                value={newPassword}
+                onChange={e => setNewPassword(e.target.value)}
+                hint="密码长度不少于 6 位。"
+                required
               />
             </div>
-            <div className="md:pt-[26px] flex md:justify-end">
-              <Button type="submit" variant="accent">
+            <div className="flex items-end justify-between gap-3 flex-wrap">
+              <div className="flex flex-col gap-1.5">
+                <label className="text-[12.5px] font-bold text-[var(--text)]">账号角色</label>
+                <OptionGroup<'user' | 'admin'>
+                  size="md"
+                  value={newRole}
+                  onChange={setNewRole}
+                  options={[
+                    { value: 'user', label: '普通用户' },
+                    { value: 'admin', label: '管理员' },
+                  ]}
+                />
+              </div>
+              <Button type="submit" variant="accent" className="h-[38px]">
                 + 创建账号
               </Button>
             </div>
@@ -1173,7 +1182,36 @@ export function SettingsPage({
             })}
           </div>
         </Panel>
-      )}
+        ) : null;
+
+        if (!isXl) {
+          return (
+            <div className="flex flex-col gap-4">
+              {panelDisplay}
+              {panelReader}
+              {panelProxy}
+              {panelScanner}
+              {panelNtfy}
+              {panelAccount}
+            </div>
+          );
+        }
+
+        return (
+          <div className="grid grid-cols-2 gap-4 items-start">
+            <div className="flex flex-col gap-4 min-w-0">
+              {panelDisplay}
+              {panelProxy}
+              {panelScanner}
+            </div>
+            <div className="flex flex-col gap-4 min-w-0">
+              {panelReader}
+              {panelNtfy}
+              {panelAccount}
+            </div>
+          </div>
+        );
+      })()}
 
       <Modal
         open={editTarget !== null}
