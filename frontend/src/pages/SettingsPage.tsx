@@ -722,17 +722,21 @@ export function SettingsPage({
               {cacheStats.extracted_files} 项 ({formatBytes(cacheStats.extracted_bytes)})
             </div>
             <div className="flex items-center gap-2 flex-wrap">
-              <label className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--text-2)]">
-                <span>缓存容量上限</span>
+              <label
+                title="解压与图像转码磁盘缓存容量上限（MB），超出后自动按最久未用淘汰"
+                className="inline-flex items-center gap-1.5 h-[32px] px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
+              >
+                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">缓存容量上限</span>
                 <input
                   type="number"
                   min={128}
                   max={65536}
+                  step={64}
                   value={String(form.extract_cache_max_mb ?? 1024)}
                   onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
-                  className="w-[84px] px-2 py-1 border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] ef-mono text-[12px] outline-none focus:border-[var(--accent-ui)]"
+                  className="w-[64px] bg-transparent border-0 text-right ef-mono text-[12px] font-bold text-[var(--text)] outline-none"
                 />
-                <span className="ef-mono text-[11px] text-[var(--text-3)]">MB</span>
+                <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">MB</span>
               </label>
               <Button size="sm" variant="outline" disabled={anyJobRunning} onClick={() => void triggerScan(true, false)}>
                 强制全量重扫
@@ -771,9 +775,29 @@ export function SettingsPage({
                 请添加一个或多个容器内挂载目录，自动模式可兼容单根目录与多分类子目录结构。
               </div>
             ) : (
-              <div className="grid grid-cols-1 lg:grid-cols-2 gap-2.5">
+              <div className="flex flex-col gap-2.5">
                 {(form.library_roots || []).map((lr, idx) => (
                   <div key={idx} className="p-3 bg-[var(--surface)] border border-[var(--border-strong)] flex flex-col gap-2.5">
+                    <div className="flex items-center justify-between gap-2">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="ef-mono text-[10.5px] font-bold px-1.5 py-0.5 bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)] shrink-0">
+                          #{String(idx + 1).padStart(2, '0')}
+                        </span>
+                        <span className="text-[12.5px] font-bold text-[var(--text)] truncate">
+                          {lr.name?.trim() || `书库目录 ${String(idx + 1).padStart(2, '0')}`}
+                        </span>
+                      </div>
+                      <Button
+                        size="sm"
+                        variant="danger"
+                        onClick={() => {
+                          const next = (form.library_roots || []).filter((_, i) => i !== idx);
+                          patchAdminField('library', 'library_roots', next);
+                        }}
+                      >
+                        移除
+                      </Button>
+                    </div>
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
                       <Field
                         label="分库名称"
@@ -794,53 +818,44 @@ export function SettingsPage({
                         }}
                       />
                     </div>
-                    <div className="flex flex-wrap items-center justify-between gap-2">
-                      <div className="flex flex-wrap items-center gap-2">
-                        <Dropdown
-                          size="sm"
-                          value={lr.kind_hint}
-                          onChange={v => {
-                            const next = [...(form.library_roots || [])];
-                            next[idx] = { ...lr, kind_hint: v as LibraryRootConfig['kind_hint'] };
-                            patchAdminField('library', 'library_roots', next);
-                          }}
-                          options={[
-                            { value: 'auto', label: '类型：自动识别' },
-                            { value: 'ebook', label: '类型：文书书库' },
-                            { value: 'manga', label: '类型：漫画书库' },
-                          ]}
-                        />
-                        <Dropdown
-                          size="sm"
-                          value={lr.structure}
-                          onChange={v => {
-                            const next = [...(form.library_roots || [])];
-                            next[idx] = { ...lr, structure: v as LibraryRootConfig['structure'] };
-                            patchAdminField('library', 'library_roots', next);
-                          }}
-                          options={[
-                            { value: 'auto', label: '结构：自动兼容' },
-                            { value: 'categorized', label: '结构：分类目录+多卷系列' },
-                            { value: 'collections', label: '结构：作者合集/单本两级' },
-                            { value: 'flat', label: '结构：平铺单本' },
-                          ]}
-                        />
-                      </div>
-                      <Button
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Dropdown
                         size="sm"
-                        variant="danger"
-                        onClick={() => {
-                          const next = (form.library_roots || []).filter((_, i) => i !== idx);
+                        value={lr.kind_hint}
+                        onChange={v => {
+                          const next = [...(form.library_roots || [])];
+                          next[idx] = { ...lr, kind_hint: v as LibraryRootConfig['kind_hint'] };
                           patchAdminField('library', 'library_roots', next);
                         }}
-                      >
-                        移除
-                      </Button>
+                        options={[
+                          { value: 'auto', label: '类型：自动识别' },
+                          { value: 'ebook', label: '类型：文书书库' },
+                          { value: 'manga', label: '类型：漫画书库' },
+                        ]}
+                      />
+                      <Dropdown
+                        size="sm"
+                        value={lr.structure}
+                        onChange={v => {
+                          const next = [...(form.library_roots || [])];
+                          next[idx] = { ...lr, structure: v as LibraryRootConfig['structure'] };
+                          patchAdminField('library', 'library_roots', next);
+                        }}
+                        options={[
+                          { value: 'auto', label: '结构：自动兼容' },
+                          { value: 'categorized', label: '结构：分类目录+多卷系列' },
+                          { value: 'collections', label: '结构：作者合集/单本两级' },
+                          { value: 'flat', label: '结构：平铺单本' },
+                        ]}
+                      />
                     </div>
                   </div>
                 ))}
               </div>
             )}
+            <div className="text-[11.5px] text-[var(--text-2)]">
+              支持配置多个容器内挂载目录，自动模式可兼容单根目录与多分类子目录结构。
+            </div>
           </div>
 
           <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
