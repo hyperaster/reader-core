@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional release tag (e.g. v0.1.3)
+        description: Optional release tag (e.g. v0.1.4)
         required: false
-        default: v0.1.3
+        default: v0.1.4
 
 concurrency:
   group: reader-core-docker-build
@@ -130,7 +130,7 @@ jobs:
           # 2. Health & setup
           st, raw = req('GET', '/api/health')
           h = json.loads(raw)
-          assert st == 200 and h['ok'] is True and h['version'] == '0.1.3'
+          assert st == 200 and h['ok'] is True and h['version'] == '0.1.4'
           st, raw = req('GET', '/api/library/books')
           assert st == 401 and json.loads(raw)['setup_required'] is True
           st, raw = req('POST', '/api/auth/setup', {'username': 'admin', 'password': 'strongpassword123'})
@@ -170,9 +170,11 @@ jobs:
                   st, tx = req('GET', f"/api/reader/ebook/{b['id']}/chapter/0")
                   assert st == 200 and len(json.loads(tx)['html']) > 10
 
-          # 5. YAML source CRUD
-          st, raw = req('GET', '/api/sources/yaml-spec')
-          assert st == 200 and 'base_url' in json.loads(raw)['spec']
+          # 5. Plugin engine health check (no repo endpoints)
+          st, raw = req('GET', '/api/sources')
+          assert st == 200 and isinstance(json.loads(raw)['items'], list)
+          st, _ = req('GET', '/api/admin/repos')
+          assert st == 404
           print('[OK] Reader Core container smoke test passed!')
           PY
           docker stop rd-smoke
@@ -193,6 +195,6 @@ jobs:
           push: true
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.1.3' }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.1.4' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

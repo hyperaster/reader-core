@@ -266,16 +266,6 @@ def init_db() -> None:
                 updated_at INTEGER NOT NULL
             );
 
-            CREATE TABLE IF NOT EXISTS source_repos (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                name TEXT NOT NULL,
-                url TEXT UNIQUE NOT NULL,
-                item_count INTEGER NOT NULL DEFAULT 0,
-                last_synced_at INTEGER NOT NULL DEFAULT 0,
-                last_error TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL
-            );
-
             CREATE TABLE IF NOT EXISTS download_jobs (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

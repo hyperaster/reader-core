@@ -4,7 +4,6 @@ import {
   type CloudBookItem,
   type CloudChapterItem,
   type ReaderSession,
-  type RepoItem,
   type SourceItem,
 } from '../api/client';
 import {
@@ -33,28 +32,17 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   const [subView, setSubView] = useState<'manage' | 'browse'>('manage');
   const [sources, setSources] = useState<SourceItem[]>([]);
-  const [repos, setRepos] = useState<RepoItem[]>([]);
-  const [yamlSpec, setYamlSpec] = useState('');
   const [testingAll, setTestingAll] = useState(false);
+  const [reloading, setReloading] = useState(false);
 
-  // YAML Source Editor Modal
-  const [editOpen, setEditOpen] = useState(false);
-  const [editingId, setEditingId] = useState<string | null>(null);
-  const [formId, setFormId] = useState('');
-  const [formName, setFormName] = useState('');
-  const [formYaml, setFormYaml] = useState('');
+  // Plugin Config Modal
+  const [cfgTarget, setCfgTarget] = useState<SourceItem | null>(null);
+  const [formBaseUrl, setFormBaseUrl] = useState('');
   const [formUseProxy, setFormUseProxy] = useState(false);
   const [formEnabled, setFormEnabled] = useState(true);
+  const [formConfig, setFormConfig] = useState<Record<string, string>>({});
+  const [savedSecrets, setSavedSecrets] = useState<Record<string, boolean>>({});
   const [savingSrc, setSavingSrc] = useState(false);
-  const [specModalOpen, setSpecModalOpen] = useState(false);
-
-  // Extension Repo Subscription Modal
-  const [repoOpen, setRepoOpen] = useState(false);
-  const [newRepoUrl, setNewRepoUrl] = useState('');
-  const [newRepoName, setNewRepoName] = useState('');
-  const [repoCatalogItems, setRepoCatalogItems] = useState<Record<string, unknown>[]>([]);
-  const [activeRepoUrl, setActiveRepoUrl] = useState('');
-  const [loadingCatalog, setLoadingCatalog] = useState(false);
 
   // Browse / Aggregate Search
   const [selectedSourceId, setSelectedSourceId] = useState('__all__');
@@ -73,61 +61,56 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   const loadAll = useCallback(async () => {
     try {
-      const [sRes, spRes] = await Promise.all([api.listSources(), api.yamlSpec()]);
+      const sRes = await api.listSources();
       setSources(sRes.items);
-      setYamlSpec(spRes.spec);
-      if (isAdmin) {
-        const rRes = await api.listRepos();
-        setRepos(rRes.items);
-      }
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
-  }, [isAdmin, toast]);
+  }, [toast]);
 
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
 
-  const openCreateModal = () => {
-    setEditingId(null);
-    setFormId('');
-    setFormName('');
-    setFormYaml(yamlSpec);
-    setFormUseProxy(false);
-    setFormEnabled(true);
-    setEditOpen(true);
-  };
-
-  const openEditModal = (src: SourceItem) => {
-    setEditingId(src.id);
-    setFormId(src.id);
-    setFormName(src.name);
-    setFormYaml(src.yaml_content || '');
+  const openConfigModal = (src: SourceItem) => {
+    setCfgTarget(src);
+    setFormBaseUrl(src.base_url || '');
     setFormUseProxy(src.use_proxy);
     setFormEnabled(src.enabled);
-    setEditOpen(true);
+    const nextCfg: Record<string, string> = {};
+    const secrets: Record<string, boolean> = {};
+    for (const [k, v] of Object.entries(src.config || {})) {
+      if (v === '__KEEP__') {
+        secrets[k] = true;
+        nextCfg[k] = '';
+      } else {
+        nextCfg[k] = v;
+      }
+    }
+    setSavedSecrets(secrets);
+    setFormConfig(nextCfg);
   };
 
-  const submitSource = async () => {
+  const submitConfig = async () => {
+    if (!cfgTarget) return;
     setSavingSrc(true);
     try {
-      const payload: Record<string, unknown> = {
-        id: formId.trim(),
-        name: formName.trim(),
-        adapter_type: 'yaml',
-        yaml_content: formYaml,
+      const payloadConfig: Record<string, string> = { ...formConfig };
+      for (const field of cfgTarget.config_schema || []) {
+        if (field.type === 'password' && savedSecrets[field.key] && !payloadConfig[field.key]) {
+          payloadConfig[field.key] = '__KEEP__';
+        }
+      }
+      await api.updateSource(cfgTarget.id, {
+        name: cfgTarget.name,
+        adapter_type: cfgTarget.adapter_type,
+        base_url: formBaseUrl.trim(),
         use_proxy: formUseProxy,
         enabled: formEnabled,
-      };
-      if (editingId) {
-        await api.updateSource(editingId, payload);
-        toast('扩展书源已更新');
-      } else {
-        await api.createSource(payload);
-        toast('扩展书源已添加');
-      }
-      setEditOpen(false);
+        config: payloadConfig,
+      });
+      toast(`插件「${cfgTarget.name}」配置已保存`);
+      setCfgTarget(null);
       await loadAll();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -138,15 +121,15 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   const removeSource = async (src: SourceItem) => {
     const ok = await confirm({
-      title: '卸载云端扩展书源',
-      message: `确认卸载扩展书源「${src.name}」(${src.id})？`,
+      title: '卸载云端插件',
+      message: `确认卸载插件「${src.name}」(${src.id})？`,
       confirmLabel: '确认卸载',
       danger: true,
     });
     if (!ok) return;
     try {
       await api.deleteSource(src.id);
-      toast('扩展书源已卸载');
+      toast('插件已卸载');
       await loadAll();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -178,6 +161,19 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     }
   };
 
+  const reloadDir = async () => {
+    setReloading(true);
+    try {
+      const res = await api.reloadSources();
+      setSources(res.items);
+      toast(`已重载插件目录：装载 ${res.loaded} 个${res.errors.length ? `，异常 ${res.errors.length}` : ''}`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setReloading(false);
+    }
+  };
+
   const handlePluginUpload = async (file: File) => {
     try {
       const buf = await file.arrayBuffer();
@@ -186,7 +182,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
       const b64 = btoa(bin);
       const res = await api.uploadPluginZip(b64);
-      toast(`扩展插件「${res.item.name}」安装成功`);
+      toast(`书源插件「${res.item.name}」安装成功`);
       await loadAll();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -196,7 +192,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
   const runBrowse = async () => {
     if (selectedSourceId === '__all__') {
       if (!searchQ.trim()) {
-        toast('跨源聚合检索请输入关键词，或选择单个扩展浏览榜单');
+        toast('跨源聚合检索请输入关键词，或选择单个插件浏览榜单');
         return;
       }
       setBrowsing(true);
@@ -204,7 +200,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         const res = await api.aggregateSearch(searchQ.trim());
         setCloudItems(res.items);
         if (res.errors.length > 0) {
-          toast(`部分扩展返回异常 (${res.errors.length} 个)`);
+          toast(`部分插件返回异常 (${res.errors.length} 个)`);
         }
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e));
@@ -282,14 +278,15 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     }
   };
 
+  const enabledCount = sources.filter(s => s.enabled).length;
   const onlineCount = sources.filter(s => s.enabled && s.last_status === 'ok').length;
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
-        kicker="SECTOR 02 // EXTENSIBLE CLOUD SOURCE FRAMEWORK"
-        title="SOURCES // 云端书源与扩展"
-        desc="纯中立扩展引擎（零内置第三方站点），支持添加远程扩展仓库订阅、YAML 规则源与 Python 扩展插件包热加载。"
+        kicker="SECTOR 02 // EXTENSIBLE CLOUD SOURCE PLUGINS"
+        title="SOURCES // 云端书源"
+        desc="纯框架插件调度台（零内置第三方站点），通过上传 .ZIP 书源插件包接入云端浏览、追更与 CBZ 归档。"
         actions={
           isAdmin ? (
             <>
@@ -313,32 +310,26 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <KpiCard label="SOURCES // 已装扩展" value={sources.length} sub="支持 YAML 规则与 PLUGIN 插件" />
+        <KpiCard label="PLUGINS // 已装插件" value={sources.length} sub="独立目录持久化装载" />
         <KpiCard label="ONLINE // 健康可用" value={onlineCount} sub="最近一次测速通过" accentGreen />
-        <KpiCard label="REPOS // 扩展仓库" value={repos.length} sub="远程 JSON 扩展源订阅" />
-        <KpiCard label="RESULTS // 检索命中" value={cloudItems.length} sub="支持追更与 CBZ 归档" accentGreen />
+        <KpiCard label="ACTIVE // 已启用" value={enabledCount} sub="参与聚合检索与追更" />
+        <KpiCard label="RESULTS // 检索命中" value={cloudItems.length} sub="支持在线阅读与 CBZ 归档" accentGreen />
       </div>
 
-      {/* Sub-view switcher & extension management toolbar placed below KPI bar */}
+      {/* Sub-view switcher & plugin action toolbar */}
       <div className="flex flex-wrap items-center justify-between gap-2.5">
         <OptionGroup<'manage' | 'browse'>
           value={subView}
           onChange={setSubView}
           options={[
-            { value: 'manage', label: '扩展与仓库管理' },
+            { value: 'manage', label: '插件管理' },
             { value: 'browse', label: '在线浏览与检索' },
           ]}
         />
         {isAdmin && subView === 'manage' && (
           <div className="flex items-center gap-2 flex-wrap">
-            <Button size="sm" variant="outline" onClick={openCreateModal}>
-              + 添加规则源
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setRepoOpen(true)}>
-              扩展仓库 ({repos.length})
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setSpecModalOpen(true)}>
-              YAML 规范
+            <Button size="sm" variant="outline" disabled={reloading} onClick={() => void reloadDir()}>
+              {reloading ? '重载中...' : '↻ 重载插件目录'}
             </Button>
             <Button
               size="sm"
@@ -353,25 +344,15 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       </div>
 
       {subView === 'manage' ? (
-        <Panel idx="01" title="EXTENSIONS // 已安装云端扩展" tag={`${sources.length} EXT`}>
+        <Panel idx="01" title="PLUGINS // 已装载书源插件" tag={`${sources.length} EXT`}>
           {sources.length === 0 ? (
             <div className="py-10 text-center flex flex-col items-center gap-3">
               <div className="ef-mono text-[12px] font-bold text-[var(--text-3)]">
-                NO EXTENSIONS // 尚未安装任何云端扩展书源
+                NO PLUGINS // 尚未装载任何云端书源插件
               </div>
               <div className="text-[13px] text-[var(--text-2)] max-w-[540px]">
-                READER HUB 不预置任何第三方漫画站点。可点击右上角上传 `.ZIP` 插件包，或在上方添加扩展源仓库与 YAML 规则。
+                READER HUB 镜像零内置第三方漫画站点，请点击右上角「+ 上传插件包 (.ZIP)」安装书源插件。
               </div>
-              {isAdmin && (
-                <div className="flex gap-2 flex-wrap justify-center mt-1">
-                  <Button variant="accent" size="sm" onClick={() => setRepoOpen(true)}>
-                    + 添加扩展仓库
-                  </Button>
-                  <Button variant="outline" size="sm" onClick={openCreateModal}>
-                    + 新建 YAML 规则源
-                  </Button>
-                </div>
-              )}
             </div>
           ) : (
             <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
@@ -384,12 +365,17 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                     <div className="min-w-0">
                       <div className="flex items-center gap-1.5 flex-wrap">
                         <span className="ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[var(--accent-ui)] text-[var(--accent-ui-ink)] uppercase">
-                          {src.adapter_type}
+                          {src.lang.toUpperCase()}
                         </span>
+                        {src.nsfw && (
+                          <span className="ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[var(--danger-bg)] border border-[var(--danger)] text-[var(--danger)]">
+                            R-18
+                          </span>
+                        )}
                         <span className="text-[14px] font-extrabold text-[var(--text)] truncate">{src.name}</span>
                       </div>
                       <div className="ef-mono text-[11px] text-[var(--text-3)] truncate mt-0.5">
-                        {src.id} · V{src.version} {src.use_proxy ? '· PROXY' : ''}
+                        {src.id} · V{src.version} {src.use_proxy ? '· PROXY' : '· DIRECT'}
                       </div>
                     </div>
                     <span
@@ -408,13 +394,16 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                           : 'IDLE'}
                     </span>
                   </div>
-                  <div className="ef-mono text-[11px] text-[var(--text-2)] truncate">{src.base_url || '自定义入口'}</div>
+                  {src.description && (
+                    <div className="text-[12px] text-[var(--text-2)] line-clamp-2">{src.description}</div>
+                  )}
+                  <div className="ef-mono text-[11px] text-[var(--text-3)] truncate">{src.base_url || '自定义入口'}</div>
                   {src.last_error && (
                     <div className="text-[11px] text-[var(--danger)] bg-[var(--danger-bg)] px-2 py-1 truncate" title={src.last_error}>
                       {src.last_error}
                     </div>
                   )}
-                  <div className="flex items-center gap-1.5 pt-1 border-t border-[var(--border)] flex-wrap">
+                  <div className="flex items-center gap-1.5 pt-1.5 mt-auto border-t border-[var(--border)] flex-wrap">
                     <Button
                       size="sm"
                       variant="accent"
@@ -430,11 +419,9 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                         <Button size="sm" variant="outline" onClick={() => void testSingle(src)}>
                           ▶ 测速
                         </Button>
-                        {src.adapter_type === 'yaml' && (
-                          <Button size="sm" variant="default" onClick={() => openEditModal(src)}>
-                            编辑
-                          </Button>
-                        )}
+                        <Button size="sm" variant="default" onClick={() => openConfigModal(src)}>
+                          ⚙ 参数配置
+                        </Button>
                         <Button size="sm" variant="danger" onClick={() => void removeSource(src)}>
                           卸载
                         </Button>
@@ -455,8 +442,8 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 value={selectedSourceId}
                 onChange={setSelectedSourceId}
                 options={[
-                  { value: '__all__', label: '全部启用扩展（聚合检索）' },
-                  ...sources.filter(s => s.enabled).map(s => ({ value: s.id, label: `${s.name} (${s.adapter_type.toUpperCase()})` })),
+                  { value: '__all__', label: '全部启用插件（聚合检索）' },
+                  ...sources.filter(s => s.enabled).map(s => ({ value: s.id, label: `${s.name} (${s.lang.toUpperCase()})` })),
                 ]}
               />
               {selectedSourceId !== '__all__' && (
@@ -502,7 +489,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
             {cloudItems.length === 0 ? (
               <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
-                选择扩展书源并点击「执行」拉取榜单，或输入关键词发起跨源聚合检索。
+                选择书源插件并点击「执行」拉取榜单，或输入关键词发起跨源聚合检索。
               </div>
             ) : (
               <div className="mg-poster-grid">
@@ -542,190 +529,71 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         </Panel>
       )}
 
-      {/* Add / Edit YAML Source Modal */}
+      {/* Plugin Configuration Modal */}
       <Modal
-        open={editOpen}
-        onClose={() => !savingSrc && setEditOpen(false)}
-        kicker="SOURCE ENGINE // YAML 扩展规则"
-        title={editingId ? `编辑规则源：${editingId}` : '新增 YAML 扩展规则源'}
-        size="lg"
+        open={cfgTarget !== null}
+        onClose={() => !savingSrc && setCfgTarget(null)}
+        kicker={`PLUGIN CONFIG // ${cfgTarget?.id.toUpperCase() || ''}`}
+        title={cfgTarget ? `配置：${cfgTarget.name}` : '插件参数配置'}
+        size="md"
         dismissOnBackdrop={false}
         footer={
           <>
-            <Button variant="outline" disabled={savingSrc} onClick={() => setEditOpen(false)}>
+            <Button variant="outline" disabled={savingSrc} onClick={() => setCfgTarget(null)}>
               取消
             </Button>
-            <Button variant="accent" disabled={savingSrc} onClick={() => void submitSource()}>
-              {savingSrc ? '保存中...' : '保存规则源'}
+            <Button variant="accent" disabled={savingSrc} onClick={() => void submitConfig()}>
+              {savingSrc ? '保存中...' : '保存配置'}
             </Button>
           </>
         }
       >
-        <div className="flex flex-col gap-3.5">
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
-              TYPE // DECLARATIVE YAML EXTENSION
-            </span>
-            <div className="flex items-center gap-4">
-              <label className="flex items-center gap-2 text-[12px] font-bold">
+        {cfgTarget && (
+          <div className="flex flex-col gap-3.5">
+            <div className="flex flex-wrap items-center gap-6">
+              <label className="flex items-center gap-2 text-[12.5px] font-bold">
+                <span>启用插件</span>
+                <Switch checked={formEnabled} onCheckedChange={setFormEnabled} />
+              </label>
+              <label className="flex items-center gap-2 text-[12.5px] font-bold">
                 <span>走代理通道</span>
                 <Switch checked={formUseProxy} onCheckedChange={setFormUseProxy} />
               </label>
-              <label className="flex items-center gap-2 text-[12px] font-bold">
-                <span>启用</span>
-                <Switch checked={formEnabled} onCheckedChange={setFormEnabled} />
-              </label>
             </div>
-          </div>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <Field
-              label="扩展 ID"
-              value={formId}
-              onChange={e => setFormId(e.target.value)}
-              disabled={Boolean(editingId)}
-              hint="2~49 位小写字母、数字或连字符。"
+              label="站点镜像地址 (BASE URL)"
+              value={formBaseUrl}
+              onChange={e => setFormBaseUrl(e.target.value)}
+              hint="留空或保持默认则使用插件内置主域名。"
             />
-            <Field label="扩展名称" value={formName} onChange={e => setFormName(e.target.value)} hint="界面展示的书源名称。" />
-          </div>
 
-          <div className="flex flex-col gap-1.5">
-            <label className="text-[12.5px] font-bold text-[var(--text)]">YAML 声明式规则内容</label>
-            <textarea
-              value={formYaml}
-              onChange={e => setFormYaml(e.target.value)}
-              rows={14}
-              spellCheck={false}
-              className="w-full px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] ef-mono text-[12px] leading-relaxed outline-none focus:border-[var(--accent-ui)]"
-            />
-          </div>
-        </div>
-      </Modal>
-
-      {/* YAML Spec Modal */}
-      <Modal open={specModalOpen} onClose={() => setSpecModalOpen(false)} title="SPEC // YAML 扩展书源规范" size="lg">
-        <pre className="m-0 p-3.5 bg-[var(--surface-2)] border border-[var(--border)] ef-mono text-[12px] overflow-x-auto leading-relaxed">
-          {yamlSpec}
-        </pre>
-      </Modal>
-
-      {/* Remote Extension Repo Subscription Modal */}
-      <Modal open={repoOpen} onClose={() => setRepoOpen(false)} kicker="EXTENSION REPOSITORIES" title="REPOS // 扩展源仓库管理" size="lg">
-        <div className="flex flex-col gap-4">
-          <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5 items-start">
-            <Field label="仓库名称（可选）" value={newRepoName} onChange={e => setNewRepoName(e.target.value)} hint="便于区分多个扩展源。" />
-            <div className="sm:col-span-2 flex items-start gap-2">
-              <div className="flex-1">
-                <Field
-                  label="扩展仓库索引 URL (JSON)"
-                  value={newRepoUrl}
-                  onChange={e => setNewRepoUrl(e.target.value)}
-                  hint="填写包含扩展列表的远程 index.json 或 index.min.json 地址。"
-                />
-              </div>
-              <div className="pt-[26px]">
-                <Button
-                  variant="accent"
-                  onClick={async () => {
-                    try {
-                      await api.addRepo(newRepoUrl, newRepoName);
-                      setNewRepoUrl('');
-                      setNewRepoName('');
-                      toast('扩展仓库已添加');
-                      await loadAll();
-                    } catch (e) {
-                      toast(e instanceof Error ? e.message : String(e));
-                    }
-                  }}
-                >
-                  + 添加
-                </Button>
-              </div>
-            </div>
-          </div>
-
-          <div className="flex flex-col gap-2">
-            {repos.map(r => (
-              <div key={r.id} className="flex items-center justify-between gap-2 p-3 bg-[var(--surface)] border border-[var(--border)] flex-wrap">
-                <div className="min-w-0">
-                  <div className="text-[13px] font-bold">{r.name}</div>
-                  <div className="ef-mono text-[11px] text-[var(--text-3)] break-all">{r.url}</div>
-                </div>
-                <div className="flex items-center gap-2 shrink-0">
-                  <Button
-                    size="sm"
-                    variant="accent"
-                    disabled={loadingCatalog}
-                    onClick={async () => {
-                      setLoadingCatalog(true);
-                      try {
-                        const res = await api.repoCatalog(r.id, false);
-                        setRepoCatalogItems(res.items);
-                        setActiveRepoUrl(r.url);
-                        toast(`拉取成功：共 ${res.items.length} 个扩展`);
-                        await loadAll();
-                      } catch (e) {
-                        toast(e instanceof Error ? e.message : String(e));
-                      } finally {
-                        setLoadingCatalog(false);
-                      }
-                    }}
-                  >
-                    ↻ 拉取目录
-                  </Button>
-                  <Button
-                    size="sm"
-                    variant="danger"
-                    onClick={async () => {
-                      await api.deleteRepo(r.id);
-                      await loadAll();
-                    }}
-                  >
-                    移除
-                  </Button>
-                </div>
+            {(cfgTarget.config_schema || []).map(field => (
+              <div key={field.key} className="flex flex-col gap-1.5">
+                {field.type === 'select' && field.options ? (
+                  <>
+                    <label className="text-[12.5px] font-bold text-[var(--text)]">{field.label}</label>
+                    <Dropdown
+                      value={formConfig[field.key] ?? ''}
+                      onChange={v => setFormConfig(prev => ({ ...prev, [field.key]: v }))}
+                      options={field.options}
+                    />
+                    {field.hint && <span className="ef-hint">{field.hint}</span>}
+                  </>
+                ) : (
+                  <Field
+                    label={field.label}
+                    passwordToggle={field.type === 'password'}
+                    placeholder={field.type === 'password' && savedSecrets[field.key] ? '已保存，留空保持不变' : undefined}
+                    value={formConfig[field.key] ?? ''}
+                    onChange={e => setFormConfig(prev => ({ ...prev, [field.key]: e.target.value }))}
+                    hint={field.hint}
+                  />
+                )}
               </div>
             ))}
           </div>
-
-          {repoCatalogItems.length > 0 && (
-            <div className="flex flex-col gap-2 pt-2 border-t border-[var(--border)] max-h-[300px] overflow-y-auto">
-              <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
-                CATALOG // 仓库扩展清单 ({repoCatalogItems.length})
-              </div>
-              {repoCatalogItems.map((it, idx) => {
-                const compat = it.compatible !== false;
-                return (
-                  <div key={idx} className="flex items-center justify-between gap-2 p-2.5 bg-[var(--surface-2)] border border-[var(--border)]">
-                    <div className="min-w-0">
-                      <div className="text-[13px] font-bold truncate">{String(it.name || it.id || it.pkg || '未命名')}</div>
-                      <div className="ef-mono text-[11px] text-[var(--text-3)] truncate">
-                        {String(it.id || it.pkg || '')} · V{String(it.version || '0.1.0')}
-                        {!compat ? ' · ANDROID APK（需 YAML/ZIP 扩展）' : ''}
-                      </div>
-                    </div>
-                    <Button
-                      size="sm"
-                      variant={compat ? 'accent' : 'outline'}
-                      disabled={!compat}
-                      onClick={async () => {
-                        try {
-                          await api.installFromRepo({ ...it, repo_url: activeRepoUrl });
-                          toast(`已安装扩展：${String(it.name || it.id)}`);
-                          await loadAll();
-                        } catch (e) {
-                          toast(e instanceof Error ? e.message : String(e));
-                        }
-                      }}
-                    >
-                      {compat ? '+ 安装' : '不兼容 APK'}
-                    </Button>
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </div>
+        )}
       </Modal>
 
       {/* Cloud Manga Detail Modal */}

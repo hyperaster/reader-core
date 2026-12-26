@@ -724,7 +724,7 @@ export function SettingsPage({
             bodyClassName="p-4 flex flex-col gap-3"
           >
             <PrefRow
-              title="启用 HTTP/HTTPS 出站代理"
+              title="启用出站代理"
               desc={
                 <>
                   <div>开启：在线刮削与勾选代理的云端扩展将通过下方代理出口访问。</div>
@@ -742,7 +742,7 @@ export function SettingsPage({
               label="代理服务地址"
               value={form.proxy_url || ''}
               onChange={e => patchAdminField('net', 'proxy_url', e.target.value)}
-              hint="支持标准 HTTP 或 HTTPS 代理出口地址。"
+              hint="支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H 代理地址。"
             />
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field

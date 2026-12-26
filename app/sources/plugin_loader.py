@@ -16,6 +16,17 @@ _MAX_PLUGIN_FILES = 200
 _MAX_PLUGIN_UNCOMPRESSED = 32 * 1024 * 1024  # 32 MB anti-zip-bomb guard
 
 
+def read_plugin_manifest(plugin_id: str) -> dict[str, Any]:
+    mf = (config.PLUGINS_DIR / plugin_id / "manifest.json").resolve()
+    if not mf.is_file():
+        return {}
+    try:
+        data = json.loads(mf.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
 def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
     config.ensure_dirs()
     if len(zip_bytes) > 20 * 1024 * 1024:
@@ -75,6 +86,9 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
             "base_url": str(manifest.get("base_url") or ""),
             "lang": str(manifest.get("lang") or "zh"),
             "nsfw": bool(manifest.get("nsfw", False)),
+            "description": str(manifest.get("description") or ""),
+            "use_proxy": bool(manifest.get("use_proxy", False)),
+            "config_schema": manifest.get("config_schema") if isinstance(manifest.get("config_schema"), list) else [],
         }
 
 
@@ -84,7 +98,10 @@ class PluginSourceAdapter(SourceAdapter):
         plugin_file = (config.PLUGINS_DIR / self.id / "source.py").resolve()
         if not plugin_file.is_file():
             raise FileNotFoundError(f"插件文件不存在: {plugin_file}")
-        spec = importlib.util.spec_from_file_location(f"rdhub_plugin_{self.id}", str(plugin_file))
+        # Always include fresh module name tag so hot-reloading an updated plugin zip takes effect immediately
+        st = plugin_file.stat()
+        mod_name = f"rdhub_plugin_{self.id}_{int(st.st_mtime_ns)}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(plugin_file))
         if not spec or not spec.loader:
             raise RuntimeError("无法加载 Python 插件模块")
         mod = importlib.util.module_from_spec(spec)
@@ -92,12 +109,20 @@ class PluginSourceAdapter(SourceAdapter):
         cls = getattr(mod, "Source", None)
         if cls is None:
             raise RuntimeError("插件 source.py 必须导出 Source 类")
-        self._impl = cls(row)
+        self._impl = cls({**row, "config": self.config})
 
-    def image_headers(self) -> dict[str, str]:
+    def image_headers(self, url: str = "") -> dict[str, str]:
         if hasattr(self._impl, "image_headers"):
-            return dict(self._impl.image_headers())
-        return super().image_headers()
+            try:
+                return dict(self._impl.image_headers(url))
+            except TypeError:
+                return dict(self._impl.image_headers())
+        return super().image_headers(url)
+
+    def process_image(self, url: str, raw: bytes, content_type: str) -> tuple[bytes, str]:
+        if hasattr(self._impl, "process_image"):
+            return self._impl.process_image(url, raw, content_type)
+        return raw, content_type
 
     def popular(self, page: int = 1) -> list[dict[str, Any]]:
         return list(self._impl.popular(page=page))
@@ -116,3 +141,8 @@ class PluginSourceAdapter(SourceAdapter):
 
     def pages(self, remote_chapter_id: str) -> list[str]:
         return list(self._impl.pages(remote_chapter_id))
+
+    def test(self) -> tuple[bool, str, int]:
+        if hasattr(self._impl, "test"):
+            return self._impl.test()
+        return super().test()

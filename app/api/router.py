@@ -10,7 +10,7 @@ from .. import APP_NAME, APP_VERSION, auth, config, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
 from ..metadata import scraper as meta_scraper
-from ..sources import downloader, plugin_loader, registry, yaml_engine
+from ..sources import downloader, plugin_loader, registry
 
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
 _USER_PREF_KEYS = (
@@ -1046,10 +1046,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         # 7. Cloud Source Browsing & Reading Endpoints (HMAC-signed SSRF-safe image proxy)
         if method == "GET" and path == "/api/sources":
-            return json_resp({"ok": True, "items": registry.list_sources()})
-
-        if method == "GET" and path == "/api/sources/yaml-spec":
-            return json_resp({"ok": True, "spec": yaml_engine.YAML_SOURCE_SPEC})
+            return json_resp({"ok": True, "items": registry.list_sources(include_secrets=is_admin)})
 
         if method == "GET" and path == "/api/sources/search":
             q = _q1(qs, "q").strip()
@@ -1241,7 +1238,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "PUT" and path == "/api/admin/settings":
             data = _parse_json(body)
             if "proxy_url" in data and str(data["proxy_url"]).strip():
-                http_client.validate_http_url(str(data["proxy_url"]), allow_private=True)
+                http_client.validate_proxy_url(str(data["proxy_url"]))
             if "page_size" in data:
                 ps = int(data["page_size"])
                 if ps not in (30, 50, 80, 100):
@@ -1305,11 +1302,15 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             auth.admin_delete_user(target_id, uid)
             return json_resp({"ok": True})
 
-        # Admin Cloud Sources & Extension Repo Management (YAML + Python ZIP only, no bridges)
+        # Admin Cloud Source Plugins Management (pure plugin packages; no repo subscriptions)
         if method == "POST" and path == "/api/admin/sources":
             data = _parse_json(body)
             item = registry.save_source(data, is_update=False)
             return json_resp({"ok": True, "item": item})
+
+        if method == "POST" and path == "/api/admin/sources/reload":
+            res = registry.reload_plugins_dir()
+            return json_resp({"ok": True, **res, "items": registry.list_sources(include_secrets=True)})
 
         if method == "POST" and path == "/api/admin/sources/test-all":
             results = registry.test_all_sources()
@@ -1331,6 +1332,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     "lang": meta["lang"],
                     "nsfw": meta["nsfw"],
                     "version": meta["version"],
+                    "use_proxy": meta.get("use_proxy", False),
                     "enabled": True,
                 }
             )
@@ -1354,67 +1356,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             sid = unquote(m.group(1))
             res = registry.test_source(sid)
             return json_resp({"ok": res["ok"], **res})
-
-        if method == "GET" and path == "/api/admin/repos":
-            return json_resp({"ok": True, "items": registry.list_repos()})
-
-        if method == "POST" and path == "/api/admin/repos":
-            data = _parse_json(body)
-            repo = registry.add_repo(str(data.get("url") or ""), str(data.get("name") or ""))
-            return json_resp({"ok": True, "repo": repo})
-
-        m = re.fullmatch(r"/api/admin/repos/(\d+)", path)
-        if m and method == "DELETE":
-            registry.delete_repo(int(m.group(1)))
-            return json_resp({"ok": True})
-
-        m = re.fullmatch(r"/api/admin/repos/(\d+)/catalog", path)
-        if m and method == "GET":
-            use_proxy = _q1(qs, "use_proxy", "0") in ("1", "true")
-            res = registry.fetch_repo_catalog(int(m.group(1)), use_proxy=use_proxy)
-            return json_resp({"ok": True, **res})
-
-        if method == "POST" and path == "/api/admin/repos/install":
-            data = _parse_json(body)
-            yaml_url = str(data.get("yaml_url") or "").strip()
-            download_url = str(data.get("download_url") or "").strip()
-            use_proxy = bool(data.get("use_proxy", False))
-            repo_url = str(data.get("repo_url") or "").strip()
-            if yaml_url:
-                http_client.validate_http_url(yaml_url, allow_private=False)
-                st, _, raw, _ = http_client.fetch(yaml_url, timeout=20.0, use_proxy=use_proxy, allow_private=False)
-                if st >= 400:
-                    return err_resp(f"拉取 YAML 失败 HTTP {st}", 502)
-                item = registry.save_source(
-                    {
-                        "id": data.get("id") or "",
-                        "name": data.get("name") or "",
-                        "adapter_type": "yaml",
-                        "yaml_content": raw.decode("utf-8", errors="replace"),
-                        "use_proxy": use_proxy,
-                        "repo_url": repo_url,
-                        "version": data.get("version") or "0.1.0",
-                        "enabled": True,
-                    }
-                )
-                return json_resp({"ok": True, "item": item})
-            if download_url:
-                http_client.validate_http_url(download_url, allow_private=False)
-                st, _, raw, _ = http_client.fetch(download_url, timeout=30.0, use_proxy=use_proxy, allow_private=False)
-                if st >= 400:
-                    return err_resp(f"拉取插件包失败 HTTP {st}", 502)
-                meta = plugin_loader.install_plugin_zip(raw)
-                item = registry.save_source(
-                    {
-                        **meta,
-                        "adapter_type": "plugin",
-                        "use_proxy": use_proxy,
-                        "repo_url": repo_url,
-                        "enabled": True,
-                    }
-                )
-                return json_resp({"ok": True, "item": item})
-            return err_resp("缺少 yaml_url 或 download_url（纯 Python 运行时不支持直接安装 Android .apk 字节码扩展）")
 
         return err_resp(f"未找到接口: {method} {path}", 404)
 

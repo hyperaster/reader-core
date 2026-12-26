@@ -69,12 +69,11 @@ def _process_job(job_id: int) -> None:
         out_cbz = series_dir / f"{_safe_filename(job['chapter_title'])}.cbz"
         tmp_cbz = out_cbz.with_suffix(".cbz.part")
 
-        hdrs = adapter.image_headers()
         with zipfile.ZipFile(tmp_cbz, "w", compression=zipfile.ZIP_STORED) as zf:
             for idx, img_url in enumerate(pages):
                 st, rh, raw, _ = http_client.fetch(
                     img_url,
-                    headers=hdrs,
+                    headers=adapter.image_headers(img_url),
                     timeout=30.0,
                     use_proxy=adapter.use_proxy,
                     allow_private=False,
@@ -82,6 +81,9 @@ def _process_job(job_id: int) -> None:
                 if st >= 400 or not raw:
                     raise RuntimeError(f"第 {idx + 1} 页下载失败 (HTTP {st})")
                 ctype = rh.get("content-type", "image/jpeg").split(";", 1)[0].strip()
+                if not ctype.startswith("image/"):
+                    ctype = "image/jpeg"
+                raw, ctype = adapter.process_image(img_url, raw, ctype)
                 ext = mimetypes.guess_extension(ctype) or ".jpg"
                 if ext == ".jpe":
                     ext = ".jpg"

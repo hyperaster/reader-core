@@ -31,11 +31,21 @@ def _get_pool(proxy_url: str = "") -> urllib3.PoolManager:
         if proxy_url:
             p = _proxy_pools.get(proxy_url)
             if p is None:
-                p = urllib3.ProxyManager(
-                    proxy_url,
-                    maxsize=16,
-                    retries=_no_redirect_retry(),
-                )
+                parsed_p = urlparse(proxy_url)
+                if parsed_p.scheme.lower() in ("socks5", "socks5h", "socks4", "socks4a"):
+                    from urllib3.contrib.socks import SOCKSProxyManager
+
+                    p = SOCKSProxyManager(
+                        proxy_url,
+                        maxsize=16,
+                        retries=_no_redirect_retry(),
+                    )
+                else:
+                    p = urllib3.ProxyManager(
+                        proxy_url,
+                        maxsize=16,
+                        retries=_no_redirect_retry(),
+                    )
                 _proxy_pools[proxy_url] = p
             return p
         if _direct_pool is None:
@@ -55,7 +65,7 @@ def resolve_proxy(use_proxy: bool) -> str:
     return str(s.get("proxy_url") or "").strip()
 
 
-def is_private_or_loopback_host(host: str) -> bool:
+def is_private_or_loopback_host(host: str, *, skip_dns: bool = False) -> bool:
     h = (host or "").strip().lower().strip("[]")
     if not h:
         return True
@@ -66,25 +76,37 @@ def is_private_or_loopback_host(host: str) -> bool:
         return bool(ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast)
     except ValueError:
         pass
+    if skip_dns:
+        return False
     try:
         infos = socket.getaddrinfo(h, None, proto=socket.IPPROTO_TCP)
         for info in infos:
             addr = info[4][0]
             ip = ipaddress.ip_address(addr)
+            # Skip common TUN/fake-IP ranges (Mihomo/Clash IPv4 198.18.0.0/15, IPv6 Teredo 2001::/32)
+            if ip in ipaddress.ip_network("198.18.0.0/15") or ip in ipaddress.ip_network("2001::/32"):
+                continue
             if ip.is_private or ip.is_loopback or ip.is_link_local or ip.is_reserved or ip.is_multicast:
                 return True
     except OSError:
-        # Unresolvable host will fail cleanly during connect; only block known private IPs
         return False
     return False
 
 
-def validate_http_url(url: str, *, allow_private: bool = True) -> str:
+def validate_proxy_url(url: str) -> str:
+    u = (url or "").strip()
+    parsed = urlparse(u)
+    if parsed.scheme.lower() not in ("http", "https", "socks5", "socks5h", "socks4", "socks4a") or not parsed.netloc:
+        raise ValueError("代理地址仅支持 http/https/socks5/socks5h/socks4 URL")
+    return u
+
+
+def validate_http_url(url: str, *, allow_private: bool = True, skip_dns: bool = False) -> str:
     u = (url or "").strip()
     parsed = urlparse(u)
     if parsed.scheme not in ("http", "https") or not parsed.netloc or not parsed.hostname:
         raise ValueError("仅支持有效的 http/https URL")
-    if not allow_private and is_private_or_loopback_host(parsed.hostname):
+    if not allow_private and is_private_or_loopback_host(parsed.hostname, skip_dns=skip_dns):
         raise PermissionError("拒绝访问内网或回环地址 (SSRF 防护)")
     return u
 
@@ -113,13 +135,19 @@ def fetch(
     max_redirects: int = 5,
 ) -> tuple[int, dict[str, str], bytes, int]:
     t0 = time.monotonic()
-    hdrs = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
+    hdrs: dict[str, str] = {"User-Agent": DEFAULT_UA, "Accept": "*/*"}
     if headers:
-        hdrs.update(headers)
+        existing_lower = {k.lower(): k for k in hdrs}
+        for k, v in headers.items():
+            lk = k.lower()
+            if lk in existing_lower and existing_lower[lk] != k:
+                del hdrs[existing_lower[lk]]
+            hdrs[k] = v
+            existing_lower[lk] = k
     proxy_url = proxy_url_override or resolve_proxy(use_proxy)
     pool = _get_pool(proxy_url)
 
-    cur_url = validate_http_url(url, allow_private=allow_private)
+    cur_url = validate_http_url(url, allow_private=allow_private, skip_dns=bool(proxy_url))
     cur_method = method.upper()
     cur_body = body
 
@@ -136,7 +164,7 @@ def fetch(
         resp_headers = {k.lower(): v for k, v in resp.headers.items()}
         if status in (301, 302, 303, 307, 308) and resp_headers.get("location"):
             next_url = urljoin(cur_url, resp_headers["location"])
-            cur_url = validate_http_url(next_url, allow_private=allow_private)
+            cur_url = validate_http_url(next_url, allow_private=allow_private, skip_dns=bool(proxy_url))
             if status == 303 or (status in (301, 302) and cur_method == "POST"):
                 cur_method = "GET"
                 cur_body = None

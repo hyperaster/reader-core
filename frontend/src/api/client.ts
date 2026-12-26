@@ -139,6 +139,14 @@ export interface LibraryStats {
   scrape?: ScrapeStatus;
 }
 
+export interface SourceConfigField {
+  key: string;
+  label: string;
+  type?: 'text' | 'password' | 'select';
+  hint?: string;
+  options?: { value: string; label: string }[];
+}
+
 export interface SourceItem {
   id: string;
   name: string;
@@ -147,8 +155,10 @@ export interface SourceItem {
   base_url: string;
   lang: string;
   nsfw: boolean;
+  description?: string;
   yaml_content: string;
   config: Record<string, string>;
+  config_schema?: SourceConfigField[];
   use_proxy: boolean;
   repo_url: string;
   version: string;
@@ -156,15 +166,6 @@ export interface SourceItem {
   last_error: string;
   last_latency_ms: number;
   last_checked_at: number;
-}
-
-export interface RepoItem {
-  id: number;
-  name: string;
-  url: string;
-  item_count: number;
-  last_synced_at: number;
-  last_error: string;
 }
 
 export interface CloudBookItem {
@@ -479,9 +480,13 @@ export const api = {
       { method: 'POST', body: '{}' },
     ),
 
-  // Cloud Sources (YAML + Python ZIP + Extension Repos)
+  // Cloud Sources (Plugin ZIP packages only; no external repo subscriptions)
   listSources: () => req<{ ok: boolean; items: SourceItem[] }>('/api/sources'),
-  yamlSpec: () => req<{ ok: boolean; spec: string }>('/api/sources/yaml-spec'),
+  reloadSources: () =>
+    req<{ ok: boolean; loaded: number; errors: string[]; items: SourceItem[] }>('/api/admin/sources/reload', {
+      method: 'POST',
+      body: '{}',
+    }),
   createSource: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; item: SourceItem }>('/api/admin/sources', { method: 'POST', body: JSON.stringify(payload) }),
   updateSource: (id: string, payload: Record<string, unknown>) =>
@@ -532,21 +537,6 @@ export const api = {
     req<{ ok: boolean; pages: { index: number; raw_url: string; url: string }[] }>(
       `/api/sources/${encodeURIComponent(id)}/pages?chapter_id=${encodeURIComponent(chapterId)}`,
     ),
-
-  // Repos
-  listRepos: () => req<{ ok: boolean; items: RepoItem[] }>('/api/admin/repos'),
-  addRepo: (url: string, name = '') =>
-    req<{ ok: boolean; repo: RepoItem }>('/api/admin/repos', { method: 'POST', body: JSON.stringify({ url, name }) }),
-  deleteRepo: (id: number) => req<{ ok: boolean }>(`/api/admin/repos/${id}`, { method: 'DELETE' }),
-  repoCatalog: (id: number, useProxy = false) =>
-    req<{ ok: boolean; repo: RepoItem; items: Record<string, unknown>[] }>(
-      `/api/admin/repos/${id}/catalog?use_proxy=${useProxy ? 1 : 0}`,
-    ),
-  installFromRepo: (payload: Record<string, unknown>) =>
-    req<{ ok: boolean; item: SourceItem }>('/api/admin/repos/install', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
 
   // Downloads
   listDownloads: () => req<{ ok: boolean; items: DownloadJob[] }>('/api/downloads'),

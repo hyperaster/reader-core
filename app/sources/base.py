@@ -9,12 +9,26 @@ class SourceAdapter(ABC):
         self.name = str(row["name"])
         self.base_url = str(row.get("base_url") or "").rstrip("/")
         self.use_proxy = bool(row.get("use_proxy"))
+        raw_cfg = row.get("config")
+        if isinstance(raw_cfg, dict):
+            self.config: dict[str, Any] = dict(raw_cfg)
+        else:
+            import json
 
-    def image_headers(self) -> dict[str, str]:
+            try:
+                self.config = json.loads(row.get("config_json") or "{}")
+            except Exception:
+                self.config = {}
+
+    def image_headers(self, url: str = "") -> dict[str, str]:
         hdrs: dict[str, str] = {}
         if self.base_url:
             hdrs["Referer"] = self.base_url + "/"
         return hdrs
+
+    def process_image(self, url: str, raw: bytes, content_type: str) -> tuple[bytes, str]:
+        """Optional hook for plugins needing in-memory descrambling or transcoding."""
+        return raw, content_type
 
     @abstractmethod
     def popular(self, page: int = 1) -> list[dict[str, Any]]:

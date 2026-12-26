@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 from . import APP_NAME, APP_VERSION, config, db
 from .api.router import handle_api
 from .core import scheduler
-from .sources import downloader
+from .sources import downloader, registry
 
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/javascript", ".js")
@@ -138,6 +138,7 @@ class ReaderHubServer(ThreadingHTTPServer):
 
 def main() -> None:
     db.init_db()
+    registry.reload_plugins_dir()
     downloader.ensure_worker()
     scheduler.start()
 
