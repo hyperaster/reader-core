@@ -343,7 +343,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     elif k in ("default_ebook_mode", "default_epub_mode", "default_txt_mode"):
                         val = val if val in ("paginated", "scroll") else "paginated"
                     elif k == "webtoon_gap_px":
-                        val = max(0, min(64, int(val)))
+                        val = max(0, min(20, int(val)))
                     elif k == "transcode_mode":
                         val = val if val in ("always", "cellular", "off") else "always"
                     elif k == "transcode_format":

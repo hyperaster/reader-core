@@ -415,10 +415,18 @@ def read_epub_asset(path: Path, rel_member: str) -> tuple[bytes, str]:
     if clean.startswith("..") or "/../" in f"/{clean}/":
         raise PermissionError("非法资源路径")
     with zipfile.ZipFile(path, "r") as zf:
-        if clean not in zf.namelist():
+        names = zf.namelist()
+        target = clean if clean in names else None
+        if target is None:
+            low = clean.lower()
+            for n in names:
+                if n.lower() == low:
+                    target = n
+                    break
+        if target is None:
             raise FileNotFoundError("资源不存在")
-        mime = mimetypes.guess_type(clean)[0] or "application/octet-stream"
-        return zf.read(clean), mime
+        mime = mimetypes.guess_type(target)[0] or "application/octet-stream"
+        return zf.read(target), mime
 
 
 def _is_unsafe_uri(val: str) -> bool:
@@ -489,7 +497,6 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
                 fig.set("class", "ef-ebook-figure")
                 new_img = etree.SubElement(fig, "img")
                 new_img.set("src", img_src)
-                new_img.set("loading", "lazy")
                 new_img.set("decoding", "async")
                 parent = svg.getparent()
                 if parent is not None:
@@ -499,7 +506,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
             for attr in list(simg.attrib.keys()):
                 if attr.lower().endswith("href"):
                     src = str(simg.attrib[attr]).strip()
-                    if src and not src.startswith(("http://", "https://", "data:")):
+                    if src and not src.startswith(("http://", "https://", "data:", "/api/reader/epub-asset/")):
                         resolved = _resolve_epub_href(ch_dir, unquote(src))
                         simg.attrib[attr] = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}"
 
@@ -508,13 +515,11 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
         for dim_attr in ("width", "height"):
             if dim_attr in img.attrib:
                 del img.attrib[dim_attr]
-        if not src or src.startswith(("http://", "https://", "data:")):
-            img.set("loading", "lazy")
+        if not src or src.startswith(("http://", "https://", "data:", "/api/reader/epub-asset/")):
             img.set("decoding", "async")
             continue
         resolved = _resolve_epub_href(ch_dir, unquote(src))
         img.set("src", f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}")
-        img.set("loading", "lazy")
         img.set("decoding", "async")
 
     # Resolve internal EPUB hyperlinks (TOC / cross-chapter / footnotes) & style external links

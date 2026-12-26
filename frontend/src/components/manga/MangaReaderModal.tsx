@@ -52,13 +52,13 @@ const GAP_STORAGE_KEY = 'rdhub_webtoon_gap_px_v1';
 
 function loadSavedGapPx(settings: Partial<AppSettings>): number {
   if (typeof settings.webtoon_gap_px === 'number' && !Number.isNaN(settings.webtoon_gap_px)) {
-    return Math.max(0, Math.min(64, Math.round(settings.webtoon_gap_px)));
+    return Math.max(0, Math.min(20, Math.round(settings.webtoon_gap_px)));
   }
   try {
     const raw = localStorage.getItem(GAP_STORAGE_KEY);
     if (raw !== null) {
       const n = Number(raw);
-      if (!Number.isNaN(n)) return Math.max(0, Math.min(64, Math.round(n)));
+      if (!Number.isNaN(n)) return Math.max(0, Math.min(20, Math.round(n)));
     }
   } catch {}
   return 12;
@@ -559,8 +559,8 @@ export function MangaReaderModal({
     }
   };
 
-  const handleGapChange = (rawVal: string) => {
-    const parsed = Math.max(0, Math.min(64, Math.round(Number(rawVal) || 0)));
+  const handleGapChange = (rawVal: string | number) => {
+    const parsed = Math.max(0, Math.min(20, Math.round(Number(rawVal) || 0)));
     setWebtoonGapPx(parsed);
     try {
       localStorage.setItem(GAP_STORAGE_KEY, String(parsed));
@@ -1393,19 +1393,34 @@ export function MangaReaderModal({
           )}
 
           {mode === 'webtoon_gap' && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-bold">纵向留白间距</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11.5px] font-bold opacity-80">纵向留白间距 ({webtoonGapPx}px)</span>
               <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={webtoonGapPx <= 0}
+                  onClick={() => handleGapChange(Math.max(0, webtoonGapPx - 1))}
+                >
+                  −
+                </Button>
                 <input
-                  type="number"
+                  type="range"
                   min={0}
-                  max={64}
+                  max={20}
+                  step={1}
                   value={webtoonGapPx}
                   onChange={e => handleGapChange(e.target.value)}
-                  className="w-[68px] px-2 py-1 border ef-mono text-[12px] outline-none bg-transparent focus:border-[#f3c704]"
-                  style={{ borderColor: pal.border, color: pal.fg }}
+                  className="flex-1 accent-[#f3c704]"
                 />
-                <span className="ef-mono text-[11px] opacity-70">PX</span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={webtoonGapPx >= 20}
+                  onClick={() => handleGapChange(Math.min(20, webtoonGapPx + 1))}
+                >
+                  +
+                </Button>
               </div>
             </div>
           )}
@@ -1413,16 +1428,33 @@ export function MangaReaderModal({
           {isWebtoon && (
             <div className="flex flex-col gap-1.5">
               <span className="text-[11.5px] font-bold opacity-80">两侧留白 ({webtoonPadding}%)</span>
-              <OptionGroup<number>
-                value={webtoonPadding}
-                onChange={setWebtoonPadding}
-                options={[
-                  { value: 0, label: '0%' },
-                  { value: 8, label: '8%' },
-                  { value: 16, label: '16%' },
-                  { value: 24, label: '24%' },
-                ]}
-              />
+              <div className="flex items-center gap-1.5">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={webtoonPadding <= 0}
+                  onClick={() => setWebtoonPadding(p => Math.max(0, p - 1))}
+                >
+                  −
+                </Button>
+                <input
+                  type="range"
+                  min={0}
+                  max={10}
+                  step={1}
+                  value={webtoonPadding}
+                  onChange={e => setWebtoonPadding(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
+                  className="flex-1 accent-[#f3c704]"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={webtoonPadding >= 10}
+                  onClick={() => setWebtoonPadding(p => Math.min(10, p + 1))}
+                >
+                  +
+                </Button>
+              </div>
             </div>
           )}
 
@@ -1521,13 +1553,14 @@ export function MangaReaderModal({
 
           {drawerTab === 'bookmarks' && (
             <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <SearchBar
-                prefix="FIND"
-                value={bookmarkFilterQ}
-                onChange={setBookmarkFilterQ}
-                placeholder="筛选书签页码或章节..."
-                className="w-full"
-              />
+              <div className="flex shrink-0 w-full">
+                <SearchBar
+                  prefix="FIND >"
+                  value={bookmarkFilterQ}
+                  onChange={setBookmarkFilterQ}
+                  placeholder="筛选书签页码或章节..."
+                />
+              </div>
               {filteredBookmarks.length === 0 ? (
                 <div className="py-8 text-center text-[12px] opacity-65">
                   {bookmarks.length === 0

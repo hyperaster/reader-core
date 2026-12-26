@@ -144,7 +144,6 @@ export function EbookReaderModal({
   const [vpSize, setVpSize] = useState({ w: 800, h: 600 });
   const [scrubVal, setScrubVal] = useState<number | null>(null);
   const [currentVisiblePidx, setCurrentVisiblePidx] = useState<number>(-1);
-  const [layoutFadeKey, setLayoutFadeKey] = useState(0);
 
   // Bookmarks & Search
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
@@ -163,6 +162,8 @@ export function EbookReaderModal({
   const saveTimerRef = useRef<number | null>(null);
   const wheelLockUntilRef = useRef<number>(0);
   const pendingJumpRef = useRef<PendingJump | null>(null);
+  const lastChapterKeyRef = useRef<string>('');
+  const lastAnchorRef = useRef<{ pidx: number; scrollPct: number }>({ pidx: -1, scrollPct: 0 });
   const [dragX, setDragX] = useState(0);
 
   // PC text-selection guard (Decision 2A)
@@ -246,6 +247,8 @@ export function EbookReaderModal({
     setDragX(0);
     setScrubVal(null);
     setCurrentVisiblePidx(-1);
+    lastChapterKeyRef.current = '';
+    lastAnchorRef.current = { pidx: -1, scrollPct: session.initialScrollPct || 0 };
 
     setViewMode(resolveInitialEbookMode(settings, session));
     setColsMode('single');
@@ -458,8 +461,30 @@ export function EbookReaderModal({
     });
   }, [viewMode, verticalMode, isDouble, locateTargetElement, scrollPaginatedTo, flashElement, detectCurrentAnchor]);
 
+  const captureReadingAnchor = useCallback(() => {
+    const a = detectCurrentAnchor();
+    if (a.pidx >= 0) {
+      lastAnchorRef.current = { pidx: a.pidx, scrollPct };
+      pendingJumpRef.current = { paragraphIndex: a.pidx, scrollPct, flash: false };
+    } else {
+      pendingJumpRef.current = { scrollPct, flash: false };
+    }
+  }, [detectCurrentAnchor, scrollPct]);
+
   useLayoutEffect(() => {
     if (!active || loading) return;
+    const chapterKey = `${session?.bookId || 0}:${activeVolId}:${chapterIdx}`;
+    const isChapterChanged = lastChapterKeyRef.current !== chapterKey;
+    lastChapterKeyRef.current = chapterKey;
+
+    if (!isChapterChanged && !pendingJumpRef.current && lastAnchorRef.current.pidx >= 0) {
+      pendingJumpRef.current = {
+        paragraphIndex: lastAnchorRef.current.pidx,
+        scrollPct: lastAnchorRef.current.scrollPct,
+        flash: false,
+      };
+    }
+
     if (viewMode === 'paginated' && !verticalMode) {
       measurePaginated();
       if (typeof document !== 'undefined' && document.fonts?.ready) {
@@ -468,7 +493,7 @@ export function EbookReaderModal({
       return;
     }
 
-    // Scroll / vertical mode jump restoration
+    // Scroll / vertical mode: preserve anchor across settings changes; only reset to top on new chapter
     requestAnimationFrame(() => {
       const el = scrollerRef.current;
       if (!el) return;
@@ -486,15 +511,20 @@ export function EbookReaderModal({
             el.scrollTop = (pending.scrollPct / 100) * Math.max(0, el.scrollHeight - el.clientHeight);
           }
         }
-      } else {
+      } else if (isChapterChanged) {
         el.scrollTop = 0;
         el.scrollLeft = 0;
       }
-      setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+      const a = detectCurrentAnchor();
+      setCurrentVisiblePidx(a.pidx);
+      lastAnchorRef.current = { pidx: a.pidx, scrollPct: lastAnchorRef.current.scrollPct };
     });
   }, [
     active,
     loading,
+    session?.bookId,
+    activeVolId,
+    chapterIdx,
     htmlContent,
     viewMode,
     colsMode,
@@ -517,10 +547,13 @@ export function EbookReaderModal({
     if (!active || loading || viewMode !== 'paginated' || verticalMode) return;
     scrollPaginatedTo(subPage, pageStride, true);
     const tid = window.setTimeout(() => {
-      setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+      const a = detectCurrentAnchor();
+      setCurrentVisiblePidx(a.pidx);
+      const pct = subTotalPages <= 1 ? 100 : Math.round(((subPage + 1) / subTotalPages) * 100);
+      lastAnchorRef.current = { pidx: a.pidx, scrollPct: pct };
     }, 240);
     return () => window.clearTimeout(tid);
-  }, [active, loading, viewMode, verticalMode, subPage, pageStride, scrollPaginatedTo, detectCurrentAnchor]);
+  }, [active, loading, viewMode, verticalMode, subPage, subTotalPages, pageStride, scrollPaginatedTo, detectCurrentAnchor]);
 
   useEffect(() => {
     if (!active || viewMode !== 'paginated' || verticalMode) return;
@@ -669,16 +702,19 @@ export function EbookReaderModal({
   const onScroll = () => {
     const el = scrollerRef.current;
     if (!el) return;
+    let pct = 0;
     if (verticalMode) {
       const maxS = Math.max(1, el.scrollWidth - el.clientWidth);
-      const pct = Math.min(100, Math.max(0, (Math.abs(el.scrollLeft) / maxS) * 100));
+      pct = Math.min(100, Math.max(0, (Math.abs(el.scrollLeft) / maxS) * 100));
       setScrollPct(pct);
     } else {
       const maxS = Math.max(1, el.scrollHeight - el.clientHeight);
-      const pct = Math.min(100, Math.max(0, (el.scrollTop / maxS) * 100));
+      pct = Math.min(100, Math.max(0, (el.scrollTop / maxS) * 100));
       setScrollPct(pct);
     }
-    setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+    const a = detectCurrentAnchor();
+    setCurrentVisiblePidx(a.pidx);
+    lastAnchorRef.current = { pidx: a.pidx, scrollPct: pct };
   };
 
   // Check if current visible paragraph / subpage already has a bookmark (#7)
@@ -957,6 +993,8 @@ export function EbookReaderModal({
         color: pal.fg,
         fontFamily: FONT_META[fontFamily].family,
         ['--ef-ebook-para-gap' as string]: `${paraGap}em`,
+        ['--ef-ebook-img-max-h' as string]:
+          viewMode === 'paginated' && !verticalMode ? `${Math.max(160, vpSize.h - 28)}px` : '74vh',
       }}
     >
       {/* Top Bar */}
@@ -1042,8 +1080,7 @@ export function EbookReaderModal({
         >
           <div
             ref={pageFrameRef}
-            key={layoutFadeKey}
-            className="ef-anim-fade flex-1 min-h-0 w-full overflow-hidden relative mx-auto"
+            className="flex-1 min-h-0 w-full overflow-hidden relative mx-auto"
             style={{ maxWidth: effectiveMaxWidth }}
           >
             <div
@@ -1090,9 +1127,8 @@ export function EbookReaderModal({
           }}
         >
           <div
-            key={`${chapterIdx}-${verticalMode ? 'v' : 'h'}`}
             onClick={handleArticleClick}
-            className="ef-anim-fade mx-auto"
+            className="mx-auto"
             style={{
               maxWidth: verticalMode ? 'none' : effectiveMaxWidth,
               height: verticalMode ? '100%' : 'auto',
@@ -1102,23 +1138,6 @@ export function EbookReaderModal({
             }}
           >
             <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
-            {!verticalMode && (
-              <div
-                onClick={e => e.stopPropagation()}
-                className="mt-12 pt-6 border-t flex items-center justify-between gap-3 flex-wrap"
-                style={{ borderColor: pal.border }}
-              >
-                <Button variant="outline" disabled={chapterIdx <= 0 && activeVolIndex <= 0} onClick={goPrev}>
-                  ← 上一章
-                </Button>
-                <span className="ef-mono text-[11px] opacity-65">
-                  CH {chapterIdx + 1} / {Math.max(1, toc.length)}
-                </span>
-                <Button variant="accent" disabled={chapterIdx + 1 >= toc.length && !hasNextVolume} onClick={goNext}>
-                  {chapterIdx + 1 >= toc.length && hasNextVolume ? '下一卷 →' : '下一章 →'}
-                </Button>
-              </div>
-            )}
           </div>
         </div>
       )}
@@ -1218,9 +1237,9 @@ export function EbookReaderModal({
             <OptionGroup<EbookViewMode>
               value={viewMode}
               onChange={v => {
+                captureReadingAnchor();
                 setViewMode(v);
                 if (v === 'paginated') setVerticalMode(false);
-                setLayoutFadeKey(k => k + 1);
               }}
               options={[
                 { value: 'paginated', label: '分页模式' },
@@ -1236,8 +1255,8 @@ export function EbookReaderModal({
               <OptionGroup<EbookCols>
                 value={colsMode}
                 onChange={v => {
+                  captureReadingAnchor();
                   setColsMode(v);
-                  setLayoutFadeKey(k => k + 1);
                 }}
                 options={[
                   { value: 'single', label: '单栏阅读' },
@@ -1281,6 +1300,7 @@ export function EbookReaderModal({
                     key={f.value}
                     type="button"
                     onClick={() => {
+                      captureReadingAnchor();
                       ensureEbookFontLoaded(f.value);
                       setFontFamily(f.value);
                     }}
@@ -1306,7 +1326,10 @@ export function EbookReaderModal({
                 size="sm"
                 variant="outline"
                 disabled={fontSize <= FONT_SIZE_MIN}
-                onClick={() => setFontSize(s => Math.max(FONT_SIZE_MIN, s - 1))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setFontSize(s => Math.max(FONT_SIZE_MIN, s - 1));
+                }}
               >
                 A-
               </Button>
@@ -1316,14 +1339,20 @@ export function EbookReaderModal({
                 max={FONT_SIZE_MAX}
                 step={1}
                 value={fontSize}
-                onChange={e => setFontSize(Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Number(e.target.value))))}
+                onChange={e => {
+                  captureReadingAnchor();
+                  setFontSize(Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Number(e.target.value))));
+                }}
                 className="flex-1 accent-[#f3c704]"
               />
               <Button
                 size="sm"
                 variant="outline"
                 disabled={fontSize >= FONT_SIZE_MAX}
-                onClick={() => setFontSize(s => Math.min(FONT_SIZE_MAX, s + 1))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setFontSize(s => Math.min(FONT_SIZE_MAX, s + 1));
+                }}
               >
                 A+
               </Button>
@@ -1337,7 +1366,10 @@ export function EbookReaderModal({
                 size="sm"
                 variant="outline"
                 disabled={lineHeight <= LINE_HEIGHT_MIN + 0.01}
-                onClick={() => setLineHeight(v => Math.max(LINE_HEIGHT_MIN, Number((v - 0.1).toFixed(1))))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setLineHeight(v => Math.max(LINE_HEIGHT_MIN, Number((v - 0.1).toFixed(1))));
+                }}
               >
                 −
               </Button>
@@ -1347,14 +1379,20 @@ export function EbookReaderModal({
                 max={LINE_HEIGHT_MAX}
                 step={0.1}
                 value={lineHeight}
-                onChange={e => setLineHeight(Number(e.target.value))}
+                onChange={e => {
+                  captureReadingAnchor();
+                  setLineHeight(Number(e.target.value));
+                }}
                 className="flex-1 accent-[#f3c704]"
               />
               <Button
                 size="sm"
                 variant="outline"
                 disabled={lineHeight >= LINE_HEIGHT_MAX - 0.01}
-                onClick={() => setLineHeight(v => Math.min(LINE_HEIGHT_MAX, Number((v + 0.1).toFixed(1))))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setLineHeight(v => Math.min(LINE_HEIGHT_MAX, Number((v + 0.1).toFixed(1))));
+                }}
               >
                 +
               </Button>
@@ -1368,7 +1406,10 @@ export function EbookReaderModal({
                 size="sm"
                 variant="outline"
                 disabled={paraGap <= PARA_GAP_MIN + 0.01}
-                onClick={() => setParaGap(v => Math.max(PARA_GAP_MIN, Number((v - 0.1).toFixed(1))))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setParaGap(v => Math.max(PARA_GAP_MIN, Number((v - 0.1).toFixed(1))));
+                }}
               >
                 −
               </Button>
@@ -1378,14 +1419,20 @@ export function EbookReaderModal({
                 max={PARA_GAP_MAX}
                 step={0.1}
                 value={paraGap}
-                onChange={e => setParaGap(Number(e.target.value))}
+                onChange={e => {
+                  captureReadingAnchor();
+                  setParaGap(Number(e.target.value));
+                }}
                 className="flex-1 accent-[#f3c704]"
               />
               <Button
                 size="sm"
                 variant="outline"
                 disabled={paraGap >= PARA_GAP_MAX - 0.01}
-                onClick={() => setParaGap(v => Math.min(PARA_GAP_MAX, Number((v + 0.1).toFixed(1))))}
+                onClick={() => {
+                  captureReadingAnchor();
+                  setParaGap(v => Math.min(PARA_GAP_MAX, Number((v + 0.1).toFixed(1))));
+                }}
               >
                 +
               </Button>
@@ -1397,7 +1444,10 @@ export function EbookReaderModal({
             <span className="text-[11.5px] font-bold opacity-80">页面边距</span>
             <OptionGroup<number>
               value={marginPx}
-              onChange={setMarginPx}
+              onChange={v => {
+                captureReadingAnchor();
+                setMarginPx(v);
+              }}
               options={MARGIN_OPTIONS}
             />
           </div>
@@ -1408,6 +1458,7 @@ export function EbookReaderModal({
             <Switch
               checked={verticalMode}
               onCheckedChange={v => {
+                captureReadingAnchor();
                 setVerticalMode(v);
                 if (v) setViewMode('scroll');
               }}
@@ -1416,7 +1467,13 @@ export function EbookReaderModal({
 
           <div className="flex items-center justify-between gap-2">
             <span className="text-[12px] font-bold">两端对齐</span>
-            <Switch checked={justify} onCheckedChange={setJustify} />
+            <Switch
+              checked={justify}
+              onCheckedChange={v => {
+                captureReadingAnchor();
+                setJustify(v);
+              }}
+            />
           </div>
         </div>
       )}
@@ -1514,16 +1571,17 @@ export function EbookReaderModal({
             </>
           )}
 
-          {/* Bookmarks Drawer (SearchBar replacing add button #9, exact paragraph snippet & jump #10) */}
+          {/* Bookmarks Drawer (SearchBar wrapped in flex-row so height stays locked at 36px) */}
           {drawerTab === 'bookmarks' && (
             <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <SearchBar
-                prefix="FIND"
-                value={bookmarkFilterQ}
-                onChange={setBookmarkFilterQ}
-                placeholder="筛选书签段落或章节..."
-                className="w-full"
-              />
+              <div className="flex shrink-0 w-full">
+                <SearchBar
+                  prefix="FIND >"
+                  value={bookmarkFilterQ}
+                  onChange={setBookmarkFilterQ}
+                  placeholder="筛选书签段落或章节..."
+                />
+              </div>
               {filteredBookmarks.length === 0 ? (
                 <div className="py-8 text-center text-[12px] opacity-65">
                   {bookmarks.length === 0
@@ -1577,15 +1635,14 @@ export function EbookReaderModal({
           {/* In-book Full Text Search (exact paragraph jump #11) */}
           {drawerTab === 'search' && (
             <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <form onSubmit={runSearch} className="flex gap-1.5">
+              <form onSubmit={runSearch} className="flex shrink-0 gap-1.5 items-center">
                 <SearchBar
-                  prefix="FIND"
+                  prefix="FIND >"
                   value={searchQ}
                   onChange={setSearchQ}
                   placeholder="输入关键词检索正文..."
-                  className="flex-1 min-w-0"
                 />
-                <Button type="submit" size="sm" variant="accent" disabled={searching}>
+                <Button type="submit" size="sm" variant="accent" disabled={searching} className="!h-[36px]">
                   {searching ? '...' : '搜索'}
                 </Button>
               </form>

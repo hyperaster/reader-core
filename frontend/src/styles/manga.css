@@ -167,11 +167,11 @@
 
 .ef-ebook-article img {
   max-width: 100%;
-  max-height: calc(100vh - 170px);
+  max-height: var(--ef-ebook-img-max-h, 74vh);
   width: auto !important;
   height: auto !important;
   display: block;
-  margin: 14px auto;
+  margin: 12px auto;
   object-fit: contain;
   image-rendering: auto;
   break-inside: avoid;
@@ -183,9 +183,9 @@
 
 .ef-ebook-article svg {
   max-width: 100%;
-  max-height: calc(100vh - 170px);
+  max-height: var(--ef-ebook-img-max-h, 74vh);
   display: block;
-  margin: 14px auto;
+  margin: 12px auto;
   break-inside: avoid;
 }
 

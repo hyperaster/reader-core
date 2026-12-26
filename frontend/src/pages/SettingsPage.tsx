@@ -362,8 +362,8 @@ export function SettingsPage({
   const pdfMode = normalizeImageMode(form.default_pdf_mode, 'single');
 
   const tcQualityLabel: Record<TranscodeQuality, string> = {
-    standard: '省流',
-    high: '标准',
+    standard: '80% 省流',
+    high: '90% 标准',
     lossless: '100% 无损',
   };
 
@@ -657,8 +657,8 @@ export function SettingsPage({
                 value={tcQuality}
                 onChange={v => void updatePersonalPref({ transcode_quality: v })}
                 options={[
-                  { value: 'standard', label: '省流' },
-                  { value: 'high', label: '标准' },
+                  { value: 'standard', label: '80% 省流' },
+                  { value: 'high', label: '90% 标准' },
                   { value: 'lossless', label: '100% 无损' },
                 ]}
               />
