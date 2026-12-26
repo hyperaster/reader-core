@@ -649,7 +649,7 @@ export function EbookReaderModal({
             <div className="min-w-0">
               <div className="text-[13.5px] font-extrabold truncate">{volumeTitle || session.title}</div>
               <div className="ef-mono text-[10.5px] opacity-70 truncate">
-                {chapterTitle || 'LOADING'} · CH {chapterIdx + 1}/{Math.max(1, toc.length)} · {overallPct}%
+                {chapterTitle || '正在加载'} · CH {chapterIdx + 1}/{Math.max(1, toc.length)} · {overallPct}%
               </div>
             </div>
           </div>
@@ -689,7 +689,7 @@ export function EbookReaderModal({
 
       {/* Main Content Stage */}
       {loading ? (
-        <div className="flex-1 grid place-items-center ef-mono text-[12px] opacity-70">LOADING CHAPTER...</div>
+        <div className="flex-1 grid place-items-center ef-mono text-[12px] opacity-70">正在加载章节...</div>
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
           ref={paginatedStageRef}

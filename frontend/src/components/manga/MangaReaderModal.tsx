@@ -781,7 +781,7 @@ export function MangaReaderModal({
             <div className="min-w-0">
               <div className="text-[13px] sm:text-[13.5px] font-extrabold truncate">{session.title}</div>
               <div className="ef-mono text-[10px] sm:text-[10.5px] opacity-70 truncate">
-                {currentChapterTitle} · {pages.length > 0 ? `P${pageIdx + 1} / ${pages.length}` : 'LOADING'}
+                {currentChapterTitle} · {pages.length > 0 ? `P${pageIdx + 1} / ${pages.length}` : '正在加载'}
               </div>
             </div>
           </div>
@@ -823,7 +823,7 @@ export function MangaReaderModal({
         className="flex-1 w-full h-full overflow-y-auto overflow-x-auto touch-pan-y"
       >
         {loading ? (
-          <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">LOADING PAGES...</div>
+          <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">正在加载页面...</div>
         ) : pages.length === 0 ? (
           <div className="h-full grid place-items-center text-[13px] opacity-65">当前章节暂无图像页</div>
         ) : isWebtoon ? (

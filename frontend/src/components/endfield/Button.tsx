@@ -22,7 +22,7 @@ export function Button({
     );
   }
 
-  const sizeCls = size === 'sm' ? 'px-3 py-1.5 text-[12px]' : 'px-4 py-2 text-[13px]';
+  const sizeCls = size === 'sm' ? 'h-[32px] px-3 text-[12px]' : 'h-[36px] px-4 text-[13px]';
   const variantCls = {
     default: 'bg-[var(--surface-2)] border-[var(--border-strong)] text-[var(--text)] hover:bg-[var(--surface-3)] hover:border-[var(--text)]',
     accent: 'ef-btn-accent ef-chamfer-btn bg-[var(--accent-ui)] border-[var(--accent-ui)] text-[var(--accent-ui-ink)] hover:bg-[var(--accent-ui-hover)] hover:border-[var(--accent-ui-hover)]',

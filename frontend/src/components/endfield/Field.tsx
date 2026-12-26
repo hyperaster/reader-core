@@ -70,7 +70,7 @@ export function Field({
         <input
           type={actualType}
           style={maskedStyle}
-          className={`w-full min-w-0 px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13.5px] outline-none focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
+          className={`w-full min-w-0 h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
           {...rest}
           {...antiAutofillProps}
         />
@@ -78,7 +78,7 @@ export function Field({
           <button
             type="button"
             onClick={() => setRevealed(r => !r)}
-            className="px-3 border border-[var(--border-strong)] bg-[var(--surface-3)] text-[var(--text-2)] text-[12px] font-bold cursor-pointer hover:text-[var(--text)] hover:border-[var(--accent-ui)] shrink-0"
+            className="h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-3)] text-[var(--text-2)] text-[12px] font-bold cursor-pointer hover:text-[var(--text)] hover:border-[var(--accent-ui)] shrink-0"
           >
             {revealed ? '隐藏' : '显示'}
           </button>

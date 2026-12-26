@@ -38,7 +38,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.1.7');
+  const [version, setVersion] = useState('0.1.8');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -71,7 +71,7 @@ function ReaderHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.1.7');
+      setVersion(res.version || '0.1.8');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -139,7 +139,7 @@ function ReaderHubApp() {
   if (booting) {
     return (
       <div className="min-h-screen bg-[var(--bg)] text-[var(--text)] grid place-items-center ef-mono text-[12px]">
-        INITIALIZING READER HUB...
+        正在初始化系统...
       </div>
     );
   }

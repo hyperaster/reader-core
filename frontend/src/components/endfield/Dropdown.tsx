@@ -103,7 +103,7 @@ export function Dropdown({
     };
   }, [open]);
 
-  const btnPad = size === 'sm' ? 'px-2.5 py-1.5 text-[12px]' : 'px-3 py-[7px] text-[13px]';
+  const btnPad = size === 'sm' ? 'h-[32px] px-2.5 text-[12px]' : 'h-[36px] px-3 text-[13px]';
   const btnTone = active
     ? 'ef-active-accent bg-[var(--accent-ui)] border-[var(--accent-ui)] text-[var(--accent-ui-ink)] hover:bg-[var(--accent-ui-hover)] hover:border-[var(--accent-ui-hover)]'
     : open

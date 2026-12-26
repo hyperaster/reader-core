@@ -15,6 +15,7 @@ import {
   KpiCard,
   Modal,
   Panel,
+  SearchBar,
   Switch,
   useDialog,
   useToast,
@@ -200,6 +201,26 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     },
     [fetchPluginResults],
   );
+
+  // 350ms debounced auto-search when typing in dedicated plugin browse view
+  useEffect(() => {
+    if (!activeSource) return;
+    const trimmed = searchQ.trim();
+    if (trimmed === activeQuery) return;
+    const tid = window.setTimeout(() => {
+      setActiveQuery(trimmed);
+      setBrowsePage(1);
+      void fetchPluginResults(activeSource, {
+        mode: browseMode,
+        rank: rankType,
+        category: selectedCategory,
+        sort: selectedSort,
+        q: trimmed,
+        page: 1,
+      });
+    }, 350);
+    return () => window.clearTimeout(tid);
+  }, [activeSource, searchQ, activeQuery, browseMode, rankType, selectedCategory, selectedSort, fetchPluginResults]);
 
   const resetBrowseFilters = () => {
     if (!activeSource) return;
@@ -399,14 +420,19 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       {!activeSource ? (
         <>
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-            <KpiCard label="PLUGINS // 已装插件" value={sources.length} sub="独立目录持久化装载" />
-            <KpiCard label="ONLINE // 健康可用" value={onlineCount} sub="最近一次测速通过" accentGreen />
-            <KpiCard label="ACTIVE // 已启用" value={enabledCount} sub="可参与浏览与追更" />
+            <KpiCard label="PLUGINS // 已装插件" value={sources.length} sub="独立目录持久化装载" tone="default" />
+            <KpiCard
+              label="ONLINE // 健康可用"
+              value={onlineCount}
+              sub="最近一次测速通过"
+              tone={onlineCount > 0 ? 'ok' : 'default'}
+            />
+            <KpiCard label="ACTIVE // 已启用" value={enabledCount} sub="可参与浏览与追更" tone="default" />
             <KpiCard
               label="DISABLED // 已禁用"
               value={Math.max(0, sources.length - enabledCount)}
               sub="已停用的云端扩展插件"
-              accentGreen
+              tone="default"
             />
           </div>
 
@@ -435,7 +461,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
             {sources.length === 0 ? (
               <div className="py-10 text-center flex flex-col items-center gap-3">
                 <div className="ef-mono text-[12px] font-bold text-[var(--text-3)]">
-                  NO PLUGINS // 尚未装载任何云端书源插件
+                  尚未装载任何云端书源插件
                 </div>
                 <div className="text-[13px] text-[var(--text-2)] max-w-[540px]">
                   READER HUB 镜像零内置第三方漫画站点，请点击右上角「+ 上传插件包 (.ZIP)」安装书源插件。
@@ -536,12 +562,28 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         >
           <div className="flex flex-col gap-4">
             {/* Unified Browse Search & Filter Bar */}
-            <div className="bg-[var(--surface-2)] border border-[var(--border)] p-3 flex flex-col gap-2.5">
-              {/* Row 1: Search box top-left, 分类筛选 & 热门榜单 directly to its right */}
+            <div className="bg-[var(--surface)] border border-[var(--border)] p-3 flex flex-col gap-2.5">
+              {/* Row 1: SearchBar top-left, 分类筛选 & 热门榜单 directly to its right */}
               <div className="flex flex-wrap items-center gap-2">
-                <form
-                  onSubmit={e => {
-                    e.preventDefault();
+                <SearchBar
+                  value={searchQ}
+                  onChange={setSearchQ}
+                  onClear={() => {
+                    setSearchQ('');
+                    if (activeQuery) {
+                      setActiveQuery('');
+                      setBrowsePage(1);
+                      void fetchPluginResults(activeSource, {
+                        mode: browseMode,
+                        rank: rankType,
+                        category: selectedCategory,
+                        sort: selectedSort,
+                        q: '',
+                        page: 1,
+                      });
+                    }
+                  }}
+                  onEnter={() => {
                     const q = searchQ.trim();
                     setActiveQuery(q);
                     setBrowsePage(1);
@@ -554,52 +596,12 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                       page: 1,
                     });
                   }}
-                  className="flex flex-1 basis-[260px] min-w-0 gap-1.5"
-                >
-                  <div className="flex-1 min-w-0 flex items-center gap-2 px-3 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]">
-                    <span className="ef-mono text-[11px] font-bold text-[var(--accent-tag-fg)] shrink-0">
-                      SEARCH &gt;
-                    </span>
-                    <input
-                      type="text"
-                      value={searchQ}
-                      onChange={e => setSearchQ(e.target.value)}
-                      placeholder={`在 ${activeSource.name} 中搜索关键词...`}
-                      className="flex-1 min-w-0 border-0 bg-transparent text-[var(--text)] py-1.5 text-[13px] outline-none"
-                    />
-                    {searchQ && (
-                      <button
-                        type="button"
-                        aria-label="清空搜索"
-                        onClick={() => {
-                          setSearchQ('');
-                          if (activeQuery) {
-                            setActiveQuery('');
-                            setBrowsePage(1);
-                            void fetchPluginResults(activeSource, {
-                              mode: browseMode,
-                              rank: rankType,
-                              category: selectedCategory,
-                              sort: selectedSort,
-                              q: '',
-                              page: 1,
-                            });
-                          }
-                        }}
-                        className="border-0 bg-transparent text-[var(--text-3)] hover:text-[var(--text)] text-[12px] font-bold cursor-pointer"
-                      >
-                        ✕
-                      </button>
-                    )}
-                  </div>
-                  <Button type="submit" variant="accent" size="sm" disabled={browsing}>
-                    {browsing ? '检索中...' : '搜索'}
-                  </Button>
-                </form>
+                  placeholder={`在 ${activeSource.name} 中搜索关键词...`}
+                />
 
                 <div className="flex items-center gap-1.5 shrink-0">
                   <Button
-                    size="sm"
+                    size="md"
                     variant={browseMode === 'category' ? 'accent' : 'outline'}
                     onClick={() => {
                       setBrowseMode('category');
@@ -619,7 +621,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                     分类筛选
                   </Button>
                   <Button
-                    size="sm"
+                    size="md"
                     variant={browseMode === 'ranking' ? 'accent' : 'outline'}
                     onClick={() => {
                       setBrowseMode('ranking');
@@ -720,11 +722,11 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
             {/* Results Grid */}
             {browsing && cloudItems.length === 0 ? (
               <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
-                LOADING {activeSource.name.toUpperCase()}...
+                正在加载 {activeSource.name}...
               </div>
             ) : cloudItems.length === 0 ? (
               <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
-                NO RESULTS // 当前条件下未返回条目，请尝试调整关键词或重置筛选。
+                当前条件下未返回条目，请尝试调整关键词或重置筛选
               </div>
             ) : (
               <>
@@ -868,7 +870,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         size="lg"
       >
         {loadingCloudDetail ? (
-          <div className="py-10 text-center ef-mono text-[12px] text-[var(--text-3)]">FETCHING REMOTE CHAPTERS...</div>
+          <div className="py-10 text-center ef-mono text-[12px] text-[var(--text-3)]">正在获取云端章节...</div>
         ) : (
           <div className="flex flex-col gap-4">
             <div className="flex flex-col sm:flex-row gap-4">

@@ -12,7 +12,7 @@ export function HeroBanner({ kicker, title, desc, actions, compact = false }: He
   return (
     <div
       className={`ef-hero shrink-0 flex flex-col sm:flex-row sm:items-end justify-between gap-3.5 ${
-        compact ? 'px-4 py-3 sm:px-5 sm:py-3 mb-3' : 'px-4 py-4 sm:px-6 sm:py-5 mb-5'
+        compact ? 'px-4 py-3 sm:px-5 sm:py-3' : 'px-4 py-4 sm:px-6 sm:py-5'
       }`}
     >
       <div className="relative z-[1] min-w-0 flex-1">

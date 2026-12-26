@@ -62,7 +62,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
               </span>
             </div>
             <div className="ef-mono text-[10px] tracking-[0.1em] opacity-75">
-              {setupRequired ? 'ADMIN // 首次管理员初始化' : 'ACCESS // 统一书库身份校验'}
+              {setupRequired ? 'FIRST-BOOT // 终端初始化' : 'ACCESS GATE // 身份认证'}
             </div>
           </div>
         </div>
@@ -74,7 +74,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
               : '请输入账号密码登录 READER HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
           </div>
           <Field
-            label="登录账号"
+            label={setupRequired ? '管理员账号' : '登录账号'}
             allowAutofill
             value={username}
             onChange={e => setUsername(e.target.value)}
@@ -83,7 +83,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
             required
           />
           <Field
-            label="登录密码"
+            label={setupRequired ? '管理员密码' : '登录密码'}
             passwordToggle
             allowAutofill
             value={password}

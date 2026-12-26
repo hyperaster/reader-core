@@ -7,7 +7,7 @@ import {
   type LibraryFacets,
   type LibraryStats,
 } from '../api/client';
-import { Button, Dropdown, HeroBanner, KpiCard, OptionGroup, useToast } from '../components/endfield';
+import { Button, Dropdown, HeroBanner, KpiCard, OptionGroup, SearchBar, useToast } from '../components/endfield';
 import { BookCard } from '../components/manga/BookCard';
 
 interface LibraryPageProps {
@@ -331,62 +331,53 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
         desc="统一管理本地漫画与文书馆藏，支持全格式直读、多卷自动聚合、动态联动筛选与多源元数据补全。"
       />
 
-      {/* 4-Card Alternating White / Green KPI Strip */}
+      {/* 4-Card KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="TOTAL // 总馆藏"
           value={stats?.total_books ?? 0}
           sub={`漫画 ${stats?.manga_count ?? 0} · 文书 ${stats?.ebook_count ?? 0}`}
+          tone="default"
         />
         <KpiCard
           label="CHAPTERS // 总卷话数"
           value={stats?.total_chapters ?? 0}
           sub="全库索引卷与章节总数"
-          accentGreen
+          tone="default"
         />
         <KpiCard
           label="COMPLETED // 已读完"
           value={stats?.completed_count ?? 0}
           sub={`未读 ${stats?.unread_count ?? 0} 部`}
+          tone="default"
         />
         <KpiCard
           label="STORAGE // 馆藏体积"
           value={formatBytes(stats?.total_size_bytes ?? 0)}
           sub={stats?.scan?.running ? '后台扫描索引进行中' : '本地书库原始文件总计'}
-          accentGreen
+          tone="default"
         />
       </div>
 
       {/* Unified Search + Filter Container */}
       <div className="bg-[var(--surface)] border border-[var(--border)] p-3 md:px-3.5 md:py-3 flex flex-col gap-2.5">
         <div className="flex items-center gap-2 flex-wrap">
-          <div className="flex-1 basis-[240px] min-w-0 flex items-center gap-2 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]">
-            <span className="ef-mono text-[11px] font-bold text-[var(--accent-tag-fg)] shrink-0">
-              SEARCH &gt;
-            </span>
-            <input
-              type="text"
-              value={searchDraft}
-              onChange={e => setSearchDraft(e.target.value)}
-              placeholder="搜索书名、作者、分类或简介关键词..."
-              className="flex-1 min-w-0 border-0 bg-transparent text-[var(--text)] py-2 text-[13px] outline-none"
-            />
-            {searchDraft && (
-              <button
-                type="button"
-                aria-label="清空搜索"
-                onClick={() => {
-                  setSearchDraft('');
-                  if (filters.q) updateFilter('q', '');
-                }}
-                className="border-0 bg-transparent text-[var(--text-3)] hover:text-[var(--text)] text-[12px] font-bold px-1 py-1 cursor-pointer shrink-0"
-              >
-                ✕
-              </button>
-            )}
-          </div>
+          <SearchBar
+            value={searchDraft}
+            onChange={setSearchDraft}
+            onClear={() => {
+              setSearchDraft('');
+              if (filters.q) updateFilter('q', '');
+            }}
+            onEnter={() => {
+              const trimmed = searchDraft.trim();
+              if (trimmed !== filters.q) updateFilter('q', trimmed);
+            }}
+            placeholder="搜索书名、作者、分类或简介关键词..."
+          />
 
           <OptionGroup<'' | 'manga' | 'ebook'>
+            size="md"
             value={filters.kind}
             onChange={v => updateFilter('kind', v)}
             options={[
@@ -503,11 +494,11 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
 
       {/* Poster Grid */}
       {loading && books.length === 0 ? (
-        <div className="py-16 text-center ef-mono text-[12px] text-[var(--text-3)]">LOADING LIBRARY INDEX...</div>
+        <div className="py-16 text-center ef-mono text-[12px] text-[var(--text-3)]">正在加载馆藏索引...</div>
       ) : books.length === 0 ? (
         <div className="bg-[var(--surface)] border border-dashed border-[var(--border-strong)] p-10 text-center flex flex-col items-center gap-2.5">
           <div className="ef-mono text-[12px] font-bold text-[var(--text-3)]">
-            {hasActiveFilter ? 'NO MATCH // 当前筛选条件无匹配馆藏' : 'LIBRARY EMPTY // 本地书库尚未入库作品'}
+            {hasActiveFilter ? '当前筛选条件下暂无匹配馆藏' : '本地书库尚未入库作品'}
           </div>
           {!hasActiveFilter && (
             <div className="text-[13px] text-[var(--text-2)]">
@@ -533,10 +524,10 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
           {browseLayout === 'waterfall' ? (
             <div ref={sentinelRef} className="py-4 text-center ef-mono text-[11px] text-[var(--text-3)]">
               {loadingMore
-                ? 'LOADING MORE...'
+                ? '正在加载更多...'
                 : page < totalPages
-                  ? `SCROLL TO LOAD MORE (${books.length} / ${total})`
-                  : `END OF ARCHIVE // ${total} ITEMS`}
+                  ? `继续向下滚动加载更多 (${books.length} / ${total})`
+                  : `已加载全部馆藏 · 共 ${total} 部`}
             </div>
           ) : (
             <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">

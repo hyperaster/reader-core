@@ -16,7 +16,7 @@ export function OptionGroup<T extends string | number>({
   onChange,
   size = 'sm',
 }: OptionGroupProps<T>) {
-  const sizeCls = size === 'md' ? 'px-3 py-2 text-[12.5px] h-[38px]' : 'px-2.5 py-1.5 text-[12px]';
+  const sizeCls = size === 'md' ? 'h-[36px] px-3 text-[12.5px]' : 'h-[32px] px-2.5 text-[12px]';
   return (
     <div className="flex flex-wrap gap-1 min-w-0 max-w-full">
       {options.map(opt => {

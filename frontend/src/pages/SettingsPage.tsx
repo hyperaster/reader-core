@@ -364,7 +364,7 @@ export function SettingsPage({
         desc="统一管理界面显示、阅读转码、网络代理、扫盘刮削、通知推送与账号权限。"
       />
 
-      {/* 4-Card Alternating KPI Strip */}
+      {/* 4-Card KPI Strip */}
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard
           label="TRANSCODE // 图像转码"
@@ -374,23 +374,25 @@ export function SettingsPage({
               ? '直出原始图像文件'
               : `${tcQualityLabel[tcQuality]} · ${tcMode === 'cellular' ? '仅移动流量' : '默认启用'}`
           }
+          tone={tcMode !== 'off' ? 'ok' : 'default'}
         />
         <KpiCard
           label="PROXY // 网络代理"
           value={form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
           sub={form.proxy_enabled ? '出站刮削与云端源走代理' : '当前使用直连网络出口'}
-          accentGreen
+          tone={form.proxy_enabled ? 'ok' : 'default'}
         />
         <KpiCard
           label="ACCOUNTS // 账号权限"
           value={isAdmin ? users.length || 1 : 'USER'}
           sub={isAdmin ? '当前已注册账号总数' : '普通用户个人偏好独立隔离'}
+          tone="default"
         />
         <KpiCard
           label="NOTIFY // 推送通知"
           value={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ENABLED' : 'OFF'}
           sub="NTFY 追更推送状态"
-          accentGreen
+          tone={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ok' : 'default'}
         />
       </div>
 
@@ -493,9 +495,11 @@ export function SettingsPage({
                 />
               </div>
               <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
-                <span className="ef-mono text-[11px] text-[var(--text-3)]">
-                  {dirtyPanel.net ? 'UNSAVED // 存在未保存的网络配置' : 'SYNCED // 网络配置已同步'}
-                </span>
+                {dirtyPanel.net ? (
+                  <span className="ef-mono text-[11px] font-bold text-[var(--warn)]">存在未保存修改</span>
+                ) : (
+                  <span className="ef-mono text-[11px] text-[var(--text-3)]">配置已同步</span>
+                )}
                 <Button
                   variant="accent"
                   disabled={savingPanel === 'net' || !dirtyPanel.net}
@@ -922,9 +926,11 @@ export function SettingsPage({
           </div>
 
           <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
-            <span className="ef-mono text-[11px] text-[var(--text-3)]">
-              {dirtyPanel.library ? 'UNSAVED // 存在未保存的扫盘配置' : 'SYNCED // 扫盘配置已同步'}
-            </span>
+            {dirtyPanel.library ? (
+              <span className="ef-mono text-[11px] font-bold text-[var(--warn)]">存在未保存修改</span>
+            ) : (
+              <span className="ef-mono text-[11px] text-[var(--text-3)]">配置已同步</span>
+            )}
             <Button
               variant="accent"
               disabled={savingPanel === 'library' || !dirtyPanel.library}
@@ -1004,9 +1010,11 @@ export function SettingsPage({
             />
           </div>
           <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
-            <span className="ef-mono text-[11px] text-[var(--text-3)]">
-              {dirtyPanel.ntfy ? 'UNSAVED // 存在未保存的通知配置' : 'SYNCED // 通知配置已同步'}
-            </span>
+            {dirtyPanel.ntfy ? (
+              <span className="ef-mono text-[11px] font-bold text-[var(--warn)]">存在未保存修改</span>
+            ) : (
+              <span className="ef-mono text-[11px] text-[var(--text-3)]">配置已同步</span>
+            )}
             <div className="flex flex-wrap items-center gap-2">
               <Button
                 variant="outline"
@@ -1096,7 +1104,7 @@ export function SettingsPage({
                   ]}
                 />
               </div>
-              <Button type="submit" variant="accent" className="h-[38px]">
+              <Button type="submit" variant="accent">
                 + 创建账号
               </Button>
             </div>

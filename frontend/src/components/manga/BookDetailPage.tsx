@@ -719,7 +719,7 @@ export function BookDetailPage({
       >
         {loading && !book ? (
           <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
-            LOADING ARCHIVE METADATA...
+            正在加载书籍档案...
           </div>
         ) : book ? (
           <div className="max-w-[1440px] mx-auto flex flex-col gap-3">

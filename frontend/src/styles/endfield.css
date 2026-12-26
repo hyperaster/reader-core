@@ -471,22 +471,6 @@
 .ef-tag.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: var(--warn-bg); color: var(--warn); }
 .ef-tag.accent { border-color: var(--accent-tag-border); background: var(--accent-tag-bg); color: var(--accent-tag-fg); }
 
-/* Tight 2-column masonry without forced equal-height vertical gaps */
-.ef-masonry-2 {
-  column-count: 1;
-  column-gap: 1rem;
-}
-@media (min-width: 1280px) {
-  .ef-masonry-2 {
-    column-count: 2;
-  }
-}
-.ef-masonry-2 > * {
-  break-inside: avoid;
-  page-break-inside: avoid;
-  margin-bottom: 1rem;
-}
-
 @media (max-width: 820px) {
   .ef-chamfer-card {
     clip-path: none;

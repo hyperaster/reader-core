@@ -156,7 +156,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
               placeholder="新建书架名称..."
               maxLength={40}
               required
-              className="flex-1 min-w-0 sm:w-[210px] px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
+              className="flex-1 min-w-0 sm:w-[210px] h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
             />
             <Button type="submit" variant="accent" disabled={creating}>
               {creating ? '创建中...' : '+ 新建书架'}
@@ -166,10 +166,10 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub={`共 ${shelves.length} 个书架分组`} />
-        <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub="支持追更的云端订阅" accentGreen />
-        <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="书架内已读完作品" />
-        <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="尚未读完的收藏条目" accentGreen />
+        <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub={`共 ${shelves.length} 个书架分组`} tone="default" />
+        <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub="支持追更的云端订阅" tone="default" />
+        <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="书架内已读完作品" tone="default" />
+        <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="尚未读完的收藏条目" tone="default" />
       </div>
 
       {/* Shelf Group Tabs */}
