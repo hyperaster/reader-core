@@ -37,6 +37,61 @@ _VOL_STRIP_RE = re.compile(
     r"総集編.*|[上下前中後后][巻卷編编]?|\s+\d+(?:\.\d+)?)$",
     re.I,
 )
+_DLSITE_CODE_RE = re.compile(r"\b([RBV]J\d{6,8})\b", re.I)
+_R18_TAG_RE = re.compile(
+    r"(?:^|[\s,;/|])(?:r-?18g?|18\+|18禁|成人向?|成年コミック|成人漫画|成人誌|アダルト|エロ|工口|里番|本子|禁漫|nsfw|hentai|adult|eroge|erotica|porn|x-?rated|限制级\(18\)|禁止18岁以下)(?:$|[\s,;/|])",
+    re.I,
+)
+_R15_TAG_RE = re.compile(
+    r"(?:^|[\s,;/|])(?:r-?15\+?|15\+|15禁|pg-?15|ecchi|轻度成人|微h|卖肉|杀必死|性暗示|限制级\(15\)|輔導級)(?:$|[\s,;/|])",
+    re.I,
+)
+_ALL_AGE_RE = re.compile(r"(?:全年龄|全年齢|all[\s_-]*ages|一般向|一般コミック)", re.I)
+
+
+def infer_rating_age(
+    *,
+    tags: list[str] | None = None,
+    extra_texts: list[str] | None = None,
+    explicit_nsfw: bool = False,
+    explicit_rating: str = "",
+) -> str:
+    """Normalize age rating into 'all' | 'r15' | 'r18' (or '' if unknown)."""
+    if explicit_nsfw:
+        return "r18"
+    exp = (explicit_rating or "").strip().lower()
+    if exp in ("r18", "r-18", "18+", "adult", "nsfw", "hentai", "3"):
+        return "r18"
+    if exp in ("r15", "r-15", "15+", "pg15", "pg-15", "2"):
+        return "r15"
+    if exp in ("all", "all_ages", "all-ages", "general", "1"):
+        return "all"
+
+    combined_tags = [str(t or "").strip() for t in (tags or []) if str(t or "").strip()]
+    for t in combined_tags:
+        if _R18_TAG_RE.search(t):
+            return "r18"
+    for txt in (extra_texts or []):
+        s = str(txt or "").strip()
+        if s and _R18_TAG_RE.search(s):
+            return "r18"
+
+    for t in combined_tags:
+        if _R15_TAG_RE.search(t):
+            return "r15"
+    for txt in (extra_texts or []):
+        s = str(txt or "").strip()
+        if s and _R15_TAG_RE.search(s):
+            return "r15"
+
+    for t in combined_tags:
+        if _ALL_AGE_RE.search(t):
+            return "all"
+    for txt in (extra_texts or []):
+        s = str(txt or "").strip()
+        if s and _ALL_AGE_RE.search(s):
+            return "all"
+    return ""
 
 
 def get_scrape_status() -> dict[str, Any]:
@@ -159,6 +214,7 @@ def _parse_bgm_subject(item: dict[str, Any]) -> dict[str, Any] | None:
     meta["tags"] = list(dict.fromkeys(tags))[:10]
 
     authors: list[str] = []
+    age_hints: list[str] = []
     for entry in item.get("infobox") or []:
         if not isinstance(entry, dict):
             continue
@@ -177,10 +233,18 @@ def _parse_bgm_subject(item: dict[str, Any]) -> dict[str, Any] | None:
             meta["publisher"] = v_str[:120]
         elif k == "ISBN" and not meta["isbn"]:
             meta["isbn"] = ebook_engine._extract_isbn(v_str)
+        elif k in ("限制级", "年龄限制", "分级", "対象年齢", "レーティング"):
+            age_hints.append(v_str)
     if authors:
         meta["author"] = authors[0][:80]
-    if item.get("nsfw"):
-        meta["rating_age"] = "r18"
+    raw_meta_tags = [str(mt).strip() for mt in (item.get("meta_tags") or []) if str(mt).strip()]
+    rating_age = infer_rating_age(
+        tags=[*meta["tags"], *raw_meta_tags],
+        extra_texts=age_hints,
+        explicit_nsfw=bool(item.get("nsfw")),
+    )
+    if rating_age:
+        meta["rating_age"] = rating_age
     return meta
 
 
@@ -367,6 +431,10 @@ def fetch_douban_detail(douban_id: str, use_proxy: bool = False) -> dict[str, An
         except ValueError:
             pass
 
+    age = infer_rating_age(tags=meta["tags"], extra_texts=[meta["title"], meta["description"][:300]])
+    if age:
+        meta["rating_age"] = age
+
     return meta if (meta["title"] or meta["description"]) else None
 
 
@@ -391,24 +459,274 @@ def fetch_openbd_isbn(isbn: str, use_proxy: bool = False) -> dict[str, Any] | No
                     t = _clean_html(str(tc["Text"]))
                     if len(t) > len(desc):
                         desc = t
-        return {
+        # Extract ONIX Audience & Subject for age rating / tags
+        dd = onix.get("DescriptiveDetail") or {}
+        onix_tags: list[str] = []
+        for subj in dd.get("Subject") or []:
+            if isinstance(subj, dict):
+                stxt = str(subj.get("SubjectHeadingText") or "").strip()
+                if stxt:
+                    onix_tags.extend([x.strip() for x in re.split(r"[,，;/]", stxt) if x.strip()])
+        age_hints: list[str] = []
+        explicit_nsfw = False
+        for aud in dd.get("Audience") or []:
+            if isinstance(aud, dict):
+                acv = str(aud.get("AudienceCodeValue") or "").strip()
+                # ONIX List 28 / C-Code: 05 = Adult / 成年向け in JP ONIX
+                if acv in ("05", "07", "18"):
+                    explicit_nsfw = True
+                elif acv:
+                    age_hints.append(acv)
+        for ar in dd.get("AudienceRange") or []:
+            if isinstance(ar, dict):
+                vals = ar.get("AudienceRangeValue") or []
+                for v in (vals if isinstance(vals, list) else [vals]):
+                    try:
+                        iv = int(str(v).strip())
+                        if iv >= 18:
+                            explicit_nsfw = True
+                        elif iv >= 15:
+                            age_hints.append("R15")
+                    except ValueError:
+                        pass
+        title_str = str(summary.get("title") or "").strip()
+        age = infer_rating_age(
+            tags=onix_tags,
+            extra_texts=[*age_hints, title_str, desc[:300]],
+            explicit_nsfw=explicit_nsfw,
+        )
+        out: dict[str, Any] = {
             "source": "OpenBD",
             "provider_id": clean,
-            "title": str(summary.get("title") or "").strip(),
-            "original_title": str(summary.get("title") or "").strip(),
+            "title": title_str,
+            "original_title": title_str,
             "author": str(summary.get("author") or "").strip()[:80],
             "publisher": str(summary.get("publisher") or "").strip()[:120],
             "publish_date": ebook_engine._parse_date_str(str(summary.get("pubdate") or "")),
             "isbn": clean,
             "description": desc,
             "community_rating": 0.0,
-            "tags": [],
+            "tags": list(dict.fromkeys(onix_tags))[:10],
         }
+        if age:
+            out["rating_age"] = age
+        return out
     except Exception:
         return None
 
 
-# ======================== 4. Open Library ========================
+# ======================== 4. DLsite (Doujin / Manga / Books) ========================
+def _dlsite_age_to_rating(raw_age: Any, category_str: str = "") -> str:
+    s = str(raw_age or "").strip().lower()
+    if s in ("3", "adult", "r18", "18", "18禁"):
+        return "r18"
+    if s in ("2", "r15", "15", "15禁"):
+        return "r15"
+    if s in ("1", "general", "all", "all_ages", "全年齢"):
+        return "all"
+    c = (category_str or "").lower()
+    if any(k in c for k in ("maniax", "books", "girls", "bl", "pro")):
+        return "r18"
+    return ""
+
+
+def fetch_dlsite_product(product_id: str, use_proxy: bool = False) -> dict[str, Any] | None:
+    pid = (product_id or "").strip().upper()
+    if not _DLSITE_CODE_RE.fullmatch(pid):
+        return None
+    _polite_wait("dlsite", 0.65)
+    site = "books" if pid.startswith("BJ") else ("pro" if pid.startswith("VJ") else "maniax")
+    url = f"https://www.dlsite.com/{site}/api/=/product.json?workno={quote(pid)}"
+    try:
+        st, data, _ = http_client.fetch_json(
+            url,
+            headers={"Accept-Language": "zh-CN,ja;q=0.9", "Referer": f"https://www.dlsite.com/{site}/"},
+            timeout=8.0,
+            use_proxy=use_proxy,
+        )
+        if st >= 400 or not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            return None
+        row = data[0]
+        title = str(row.get("work_name") or "").strip()
+        if not title:
+            return None
+        genres = [
+            str(g.get("name") or "").strip()
+            for g in (row.get("genres") or [])
+            if isinstance(g, dict) and g.get("name")
+        ]
+        maker = str(row.get("maker_name") or "").strip()
+        cre = row.get("creaters") or {}
+        authors: list[str] = []
+        if isinstance(cre, dict):
+            for k in ("illust", "scenario", "created_by", "voice_by"):
+                for item in cre.get(k) or []:
+                    if isinstance(item, dict) and item.get("name"):
+                        authors.append(str(item["name"]).strip())
+        rating_age = _dlsite_age_to_rating(row.get("age_category"), str(row.get("age_category_string") or site))
+        if not rating_age:
+            rating_age = infer_rating_age(tags=genres, extra_texts=[str(row.get("age_category_string") or "")])
+        rate_avg = 0.0
+        if isinstance(row.get("rate_average_2dp"), (int, float)) and float(row["rate_average_2dp"]) > 0:
+            rate_avg = round(float(row["rate_average_2dp"]) * 2.0, 1)
+        out: dict[str, Any] = {
+            "source": "DLsite",
+            "provider_id": pid,
+            "title": title,
+            "original_title": title,
+            "author": (authors[0] if authors else maker)[:80],
+            "publisher": maker[:120],
+            "publish_date": ebook_engine._parse_date_str(str(row.get("regist_date") or "")),
+            "isbn": "",
+            "description": _clean_html(str(row.get("intro_s") or "")),
+            "community_rating": rate_avg,
+            "tags": list(dict.fromkeys(genres))[:10],
+        }
+        if rating_age:
+            out["rating_age"] = rating_age
+        return out
+    except Exception:
+        return None
+
+
+def search_dlsite(query: str, limit: int = 4, use_proxy: bool = False) -> list[dict[str, Any]]:
+    m_code = _DLSITE_CODE_RE.search(query or "")
+    if m_code:
+        prod = fetch_dlsite_product(m_code.group(1), use_proxy=use_proxy)
+        return [prod] if prod else []
+    _polite_wait("dlsite", 0.7)
+    url = f"https://www.dlsite.com/suggest/?term={quote(query.strip())}&site=adult-jp&time={int(time.time())}"
+    try:
+        st, data, _ = http_client.fetch_json(
+            url,
+            headers={"Referer": "https://www.dlsite.com/"},
+            timeout=7.0,
+            use_proxy=use_proxy,
+        )
+        if st >= 400 or not isinstance(data, dict):
+            return []
+        works = data.get("work") or []
+        out: list[dict[str, Any]] = []
+        for w in works[:limit]:
+            if not isinstance(w, dict):
+                continue
+            wid = str(w.get("workno") or "").strip().upper()
+            wname = str(w.get("work_name") or "").strip()
+            if not wid or not wname:
+                continue
+            age = _dlsite_age_to_rating(w.get("age_category"), str(w.get("is_ana") or ""))
+            entry: dict[str, Any] = {
+                "source": "DLsite",
+                "provider_id": wid,
+                "title": wname,
+                "original_title": wname,
+                "author": str(w.get("maker_name") or "").strip()[:80],
+                "publisher": str(w.get("maker_name") or "").strip()[:120],
+                "publish_date": "",
+                "isbn": "",
+                "description": "",
+                "community_rating": 0.0,
+                "tags": [],
+            }
+            if age:
+                entry["rating_age"] = age
+            out.append(entry)
+        return out
+    except Exception:
+        return []
+
+
+# ======================== 5. AniList GraphQL (Manga & Light Novels) ========================
+def search_anilist(query: str, limit: int = 5, use_proxy: bool = False) -> list[dict[str, Any]]:
+    _polite_wait("anilist", 0.5)
+    gql = """
+    query ($search: String, $perPage: Int) {
+      Page(page: 1, perPage: $perPage) {
+        media(search: $search, type: MANGA) {
+          id
+          isAdult
+          title { native romaji english }
+          description(asHtml: false)
+          genres
+          tags { name isAdult }
+          averageScore
+          startDate { year month day }
+          staff(perPage: 3) { nodes { name { full native } } }
+        }
+      }
+    }
+    """
+    payload = json.dumps(
+        {"query": gql, "variables": {"search": query.strip(), "perPage": max(1, min(8, limit))}},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    try:
+        st, data, _ = http_client.fetch_json(
+            "https://graphql.anilist.co",
+            method="POST",
+            headers={"Content-Type": "application/json", "Accept": "application/json"},
+            body=payload,
+            timeout=7.0,
+            use_proxy=use_proxy,
+        )
+        if st >= 400 or not isinstance(data, dict):
+            return []
+        media_list = ((data.get("data") or {}).get("Page") or {}).get("media") or []
+        out: list[dict[str, Any]] = []
+        for m in media_list:
+            if not isinstance(m, dict):
+                continue
+            t_obj = m.get("title") or {}
+            title = str(t_obj.get("native") or t_obj.get("english") or t_obj.get("romaji") or "").strip()
+            if not title:
+                continue
+            genres = [str(g).strip() for g in (m.get("genres") or []) if str(g).strip()]
+            raw_tags = m.get("tags") or []
+            tag_names = [str(t.get("name") or "").strip() for t in raw_tags if isinstance(t, dict) and t.get("name")]
+            has_adult_tag = any(isinstance(t, dict) and t.get("isAdult") for t in raw_tags)
+            all_tags = list(dict.fromkeys([*genres, *tag_names]))[:10]
+            rating_age = infer_rating_age(
+                tags=all_tags,
+                explicit_nsfw=bool(m.get("isAdult")) or has_adult_tag,
+            )
+            if not rating_age:
+                rating_age = "all"
+            sd = m.get("startDate") or {}
+            pub_date = ""
+            if sd.get("year"):
+                pub_date = f"{int(sd['year']):04d}"
+                if sd.get("month"):
+                    pub_date += f"-{int(sd['month']):02d}"
+                    if sd.get("day"):
+                        pub_date += f"-{int(sd['day']):02d}"
+            staff_nodes = (m.get("staff") or {}).get("nodes") or []
+            author = ""
+            if staff_nodes and isinstance(staff_nodes[0], dict):
+                nm = staff_nodes[0].get("name") or {}
+                author = str(nm.get("native") or nm.get("full") or "").strip()[:80]
+            score = m.get("averageScore")
+            out.append(
+                {
+                    "source": "AniList",
+                    "provider_id": str(m.get("id") or ""),
+                    "title": title,
+                    "original_title": str(t_obj.get("native") or t_obj.get("romaji") or title),
+                    "author": author,
+                    "publisher": "",
+                    "isbn": "",
+                    "publish_date": pub_date,
+                    "description": _clean_html(str(m.get("description") or "")),
+                    "community_rating": round(float(score) / 10.0, 1) if isinstance(score, (int, float)) and score > 0 else 0.0,
+                    "tags": all_tags,
+                    "rating_age": rating_age,
+                }
+            )
+        return out
+    except Exception:
+        return []
+
+
+# ======================== 6. Open Library ========================
 def search_openlibrary(query: str, limit: int = 5, use_proxy: bool = False) -> list[dict[str, Any]]:
     _polite_wait("openlibrary", 0.5)
     url = f"https://openlibrary.org/search.json?q={quote(query.strip())}&limit={max(1, min(8, limit))}"
@@ -429,21 +747,24 @@ def search_openlibrary(query: str, limit: int = 5, use_proxy: bool = False) -> l
             isbns = doc.get("isbn") or []
             subjs = doc.get("subject") or []
             yr = doc.get("first_publish_year")
-            out.append(
-                {
-                    "source": "OpenLibrary",
-                    "provider_id": key,
-                    "title": title,
-                    "original_title": title,
-                    "author": str(authors[0]).strip()[:80] if authors else "",
-                    "publisher": str(pubs[0]).strip()[:120] if pubs else "",
-                    "isbn": ebook_engine._extract_isbn(str(isbns[0])) if isbns else "",
-                    "publish_date": str(yr) if yr else "",
-                    "description": "",
-                    "community_rating": 0.0,
-                    "tags": [str(s).strip() for s in subjs[:8] if str(s).strip()],
-                }
-            )
+            tag_list = [str(s).strip() for s in subjs[:8] if str(s).strip()]
+            ol_item: dict[str, Any] = {
+                "source": "OpenLibrary",
+                "provider_id": key,
+                "title": title,
+                "original_title": title,
+                "author": str(authors[0]).strip()[:80] if authors else "",
+                "publisher": str(pubs[0]).strip()[:120] if pubs else "",
+                "isbn": ebook_engine._extract_isbn(str(isbns[0])) if isbns else "",
+                "publish_date": str(yr) if yr else "",
+                "description": "",
+                "community_rating": 0.0,
+                "tags": tag_list,
+            }
+            age = infer_rating_age(tags=tag_list, extra_texts=[title])
+            if age:
+                ol_item["rating_age"] = age
+            out.append(ol_item)
         return out
     except Exception:
         return []
@@ -466,20 +787,24 @@ def fetch_openlibrary_detail(work_key: str, use_proxy: bool = False) -> str:
 
 
 # ======================== Aggregator ========================
-def _source_order(lang: str, cfg: dict[str, Any]) -> list[str]:
+def _source_order(lang: str, cfg: dict[str, Any], kind: str = "") -> list[str]:
     if lang == "JA":
-        raw = ["Bangumi", "Douban", "OpenLibrary"]
+        raw = ["DLsite", "Bangumi", "AniList", "Douban", "OpenLibrary"] if kind == "manga" else ["Bangumi", "DLsite", "AniList", "Douban", "OpenLibrary"]
     elif lang == "EN":
-        raw = ["OpenLibrary", "Bangumi", "Douban"]
+        raw = ["OpenLibrary", "AniList", "Bangumi", "Douban", "DLsite"]
     else:
-        raw = ["Douban", "Bangumi", "OpenLibrary"]
+        raw = ["Douban", "Bangumi", "AniList", "DLsite", "OpenLibrary"]
     enabled: list[str] = []
     for s in raw:
         if s == "Douban" and cfg.get("scrape_douban", True):
             enabled.append(s)
         elif s == "Bangumi" and cfg.get("scrape_bangumi", True):
             enabled.append(s)
+        elif s == "DLsite" and cfg.get("scrape_dlsite", True):
+            enabled.append(s)
         elif s == "OpenLibrary" and cfg.get("scrape_openlibrary", True):
+            enabled.append(s)
+        elif s == "AniList" and (cfg.get("scrape_openlibrary", True) or cfg.get("scrape_bangumi", True)):
             enabled.append(s)
     return enabled
 
@@ -490,16 +815,24 @@ def search_manual_candidates(query: str, lang_hint: str = "") -> list[dict[str, 
     lang = lang_hint or ebook_engine.detect_script_language(query) or "ZH"
     order = _source_order(lang, cfg)
     results: list[dict[str, Any]] = []
+    # Instant DLsite code lookup if query contains RJ/BJ/VJ code
+    if _DLSITE_CODE_RE.search(query) and cfg.get("scrape_dlsite", True):
+        results.extend(search_dlsite(query, limit=3, use_proxy=use_proxy))
     for src in order:
         if src == "Bangumi":
             results.extend(search_bangumi(query, limit=5, use_proxy=use_proxy))
         elif src == "Douban":
             results.extend(_douban_suggest(query, use_proxy=use_proxy))
+        elif src == "DLsite":
+            if not _DLSITE_CODE_RE.search(query):
+                results.extend(search_dlsite(query, limit=3, use_proxy=use_proxy))
+        elif src == "AniList":
+            results.extend(search_anilist(query, limit=4, use_proxy=use_proxy))
         elif src == "OpenLibrary":
             results.extend(search_openlibrary(query, limit=4, use_proxy=use_proxy))
-        if len(results) >= 10:
+        if len(results) >= 12:
             break
-    return results[:12]
+    return results[:14]
 
 
 def enrich_candidate_detail(cand: dict[str, Any]) -> dict[str, Any]:
@@ -514,8 +847,14 @@ def enrich_candidate_detail(cand: dict[str, Any]) -> dict[str, Any]:
             for k, v in det.items():
                 if v:
                     out[k] = v
-    elif src == "Bangumi" and pid and (not out.get("description") or not out.get("author")):
+    elif src == "Bangumi" and pid and (not out.get("description") or not out.get("author") or not out.get("rating_age")):
         det = fetch_bangumi_detail(pid, use_proxy=use_proxy)
+        if det:
+            for k, v in det.items():
+                if v:
+                    out[k] = v
+    elif src == "DLsite" and pid and (not out.get("description") or not out.get("rating_age")):
+        det = fetch_dlsite_product(pid, use_proxy=use_proxy)
         if det:
             for k, v in det.items():
                 if v:
@@ -524,6 +863,13 @@ def enrich_candidate_detail(cand: dict[str, Any]) -> dict[str, Any]:
         desc = fetch_openlibrary_detail(pid, use_proxy=use_proxy)
         if desc:
             out["description"] = desc
+    if not out.get("rating_age"):
+        inferred = infer_rating_age(
+            tags=list(out.get("tags") or []),
+            extra_texts=[str(out.get("title") or ""), str(out.get("description") or "")[:300]],
+        )
+        if inferred:
+            out["rating_age"] = inferred
     return out
 
 
@@ -536,12 +882,21 @@ def scrape_single_book_meta(book_row: dict[str, Any]) -> dict[str, Any] | None:
     orig = str(book_row.get("original_title") or "")
     author = str(book_row.get("author") or "")
     isbn = str(book_row.get("isbn") or "")
+    kind = str(book_row.get("kind") or "")
     lang = str(book_row.get("lang") or "") or ebook_engine.detect_script_language(title) or "ZH"
 
-    # 1. OpenBD instant lookup for JP ISBN
+    # 1. Instant DLsite product code lookup (RJ/BJ/VJ)
+    if cfg.get("scrape_dlsite", True):
+        m_dl = _DLSITE_CODE_RE.search(f"{title} {orig}")
+        if m_dl:
+            dl_det = fetch_dlsite_product(m_dl.group(1), use_proxy=use_proxy)
+            if dl_det:
+                return dl_det
+
+    # 2. OpenBD instant lookup for JP ISBN
     if isbn and isbn.startswith("9784") and cfg.get("scrape_openbd", True):
         obd = fetch_openbd_isbn(isbn, use_proxy=use_proxy)
-        if obd and obd.get("description"):
+        if obd and (obd.get("description") or obd.get("rating_age")):
             return obd
 
     queries = _build_queries(title, orig)
@@ -552,13 +907,17 @@ def scrape_single_book_meta(book_row: dict[str, Any]) -> dict[str, Any] | None:
 
     best_meta: dict[str, Any] | None = None
     best_score = 0.0
-    for src in _source_order(lang, cfg):
+    for src in _source_order(lang, cfg, kind=kind):
         for q in queries[:2]:
             cands: list[dict[str, Any]] = []
             if src == "Bangumi":
                 cands = search_bangumi(q, limit=5, use_proxy=use_proxy)
             elif src == "Douban":
                 cands = _douban_suggest(q, use_proxy=use_proxy)
+            elif src == "DLsite":
+                cands = search_dlsite(q, limit=3, use_proxy=use_proxy)
+            elif src == "AniList":
+                cands = search_anilist(q, limit=4, use_proxy=use_proxy)
             elif src == "OpenLibrary":
                 cands = search_openlibrary(q, limit=4, use_proxy=use_proxy)
             for c in cands:
@@ -576,7 +935,7 @@ def scrape_single_book_meta(book_row: dict[str, Any]) -> dict[str, Any] | None:
                 break
         if best_meta and best_score >= 0.72:
             enriched = enrich_candidate_detail(best_meta)
-            if enriched.get("description") or enriched.get("publisher") or enriched.get("tags"):
+            if enriched.get("description") or enriched.get("publisher") or enriched.get("tags") or enriched.get("rating_age"):
                 return enriched
 
     if best_meta and best_score >= 0.65:
@@ -608,9 +967,18 @@ def apply_scraped_to_book(book_id: int, meta: dict[str, Any], *, overwrite_title
     next_isbn = str(meta.get("isbn") or "").strip() or b.get("isbn", "")
     next_date = b.get("publish_date") or str(meta.get("publish_date") or "").strip()
     next_rating = float(meta.get("community_rating") or b.get("community_rating") or 0.0)
-    next_age = b["rating_age"]
-    if meta.get("rating_age") == "r18" and next_age == "all":
-        next_age = "r18"
+    next_age = str(b.get("rating_age") or "all")
+    scraped_age = infer_rating_age(
+        tags=new_tags,
+        extra_texts=[next_title, next_desc[:300]],
+        explicit_rating=str(meta.get("rating_age") or ""),
+    )
+    age_rank = {"all": 0, "r15": 1, "r18": 2}
+    if scraped_age in age_rank:
+        if age_rank[scraped_age] > age_rank.get(next_age, 0):
+            next_age = scraped_age
+        elif next_age not in age_rank:
+            next_age = scraped_age
     now = int(time.time())
 
     with db.write_tx() as wconn:

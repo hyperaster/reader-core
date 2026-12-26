@@ -30,15 +30,19 @@ class SourceAdapter(ABC):
         """Optional hook for plugins needing in-memory descrambling or transcoding."""
         return raw, content_type
 
+    def filters(self) -> dict[str, Any]:
+        """Optional hook for plugins exposing category/sort filters."""
+        return {"categories": [], "sorts": []}
+
     @abstractmethod
-    def popular(self, page: int = 1) -> list[dict[str, Any]]:
+    def popular(self, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
         ...
 
-    def latest(self, page: int = 1) -> list[dict[str, Any]]:
-        return self.popular(page=page)
+    def latest(self, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
+        return self.popular(page=page, **_kwargs)
 
     @abstractmethod
-    def search(self, query: str, page: int = 1) -> list[dict[str, Any]]:
+    def search(self, query: str, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
         ...
 
     @abstractmethod

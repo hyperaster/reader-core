@@ -1,10 +1,16 @@
-import { useState, type InputHTMLAttributes, type ReactNode } from 'react';
+import { useState, type CSSProperties, type InputHTMLAttributes, type ReactNode } from 'react';
+
+const SUPPORTS_TEXT_SECURITY =
+  typeof document !== 'undefined' &&
+  ('webkitTextSecurity' in document.documentElement.style || 'textSecurity' in document.documentElement.style);
 
 interface FieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: ReactNode;
   hint?: ReactNode;
   passwordToggle?: boolean;
   optional?: boolean;
+  /** Only enable on dedicated login / first-boot forms so Chrome never hijacks internal credentials. */
+  allowAutofill?: boolean;
 }
 
 export function Field({
@@ -12,12 +18,41 @@ export function Field({
   hint,
   passwordToggle = false,
   optional = false,
+  allowAutofill = false,
   type = 'text',
   className = '',
+  style,
+  autoComplete,
   ...rest
 }: FieldProps) {
   const [revealed, setRevealed] = useState(false);
-  const actualType = passwordToggle ? (revealed ? 'text' : 'password') : type;
+  const isSecret = passwordToggle || type === 'password';
+  const useMaskedText = isSecret && !allowAutofill && SUPPORTS_TEXT_SECURITY;
+  const actualType = useMaskedText
+    ? 'text'
+    : passwordToggle
+      ? revealed
+        ? 'text'
+        : 'password'
+      : type;
+
+  const maskedStyle: CSSProperties | undefined =
+    useMaskedText && !revealed
+      ? ({ ...style, WebkitTextSecurity: 'disc' } as CSSProperties)
+      : style;
+
+  const antiAutofillProps = allowAutofill
+    ? { autoComplete }
+    : {
+        autoComplete: isSecret && !useMaskedText ? 'new-password' : 'off',
+        spellCheck: isSecret ? false : rest.spellCheck,
+        autoCorrect: isSecret ? 'off' : undefined,
+        autoCapitalize: isSecret ? 'off' : undefined,
+        'data-lpignore': 'true',
+        'data-1p-ignore': 'true',
+        'data-bwignore': 'true',
+        'data-form-type': 'other',
+      };
 
   return (
     <div className="flex flex-col gap-1.5 min-w-0">
@@ -34,8 +69,10 @@ export function Field({
       <div className={passwordToggle ? 'flex gap-1.5 min-w-0' : 'min-w-0'}>
         <input
           type={actualType}
+          style={maskedStyle}
           className={`w-full min-w-0 px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13.5px] outline-none focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] disabled:opacity-50 disabled:cursor-not-allowed ${className}`}
           {...rest}
+          {...antiAutofillProps}
         />
         {passwordToggle && (
           <button

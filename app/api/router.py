@@ -10,7 +10,7 @@ from .. import APP_NAME, APP_VERSION, auth, config, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
 from ..metadata import scraper as meta_scraper
-from ..sources import downloader, plugin_loader, registry
+from ..sources import plugin_loader, registry
 
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
 _USER_PREF_KEYS = (
@@ -18,8 +18,14 @@ _USER_PREF_KEYS = (
     "card_density",
     "page_size",
     "default_reader_mode",
+    "default_local_manga_mode",
+    "default_cloud_manga_mode",
     "default_reader_dir",
     "default_ebook_mode",
+    "default_epub_mode",
+    "default_txt_mode",
+    "default_pdf_mode",
+    "webtoon_gap_px",
     "transcode_mode",
     "transcode_format",
     "transcode_quality",
@@ -131,8 +137,14 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
                 "card_density",
                 "page_size",
                 "default_reader_mode",
+                "default_local_manga_mode",
+                "default_cloud_manga_mode",
                 "default_reader_dir",
                 "default_ebook_mode",
+                "default_epub_mode",
+                "default_txt_mode",
+                "default_pdf_mode",
+                "webtoon_gap_px",
                 "transcode_mode",
                 "transcode_format",
                 "transcode_quality",
@@ -145,6 +157,56 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
             merged[k] = user_prefs[k]
     merged["stream_mode"] = "NTFY" if global_s.get("ntfy_enabled") else "NONE"
     return merged
+
+
+def _build_books_where(
+    *,
+    q: str = "",
+    kind: str = "",
+    category: str = "",
+    author: str = "",
+    lang: str = "",
+    fmt: str = "",
+    rating: str = "",
+    read_status: str = "",
+    exclude: str = "",
+) -> tuple[str, list[Any]]:
+    where: list[str] = ["1=1"]
+    params: list[Any] = []
+    if q and exclude != "q":
+        like = f"%{q}%"
+        where.append(
+            "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
+        )
+        params.extend([like, like, like, like, like, like, like])
+    if kind in ("manga", "ebook") and exclude != "kind":
+        where.append("b.kind = ?")
+        params.append(kind)
+    if category and exclude != "category":
+        where.append("b.category = ?")
+        params.append(category)
+    if author and exclude != "author":
+        where.append("b.author = ?")
+        params.append(author)
+    if lang and exclude != "lang":
+        where.append("b.lang = ?")
+        params.append(lang)
+    if fmt and exclude != "format":
+        if fmt == "arc":
+            where.append("b.format IN ('zip','cbz','rar','cbr','7z','cb7')")
+        elif fmt in ("epub", "pdf", "txt"):
+            where.append("b.format = ?")
+            params.append(fmt)
+    if rating in ("all", "r15", "r18") and exclude != "rating":
+        where.append("b.rating_age = ?")
+        params.append(rating)
+    if exclude != "status":
+        if read_status == "unread":
+            where.append("p.book_id IS NULL")
+        elif read_status in ("reading", "completed"):
+            where.append("p.status = ?")
+            params.append(read_status)
+    return " AND ".join(where), params
 
 
 def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: bytes) -> ApiResponse:
@@ -221,6 +283,16 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 auth.revoke_user_sessions(int(cur_u["id"]))
             return json_resp({"ok": True}, headers={"Set-Cookie": auth.make_clear_cookie()})
 
+        # HMAC-signed cloud image proxy (allows <img> tags reliably even in strict WebView/cookie contexts;
+        # registry.fetch_proxied_image strictly enforces HMAC-SHA256 signature verification)
+        m_img = re.fullmatch(r"/api/sources/([^/]+)/image", path)
+        if m_img and method == "GET":
+            sid = unquote(m_img.group(1))
+            target = _q1(qs, "url")
+            sig = _q1(qs, "sig")
+            raw, ctype = registry.fetch_proxied_image(sid, target, sig)
+            return bin_resp(raw, ctype, cache_max_age=3600)
+
         # All remaining /api/* require valid session
         user = _current_user(req_headers)
         if not user:
@@ -264,12 +336,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         val = val if val in ("pagination", "waterfall") else "pagination"
                     elif k == "card_density":
                         val = val if val in ("comfortable", "standard", "compact") else "standard"
-                    elif k == "default_reader_mode":
+                    elif k in ("default_reader_mode", "default_local_manga_mode", "default_cloud_manga_mode", "default_pdf_mode"):
                         val = val if val in ("single", "spread", "webtoon", "webtoon_gap") else "single"
                     elif k == "default_reader_dir":
                         val = val if val in ("rtl", "ltr") else "rtl"
-                    elif k == "default_ebook_mode":
+                    elif k in ("default_ebook_mode", "default_epub_mode", "default_txt_mode"):
                         val = val if val in ("paginated", "scroll") else "paginated"
+                    elif k == "webtoon_gap_px":
+                        val = max(0, min(64, int(val)))
                     elif k == "transcode_mode":
                         val = val if val in ("always", "cellular", "off") else "always"
                     elif k == "transcode_format":
@@ -323,39 +397,59 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "GET" and path == "/api/library/facets":
             conn = db.get_conn()
+            q = _q1(qs, "q").strip()
             kind_f = _q1(qs, "kind").strip().lower()
-            w = ["1=1"]
-            p: list[Any] = []
-            if kind_f in ("manga", "ebook"):
-                w.append("kind = ?")
-                p.append(kind_f)
-            wsql = " AND ".join(w)
+            category_f = _q1(qs, "category").strip()
+            author_f = _q1(qs, "author").strip()
+            lang_f = (_q1(qs, "lang") or _q1(qs, "language")).strip().upper()
+            fmt_f = _q1(qs, "format").strip().lower()
+            rating_f = (_q1(qs, "rating") or _q1(qs, "rating_age")).strip().lower()
+            status_f = _q1(qs, "status").strip().lower()
 
+            base_kwargs = dict(
+                q=q,
+                kind=kind_f,
+                category=category_f,
+                author=author_f,
+                lang=lang_f,
+                fmt=fmt_f,
+                rating=rating_f,
+                read_status=status_f,
+            )
+            join_sql = "FROM books b LEFT JOIN user_progress p ON p.book_id = b.id AND p.user_id = ?"
+
+            w_cat, p_cat = _build_books_where(**base_kwargs, exclude="category")
             cats = [
                 {"name": r["category"], "count": int(r["c"])}
                 for r in conn.execute(
-                    f"SELECT category, COUNT(1) AS c FROM books WHERE {wsql} AND category != '' GROUP BY category ORDER BY c DESC, category ASC",
-                    p,
+                    f"SELECT b.category, COUNT(1) AS c {join_sql} WHERE {w_cat} AND b.category != '' GROUP BY b.category ORDER BY c DESC, b.category ASC",
+                    [uid, *p_cat],
                 ).fetchall()
             ]
+
+            w_au, p_au = _build_books_where(**base_kwargs, exclude="author")
             authors = [
                 {"name": r["author"], "count": int(r["c"])}
                 for r in conn.execute(
-                    f"SELECT author, COUNT(1) AS c FROM books WHERE {wsql} AND author != '' GROUP BY author ORDER BY c DESC, author ASC",
-                    p,
+                    f"SELECT b.author, COUNT(1) AS c {join_sql} WHERE {w_au} AND b.author != '' GROUP BY b.author ORDER BY c DESC, b.author ASC",
+                    [uid, *p_au],
                 ).fetchall()
             ]
+
+            w_lg, p_lg = _build_books_where(**base_kwargs, exclude="lang")
             langs = [
                 {"name": r["lang"], "count": int(r["c"])}
                 for r in conn.execute(
-                    f"SELECT lang, COUNT(1) AS c FROM books WHERE {wsql} AND lang != '' GROUP BY lang ORDER BY c DESC, lang ASC",
-                    p,
+                    f"SELECT b.lang, COUNT(1) AS c {join_sql} WHERE {w_lg} AND b.lang != '' GROUP BY b.lang ORDER BY c DESC, b.lang ASC",
+                    [uid, *p_lg],
                 ).fetchall()
             ]
+
             # Dynamic format facets: group zip/cbz/rar/cbr/7z/cb7 into 'arc', EXCLUDE 'dir' completely!
+            w_fm, p_fm = _build_books_where(**base_kwargs, exclude="format")
             fmt_rows = conn.execute(
-                f"SELECT format, COUNT(1) AS c FROM books WHERE {wsql} AND format != 'dir' GROUP BY format",
-                p,
+                f"SELECT b.format, COUNT(1) AS c {join_sql} WHERE {w_fm} AND b.format != 'dir' GROUP BY b.format",
+                [uid, *p_fm],
             ).fetchall()
             fmt_acc: dict[str, int] = {}
             for r in fmt_rows:
@@ -366,13 +460,26 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             fmt_order = ("arc", "epub", "pdf", "txt")
             formats = [{"name": k, "count": fmt_acc[k]} for k in fmt_order if fmt_acc.get(k, 0) > 0]
 
+            w_rt, p_rt = _build_books_where(**base_kwargs, exclude="rating")
             ratings = [
                 {"name": r["rating_age"], "count": int(r["c"])}
                 for r in conn.execute(
-                    f"SELECT rating_age, COUNT(1) AS c FROM books WHERE {wsql} AND rating_age != '' GROUP BY rating_age ORDER BY c DESC",
-                    p,
+                    f"SELECT b.rating_age, COUNT(1) AS c {join_sql} WHERE {w_rt} AND b.rating_age != '' GROUP BY b.rating_age ORDER BY c DESC",
+                    [uid, *p_rt],
                 ).fetchall()
             ]
+
+            w_st, p_st = _build_books_where(**base_kwargs, exclude="status")
+            st_rows = conn.execute(
+                f"SELECT COALESCE(p.status, 'unread') AS st, COUNT(1) AS c {join_sql} WHERE {w_st} GROUP BY st",
+                [uid, *p_st],
+            ).fetchall()
+            st_acc = {str(r["st"]): int(r["c"]) for r in st_rows}
+            statuses = [
+                {"name": k, "count": st_acc.get(k, 0)}
+                for k in ("unread", "reading", "completed")
+            ]
+
             return json_resp(
                 {
                     "ok": True,
@@ -381,6 +488,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     "langs": langs,
                     "formats": formats,
                     "ratings": ratings,
+                    "statuses": statuses,
                 }
             )
 
@@ -388,49 +496,25 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             q = _q1(qs, "q").strip()
             kind = _q1(qs, "kind").strip().lower()
             fmt = _q1(qs, "format").strip().lower()
-            rating = _q1(qs, "rating").strip().lower()
+            rating = (_q1(qs, "rating") or _q1(qs, "rating_age")).strip().lower()
             read_status = _q1(qs, "status").strip().lower()
             category_f = _q1(qs, "category").strip()
             author_f = _q1(qs, "author").strip()
-            lang_f = _q1(qs, "lang").strip().upper()
+            lang_f = (_q1(qs, "lang") or _q1(qs, "language")).strip().upper()
             sort = _q1(qs, "sort", "updated_desc").strip().lower()
             page = max(1, int(_q1(qs, "page", "1") or 1))
             page_size = max(1, min(100, int(_q1(qs, "page_size", "30") or 30)))
 
-            where: list[str] = ["1=1"]
-            params: list[Any] = []
-            if q:
-                like = f"%{q}%"
-                where.append(
-                    "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
-                )
-                params.extend([like, like, like, like, like, like, like])
-            if kind in ("manga", "ebook"):
-                where.append("b.kind = ?")
-                params.append(kind)
-            if category_f:
-                where.append("b.category = ?")
-                params.append(category_f)
-            if author_f:
-                where.append("b.author = ?")
-                params.append(author_f)
-            if lang_f:
-                where.append("b.lang = ?")
-                params.append(lang_f)
-            if fmt:
-                if fmt == "arc":
-                    where.append("b.format IN ('zip','cbz','rar','cbr','7z','cb7')")
-                elif fmt in ("epub", "pdf", "txt"):
-                    where.append("b.format = ?")
-                    params.append(fmt)
-            if rating in ("all", "r15", "r18"):
-                where.append("b.rating_age = ?")
-                params.append(rating)
-            if read_status == "unread":
-                where.append("p.book_id IS NULL")
-            elif read_status in ("reading", "completed"):
-                where.append("p.status = ?")
-                params.append(read_status)
+            where_sql, params = _build_books_where(
+                q=q,
+                kind=kind,
+                category=category_f,
+                author=author_f,
+                lang=lang_f,
+                fmt=fmt,
+                rating=rating,
+                read_status=read_status,
+            )
 
             order_map = {
                 "updated_desc": "b.updated_at DESC, b.id DESC",
@@ -446,7 +530,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 "random": "RANDOM()",
             }
             order_sql = order_map.get(sort, order_map["updated_desc"])
-            where_sql = " AND ".join(where)
 
             conn = db.get_conn()
             total_row = conn.execute(
@@ -549,6 +632,60 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 cd["is_downloaded"] = bool(cd["is_downloaded"])
                 chapters.append(cd)
             return json_resp({"ok": True, "book": book_dict, "chapters": chapters})
+
+        m = re.fullmatch(r"/api/library/books/(\d+)/status", path)
+        if m and method == "PUT":
+            book_id = int(m.group(1))
+            data = _parse_json(body)
+            st = str(data.get("status") or "").strip().lower()
+            if st not in ("unread", "reading", "completed"):
+                return err_resp("阅读状态仅支持 unread / reading / completed")
+            brow = db.get_conn().execute("SELECT id, chapter_count, page_count FROM books WHERE id = ?", (book_id,)).fetchone()
+            if not brow:
+                return err_resp("图书不存在", 404)
+            now = int(time.time())
+            with db.write_tx() as conn:
+                if st == "unread":
+                    conn.execute("DELETE FROM user_progress WHERE user_id = ? AND book_id = ?", (uid, book_id))
+                else:
+                    existing = conn.execute(
+                        "SELECT * FROM user_progress WHERE user_id = ? AND book_id = ?",
+                        (uid, book_id),
+                    ).fetchone()
+                    if existing:
+                        conn.execute(
+                            "UPDATE user_progress SET status = ?, scroll_pct = ?, updated_at = ? WHERE user_id = ? AND book_id = ?",
+                            (
+                                st,
+                                100.0 if st == "completed" else float(existing["scroll_pct"] or 0.0),
+                                now,
+                                uid,
+                                book_id,
+                            ),
+                        )
+                    else:
+                        total_p = max(1, int(brow["page_count"] or 1))
+                        conn.execute(
+                            """
+                            INSERT INTO user_progress (
+                                user_id, book_id, chapter_id, chapter_index, chapter_title,
+                                page_index, total_pages, scroll_pct, status, updated_at
+                            ) VALUES (?, ?, 0, 0, '', ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                uid,
+                                book_id,
+                                total_p - 1 if st == "completed" else 0,
+                                total_p,
+                                100.0 if st == "completed" else 0.0,
+                                st,
+                                now,
+                            ),
+                        )
+            prow = db.get_conn().execute(
+                "SELECT * FROM user_progress WHERE user_id = ? AND book_id = ?", (uid, book_id)
+            ).fetchone()
+            return json_resp({"ok": True, "progress": dict(prow) if prow else None})
 
         m = re.fullmatch(r"/api/library/cover/(\d+)", path)
         if m and method == "GET":
@@ -819,43 +956,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "POST" and path == "/api/reader/progress":
             data = _parse_json(body)
-            stype = str(data.get("source_type") or "local").strip().lower()
             now = int(time.time())
-            if stype == "cloud":
-                csid = str(data.get("cloud_source_id") or "").strip()
-                crid = str(data.get("cloud_remote_id") or "").strip()
-                if not csid or not crid:
-                    return err_resp("缺少云端书源或作品 ID")
-                title = str(data.get("title") or crid)[:200]
-                cover_url = str(data.get("cover_url") or "")[:500]
-                ch_idx = max(0, int(data.get("chapter_index") or 0))
-                ch_title = str(data.get("chapter_title") or "")[:120]
-                page_idx = max(0, int(data.get("page_index") or 0))
-                total_pages = max(1, int(data.get("total_pages") or 1))
-                status = str(data.get("status") or "")
-                if status not in ("reading", "completed"):
-                    status = "completed" if page_idx + 1 >= total_pages else "reading"
-                with db.write_tx() as conn:
-                    conn.execute(
-                        """
-                        INSERT INTO user_cloud_progress (
-                            user_id, source_id, remote_id, title, cover_url,
-                            chapter_index, chapter_title, page_index, total_pages, status, updated_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                        ON CONFLICT(user_id, source_id, remote_id) DO UPDATE SET
-                            title=CASE WHEN excluded.title != '' THEN excluded.title ELSE user_cloud_progress.title END,
-                            cover_url=CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE user_cloud_progress.cover_url END,
-                            chapter_index=excluded.chapter_index,
-                            chapter_title=excluded.chapter_title,
-                            page_index=excluded.page_index,
-                            total_pages=excluded.total_pages,
-                            status=excluded.status,
-                            updated_at=excluded.updated_at
-                        """,
-                        (uid, csid, crid, title, cover_url, ch_idx, ch_title, page_idx, total_pages, status, now),
-                    )
-                return json_resp({"ok": True})
-
             book_id = int(data.get("book_id") or 0)
             if book_id <= 0:
                 return err_resp("缺少 book_id")
@@ -889,108 +990,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 )
             return json_resp({"ok": True})
 
-        # 5. History Endpoints (Per-User Isolated, Local + Cloud Split, Paginated & Clearable)
-        if method == "GET" and path == "/api/history":
-            scope = _q1(qs, "scope", "all").strip().lower()
-            if scope not in ("all", "local", "cloud"):
-                scope = "all"
-            page = max(1, int(_q1(qs, "page", "1") or 1))
-            page_size = max(10, min(100, int(_q1(qs, "page_size", "40") or 40)))
-            offset = (page - 1) * page_size
-            conn = db.get_conn()
-
-            local_rows = conn.execute(
-                """
-                SELECT p.*, b.title, b.author, b.kind, b.format, b.rating_age, b.chapter_count, b.updated_at AS book_updated_at
-                FROM user_progress p
-                JOIN books b ON b.id = p.book_id
-                WHERE p.user_id = ?
-                ORDER BY p.updated_at DESC
-                """,
-                (uid,),
-            ).fetchall()
-            cloud_rows = conn.execute(
-                """
-                SELECT cp.*, COALESCE(s.name, cp.source_id) AS source_name
-                FROM user_cloud_progress cp
-                LEFT JOIN sources s ON s.id = cp.source_id
-                WHERE cp.user_id = ?
-                ORDER BY cp.updated_at DESC
-                """,
-                (uid,),
-            ).fetchall()
-
-            local_items: list[dict[str, Any]] = []
-            for r in local_rows:
-                d = dict(r)
-                d["source_type"] = "local"
-                d["format_badge"] = _format_display_badge(str(d.get("format") or "dir"))
-                d["cover_url"] = f"/api/library/cover/{d['book_id']}?v={int(d.get('book_updated_at') or 0)}"
-                local_items.append(d)
-
-            cloud_items: list[dict[str, Any]] = []
-            for r in cloud_rows:
-                d = dict(r)
-                d["source_type"] = "cloud"
-                d["book_id"] = 0
-                d["chapter_id"] = 0
-                d["scroll_pct"] = 0
-                d["format"] = "cloud"
-                d["format_badge"] = "CLOUD"
-                raw_cov = str(d.get("cover_url") or "")
-                if raw_cov.startswith(("http://", "https://")) and d.get("source_id"):
-                    d["cover_url"] = registry.make_signed_image_url(str(d["source_id"]), raw_cov)
-                cloud_items.append(d)
-
-            combined = local_items if scope == "local" else (cloud_items if scope == "cloud" else local_items + cloud_items)
-            combined.sort(key=lambda x: int(x.get("updated_at") or 0), reverse=True)
-            total_cnt = len(combined)
-            reading_cnt = sum(1 for x in combined if x.get("status") == "reading")
-            completed_cnt = sum(1 for x in combined if x.get("status") == "completed")
-            sliced = combined[offset : offset + page_size]
-
-            return json_resp(
-                {
-                    "ok": True,
-                    "items": sliced,
-                    "total": total_cnt,
-                    "local_count": len(local_items),
-                    "cloud_count": len(cloud_items),
-                    "reading_count": reading_cnt,
-                    "completed_count": completed_cnt,
-                    "page": page,
-                    "page_size": page_size,
-                    "has_more": (offset + len(sliced)) < total_cnt,
-                }
-            )
-
-        if method == "DELETE" and path == "/api/history":
-            scope = _q1(qs, "scope", "all").strip().lower()
-            with db.write_tx() as conn:
-                if scope in ("all", "local"):
-                    conn.execute("DELETE FROM user_progress WHERE user_id = ?", (uid,))
-                if scope in ("all", "cloud"):
-                    conn.execute("DELETE FROM user_cloud_progress WHERE user_id = ?", (uid,))
-            return json_resp({"ok": True})
-
-        if method == "DELETE" and path == "/api/history/cloud":
-            csid = _q1(qs, "source_id").strip()
-            crid = _q1(qs, "remote_id").strip()
-            with db.write_tx() as conn:
-                conn.execute(
-                    "DELETE FROM user_cloud_progress WHERE user_id = ? AND source_id = ? AND remote_id = ?",
-                    (uid, csid, crid),
-                )
-            return json_resp({"ok": True})
-
-        m = re.fullmatch(r"/api/history/(\d+)", path)
-        if m and method == "DELETE":
-            book_id = int(m.group(1))
-            with db.write_tx() as conn:
-                conn.execute("DELETE FROM user_progress WHERE user_id = ? AND book_id = ?", (uid, book_id))
-            return json_resp({"ok": True})
-
-        # 6. Unified Bookshelf Endpoints (Per-User Isolated)
+        # 5. Unified Bookshelf Endpoints (Per-User Isolated)
         if method == "GET" and path == "/api/shelves":
             default_sid = db.ensure_default_shelf(uid)
             conn = db.get_conn()
@@ -1006,15 +1006,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                        b.title AS local_title, b.author AS local_author, b.kind AS local_kind,
                        b.format AS local_format, b.chapter_count AS local_chapters, b.page_count AS local_pages,
                        b.rating_age AS local_rating, b.lang AS local_lang, b.updated_at AS local_updated_at,
-                       COALESCE(p.chapter_title, cp.chapter_title) AS prog_chapter_title,
-                       COALESCE(p.page_index, cp.page_index) AS prog_page_index,
-                       COALESCE(p.total_pages, cp.total_pages) AS prog_total_pages,
-                       COALESCE(p.status, cp.status) AS prog_status
+                       p.chapter_title AS prog_chapter_title,
+                       p.page_index AS prog_page_index,
+                       p.total_pages AS prog_total_pages,
+                       p.status AS prog_status
                 FROM shelf_items si
                 LEFT JOIN books b ON b.id = si.book_id
                 LEFT JOIN user_progress p ON p.book_id = si.book_id AND p.user_id = si.user_id
-                LEFT JOIN user_cloud_progress cp ON cp.user_id = si.user_id AND si.item_type = 'cloud'
-                    AND cp.source_id = si.cloud_source_id AND cp.remote_id = si.cloud_remote_id
                 WHERE si.user_id = ?
                 ORDER BY si.added_at DESC
                 """,
@@ -1032,7 +1030,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 elif d["item_type"] == "cloud":
                     d["format_badge"] = "CLOUD"
                     raw_cov = str(d.get("cover_url") or "")
-                    if raw_cov.startswith(("http://", "https://")) and d.get("cloud_source_id"):
+                    if raw_cov and d.get("cloud_source_id"):
                         d["cover_url"] = registry.make_signed_image_url(str(d["cloud_source_id"]), raw_cov)
                 items.append(d)
             return json_resp({"ok": True, "default_shelf_id": default_sid, "shelves": shelves, "items": items})
@@ -1171,27 +1169,34 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             res = registry.aggregate_search(q, source_ids=sids, page=page)
             return json_resp({"ok": True, **res})
 
-        m = re.fullmatch(r"/api/sources/([^/]+)/(popular|latest|search|detail|chapters|pages|image)", path)
+        m = re.fullmatch(r"/api/sources/([^/]+)/(filters|popular|latest|search|detail|chapters|pages)", path)
         if m and method == "GET":
             sid, action = unquote(m.group(1)), m.group(2)
-            if action == "image":
-                target = _q1(qs, "url")
-                sig = _q1(qs, "sig")
-                raw, ctype = registry.fetch_proxied_image(sid, target, sig)
-                return bin_resp(raw, ctype, cache_max_age=3600)
             ad = registry.build_adapter(sid)
+            if action == "filters":
+                return json_resp({"ok": True, **ad.filters()})
             page = max(1, int(_q1(qs, "page", "1") or 1))
+            extra_kw: dict[str, Any] = {}
+            for k in ("category", "sort", "order", "time", "tag"):
+                v = _q1(qs, k).strip()
+                if v:
+                    extra_kw[k] = v
             if action == "popular":
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.popular(page=page))})
+                raw_items = ad.popular(page=page, **extra_kw) if extra_kw else ad.popular(page=page)
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
             if action == "latest":
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.latest(page=page))})
+                raw_items = ad.latest(page=page, **extra_kw) if extra_kw else ad.latest(page=page)
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
             if action == "search":
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, ad.search(_q1(qs, "q"), page=page))})
+                raw_items = ad.search(_q1(qs, "q"), page=page, **extra_kw) if extra_kw else ad.search(_q1(qs, "q"), page=page)
+                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
             if action == "detail":
                 rid = _q1(qs, "remote_id")
                 det = ad.detail(rid)
-                if det.get("cover_url") and str(det["cover_url"]).startswith(("http://", "https://")):
-                    det["proxied_cover_url"] = registry.make_signed_image_url(sid, str(det["cover_url"]))
+                raw_cov = str(det.get("cover_url") or det.get("cover") or "").strip()
+                if raw_cov:
+                    det["cover_url"] = registry.normalize_image_url(raw_cov, ad.base_url)
+                    det["proxied_cover_url"] = registry.make_signed_image_url(sid, raw_cov, ad.base_url)
                 return json_resp({"ok": True, "detail": det})
             if action == "chapters":
                 rid = _q1(qs, "remote_id")
@@ -1203,29 +1208,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     {
                         "index": i,
                         "raw_url": u,
-                        "url": registry.make_signed_image_url(sid, u),
+                        "url": registry.make_signed_image_url(sid, u, ad.base_url),
                     }
                     for i, u in enumerate(urls)
                 ]
                 return json_resp({"ok": True, "pages": proxied})
 
-        # 8. CBZ Downloads Queue
-        if method == "GET" and path == "/api/downloads":
-            return json_resp({"ok": True, "items": downloader.list_jobs(uid, is_admin)})
-
-        if method == "POST" and path == "/api/downloads":
-            data = _parse_json(body)
-            job = downloader.enqueue_chapter_download(
-                user_id=uid,
-                source_id=str(data.get("source_id") or ""),
-                remote_book_id=str(data.get("remote_book_id") or ""),
-                remote_chapter_id=str(data.get("remote_chapter_id") or ""),
-                book_title=str(data.get("book_title") or "未命名漫画"),
-                chapter_title=str(data.get("chapter_title") or "第 1 话"),
-            )
-            return json_resp({"ok": True, "job": job})
-
-        # 9. Settings (read — merges per-user display/reader prefs!)
+        # 8. Settings (read — merges per-user display/reader prefs!)
         if method == "GET" and path == "/api/settings":
             s = db.get_settings()
             merged = _merge_user_settings(s, user.get("prefs") or {}, is_admin)

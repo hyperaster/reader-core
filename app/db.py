@@ -16,8 +16,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "card_density": "standard",
     "page_size": 30,
     "default_reader_mode": "single",
+    "default_local_manga_mode": "single",
+    "default_cloud_manga_mode": "webtoon",
     "default_reader_dir": "rtl",
     "default_ebook_mode": "paginated",
+    "default_epub_mode": "paginated",
+    "default_txt_mode": "paginated",
+    "default_pdf_mode": "single",
+    "webtoon_gap_px": 12,
     "transcode_mode": "always",
     "transcode_format": "webp",
     "transcode_quality": "standard",
@@ -27,19 +33,19 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "proxy_enabled": False,
     "proxy_url": "",
     "ntfy_enabled": False,
-    "ntfy_url": "",
+    "ntfy_host": "",
+    "ntfy_base": "",
     "ntfy_topic": "",
     "ntfy_token": "",
     "cloud_poll_hours": 4,
-    "download_dir": "",
     "show_r18_default": True,
-    # Metadata scraper toggles (ported from emby-bookcover)
+    # Metadata scraper toggles
     "auto_scrape": False,
     "scrape_douban": True,
     "scrape_bangumi": True,
+    "scrape_dlsite": True,
     "scrape_openbd": True,
     "scrape_openlibrary": True,
-    "scrape_dlsite": True,
     "skip_exam_scrape": True,
 }
 
@@ -196,22 +202,6 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON user_progress(user_id, updated_at DESC);
 
-            CREATE TABLE IF NOT EXISTS user_cloud_progress (
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                source_id TEXT NOT NULL,
-                remote_id TEXT NOT NULL,
-                title TEXT NOT NULL DEFAULT '',
-                cover_url TEXT NOT NULL DEFAULT '',
-                chapter_index INTEGER NOT NULL DEFAULT 0,
-                chapter_title TEXT NOT NULL DEFAULT '',
-                page_index INTEGER NOT NULL DEFAULT 0,
-                total_pages INTEGER NOT NULL DEFAULT 0,
-                status TEXT NOT NULL DEFAULT 'reading',
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (user_id, source_id, remote_id)
-            );
-            CREATE INDEX IF NOT EXISTS idx_cloud_progress_user_updated ON user_cloud_progress(user_id, updated_at DESC);
-
             CREATE TABLE IF NOT EXISTS user_book_prefs (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
@@ -284,24 +274,6 @@ def init_db() -> None:
                 created_at INTEGER NOT NULL,
                 updated_at INTEGER NOT NULL
             );
-
-            CREATE TABLE IF NOT EXISTS download_jobs (
-                id INTEGER PRIMARY KEY AUTOINCREMENT,
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                source_id TEXT NOT NULL,
-                remote_book_id TEXT NOT NULL,
-                remote_chapter_id TEXT NOT NULL,
-                book_title TEXT NOT NULL,
-                chapter_title TEXT NOT NULL,
-                status TEXT NOT NULL DEFAULT 'queued',
-                progress INTEGER NOT NULL DEFAULT 0,
-                total_pages INTEGER NOT NULL DEFAULT 0,
-                output_path TEXT NOT NULL DEFAULT '',
-                error_msg TEXT NOT NULL DEFAULT '',
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
-            CREATE INDEX IF NOT EXISTS idx_dl_jobs_updated ON download_jobs(updated_at DESC);
             """
         )
 
@@ -334,6 +306,28 @@ def init_db() -> None:
         # Remove legacy removed bridge sources (suwayomi / opds) cleanly if present
         conn.execute("DELETE FROM sources WHERE adapter_type IN ('suwayomi', 'opds')")
 
+        # Migrate legacy ntfy_url -> ntfy_host if present and ntfy_host not set
+        legacy_ntfy = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_url'").fetchone()
+        if legacy_ntfy:
+            try:
+                val = json.loads(legacy_ntfy["value_json"])
+            except Exception:
+                val = ""
+            if isinstance(val, str) and val.strip():
+                existing_host = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_host'").fetchone()
+                cur_h = ""
+                if existing_host:
+                    try:
+                        cur_h = str(json.loads(existing_host["value_json"]) or "").strip()
+                    except Exception:
+                        cur_h = ""
+                if not cur_h:
+                    conn.execute(
+                        "INSERT INTO settings (key, value_json) VALUES ('ntfy_host', ?) "
+                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                        (json.dumps(val.strip(), ensure_ascii=False),),
+                    )
+
         # Ensure default settings rows exist
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -358,11 +352,18 @@ def set_meta(key: str, value: str) -> None:
 def get_settings() -> dict[str, Any]:
     out = dict(DEFAULT_SETTINGS)
     rows = get_conn().execute("SELECT key, value_json FROM settings").fetchall()
+    legacy_ntfy_url = ""
     for r in rows:
         try:
-            out[r["key"]] = json.loads(r["value_json"])
+            val = json.loads(r["value_json"])
+            if r["key"] == "ntfy_url" and isinstance(val, str):
+                legacy_ntfy_url = val.strip()
+            elif r["key"] in out:
+                out[r["key"]] = val
         except Exception:
             pass
+    if not str(out.get("ntfy_host") or "").strip() and legacy_ntfy_url:
+        out["ntfy_host"] = legacy_ntfy_url
     return out
 
 

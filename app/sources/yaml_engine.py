@@ -229,15 +229,15 @@ class YamlSourceAdapter(SourceAdapter):
             )
         return out
 
-    def popular(self, page: int = 1) -> list[dict[str, Any]]:
+    def popular(self, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
         sec = self.cfg.get("popular") or self.cfg.get("latest") or {}
         return self._parse_list_section(sec, page=page)
 
-    def latest(self, page: int = 1) -> list[dict[str, Any]]:
+    def latest(self, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
         sec = self.cfg.get("latest") or self.cfg.get("popular") or {}
         return self._parse_list_section(sec, page=page)
 
-    def search(self, query: str, page: int = 1) -> list[dict[str, Any]]:
+    def search(self, query: str, page: int = 1, **_kwargs: Any) -> list[dict[str, Any]]:
         sec = self.cfg.get("search") or {}
         return self._parse_list_section(sec, query=quote(query), page=page)
 

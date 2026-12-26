@@ -8,13 +8,12 @@ import {
   type NavItem,
 } from './components/endfield';
 import { AuthGate } from './components/manga/AuthGate';
-import { BookDetailModal } from './components/manga/BookDetailModal';
+import { BookDetailPage } from './components/manga/BookDetailPage';
 import { EbookReaderModal } from './components/manga/EbookReaderModal';
 import { ErrorBoundary } from './components/manga/ErrorBoundary';
 import { MangaReaderModal } from './components/manga/MangaReaderModal';
 import { useNavHistory } from './hooks/useNavHistory';
 import { useTheme } from './hooks/useTheme';
-import { HistoryPage } from './pages/HistoryPage';
 import { LibraryPage } from './pages/LibraryPage';
 import { SettingsPage } from './pages/SettingsPage';
 import { ShelfPage } from './pages/ShelfPage';
@@ -22,10 +21,9 @@ import { SourcesPage } from './pages/SourcesPage';
 
 const NAV_ITEMS: NavItem[] = [
   { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 / 本地漫画与文书总书库' },
-  { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 / 云端扩展书源与聚合检索' },
-  { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 / 统一书架与追更归档' },
-  { id: 'history', idx: '04', cn: '阅读记录', mobileCn: '记录', en: 'HISTORY', crumb: '04 / 最近阅读与进度续读' },
-  { id: 'settings', idx: '05', cn: '系统设置', mobileCn: '设置', en: 'SETTINGS', crumb: '05 / 系统配置与权限管理' },
+  { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 / 云端扩展书源与在线浏览' },
+  { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 / 个人订阅架与追更管理' },
+  { id: 'settings', idx: '04', cn: '系统设置', mobileCn: '设置', en: 'SETTINGS', crumb: '04 / 系统配置与权限管理' },
 ];
 
 const VALID_TABS = new Set(NAV_ITEMS.map(n => n.id));
@@ -40,15 +38,21 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.1.5');
+  const [version, setVersion] = useState('0.1.6');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
     card_density: 'standard',
     page_size: 30,
     default_reader_mode: 'single',
+    default_local_manga_mode: 'single',
+    default_cloud_manga_mode: 'webtoon',
     default_reader_dir: 'rtl',
     default_ebook_mode: 'paginated',
+    default_epub_mode: 'paginated',
+    default_txt_mode: 'paginated',
+    default_pdf_mode: 'single',
+    webtoon_gap_px: 12,
     transcode_mode: 'always',
     transcode_format: 'webp',
     transcode_quality: 'standard',
@@ -67,7 +71,7 @@ function ReaderHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.1.4');
+      setVersion(res.version || '0.1.6');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -221,30 +225,20 @@ function ReaderHubApp() {
             onOpenReader={setReaderSession}
           />
         )}
-        {activeTab === 'history' && (
-          <HistoryPage
-            refreshTick={refreshTick}
-            onSelectLocalBook={id => {
-              setSelectedBookTitle('');
-              setSelectedBookId(id);
-            }}
-            onOpenReader={setReaderSession}
-          />
-        )}
         {activeTab === 'settings' && (
           <SettingsPage
             currentUser={user}
             onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
             onUserUpdated={setUser}
-            onLogout={handleLogout}
             onLibraryChanged={bumpRefresh}
           />
         )}
       </AppShell>
 
-      <BookDetailModal
+      <BookDetailPage
         bookId={selectedBookId}
         isAdmin={user.is_admin}
+        hasOverlayAbove={readerSession !== null}
         onClose={() => {
           setSelectedBookId(null);
           setSelectedBookTitle('');

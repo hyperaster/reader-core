@@ -71,6 +71,7 @@ export interface LibraryFacets {
   langs: FacetEntry[];
   formats: FacetEntry[];
   ratings: FacetEntry[];
+  statuses?: FacetEntry[];
 }
 
 export interface ChapterItem {
@@ -220,22 +221,6 @@ export interface ShelfItem {
   prog_status?: string;
 }
 
-export interface HistoryItem extends ProgressInfo {
-  source_type?: 'local' | 'cloud';
-  source_id?: string;
-  source_name?: string;
-  remote_id?: string;
-  book_id: number;
-  title: string;
-  author: string;
-  kind: 'manga' | 'ebook';
-  format: string;
-  format_badge: string;
-  rating_age: 'all' | 'r15' | 'r18';
-  chapter_count: number;
-  cover_url: string;
-}
-
 export interface BookmarkItem {
   id: number;
   book_id: number;
@@ -248,17 +233,14 @@ export interface BookmarkItem {
   created_at: number;
 }
 
-export interface DownloadJob {
-  id: number;
-  source_id: string;
-  book_title: string;
-  chapter_title: string;
-  status: 'queued' | 'downloading' | 'completed' | 'failed';
-  progress: number;
-  total_pages: number;
-  output_path: string;
-  error_msg: string;
-  updated_at: number;
+export interface SourceFilterOption {
+  value: string;
+  label: string;
+}
+
+export interface SourceFiltersMeta {
+  categories: SourceFilterOption[];
+  sorts: SourceFilterOption[];
 }
 
 export type ImageReaderMode = 'single' | 'spread' | 'webtoon' | 'webtoon_gap';
@@ -278,8 +260,14 @@ export interface AppSettings {
   card_density: CardDensity;
   page_size: number;
   default_reader_mode: ImageReaderMode;
+  default_local_manga_mode: ImageReaderMode;
+  default_cloud_manga_mode: ImageReaderMode;
   default_reader_dir: ImageReaderDir;
   default_ebook_mode: EbookViewMode;
+  default_epub_mode: EbookViewMode;
+  default_txt_mode: EbookViewMode;
+  default_pdf_mode: ImageReaderMode;
+  webtoon_gap_px: number;
   transcode_mode: TranscodeMode;
   transcode_format: TranscodeFormat;
   transcode_quality: TranscodeQuality;
@@ -289,18 +277,18 @@ export interface AppSettings {
   proxy_enabled: boolean;
   proxy_url: string;
   ntfy_enabled: boolean;
-  ntfy_url: string;
+  ntfy_host: string;
+  ntfy_base: string;
   ntfy_topic: string;
   ntfy_token: string;
   cloud_poll_hours: number;
-  download_dir: string;
   show_r18_default: boolean;
   auto_scrape: boolean;
   scrape_douban: boolean;
   scrape_bangumi: boolean;
+  scrape_dlsite: boolean;
   scrape_openbd: boolean;
   scrape_openlibrary: boolean;
-  scrape_dlsite: boolean;
   skip_exam_scrape: boolean;
   stream_mode?: 'NTFY' | 'NONE';
 }
@@ -398,6 +386,11 @@ export const api = {
     );
   },
   bookDetail: (id: number) => req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`),
+  updateBookStatus: (id: number, status: 'unread' | 'reading' | 'completed') =>
+    req<{ ok: boolean; progress: ProgressInfo | null }>(`/api/library/books/${id}/status`, {
+      method: 'PUT',
+      body: JSON.stringify({ status }),
+    }),
   updateBookMeta: (id: number, patch: Record<string, unknown>) =>
     req<{ ok: boolean; book: BookItem }>(`/api/admin/books/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
   triggerScan: (force = false, scrape = false) =>
@@ -466,28 +459,6 @@ export const api = {
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // History (paginated, local/cloud split & clearable)
-  history: (page = 1, pageSize = 40, scope: 'all' | 'local' | 'cloud' = 'all') =>
-    req<{
-      ok: boolean;
-      items: HistoryItem[];
-      total: number;
-      local_count: number;
-      cloud_count: number;
-      reading_count: number;
-      completed_count: number;
-      page: number;
-      has_more: boolean;
-    }>(`/api/history?page=${page}&page_size=${pageSize}&scope=${scope}`),
-  deleteHistory: (bookId: number) => req<{ ok: boolean }>(`/api/history/${bookId}`, { method: 'DELETE' }),
-  deleteCloudHistory: (sourceId: string, remoteId: string) =>
-    req<{ ok: boolean }>(
-      `/api/history/cloud?source_id=${encodeURIComponent(sourceId)}&remote_id=${encodeURIComponent(remoteId)}`,
-      { method: 'DELETE' },
-    ),
-  clearHistory: (scope: 'all' | 'local' | 'cloud' = 'all') =>
-    req<{ ok: boolean }>(`/api/history?scope=${scope}`, { method: 'DELETE' }),
-
   // Shelves
   shelves: () =>
     req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves'),
@@ -536,9 +507,20 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ zip_base64 }),
     }),
-  sourceBrowse: (id: string, tab: 'popular' | 'latest' | 'search', page = 1, q = '') => {
+  sourceFilters: (id: string) =>
+    req<{ ok: boolean } & SourceFiltersMeta>(`/api/sources/${encodeURIComponent(id)}/filters`),
+  sourceBrowse: (
+    id: string,
+    tab: 'popular' | 'latest' | 'search',
+    page = 1,
+    q = '',
+    extra: Record<string, string> = {},
+  ) => {
     const sp = new URLSearchParams({ page: String(page) });
     if (q) sp.set('q', q);
+    Object.entries(extra).forEach(([k, v]) => {
+      if (v) sp.set(k, v);
+    });
     return req<{ ok: boolean; items: CloudBookItem[] }>(
       `/api/sources/${encodeURIComponent(id)}/${tab}?${sp.toString()}`,
     );
@@ -562,16 +544,6 @@ export const api = {
     req<{ ok: boolean; pages: { index: number; raw_url: string; url: string }[] }>(
       `/api/sources/${encodeURIComponent(id)}/pages?chapter_id=${encodeURIComponent(chapterId)}`,
     ),
-
-  // Downloads
-  listDownloads: () => req<{ ok: boolean; items: DownloadJob[] }>('/api/downloads'),
-  enqueueDownload: (payload: {
-    source_id: string;
-    remote_book_id: string;
-    remote_chapter_id: string;
-    book_title: string;
-    chapter_title: string;
-  }) => req<{ ok: boolean; job: DownloadJob }>('/api/downloads', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Settings & Admin
   getSettings: () =>

@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -124,14 +125,44 @@ class PluginSourceAdapter(SourceAdapter):
             return self._impl.process_image(url, raw, content_type)
         return raw, content_type
 
-    def popular(self, page: int = 1) -> list[dict[str, Any]]:
-        return list(self._impl.popular(page=page))
+    def _call_with_supported_kwargs(self, fn: Any, **kwargs: Any) -> Any:
+        try:
+            sig = inspect.signature(fn)
+            params = sig.parameters
+            accepts_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if accepts_var:
+                return fn(**kwargs)
+            filtered = {k: v for k, v in kwargs.items() if k in params}
+            return fn(**filtered)
+        except Exception:
+            return fn(page=kwargs.get("page", 1))
 
-    def latest(self, page: int = 1) -> list[dict[str, Any]]:
-        return list(self._impl.latest(page=page)) if hasattr(self._impl, "latest") else self.popular(page=page)
+    def filters(self) -> dict[str, Any]:
+        if hasattr(self._impl, "filters"):
+            try:
+                res = self._impl.filters()
+                if isinstance(res, dict):
+                    return res
+            except Exception:
+                pass
+        if hasattr(self._impl, "categories"):
+            try:
+                cats = self._impl.categories()
+                if isinstance(cats, list):
+                    return {"categories": cats, "sorts": []}
+            except Exception:
+                pass
+        return super().filters()
 
-    def search(self, query: str, page: int = 1) -> list[dict[str, Any]]:
-        return list(self._impl.search(query=query, page=page))
+    def popular(self, page: int = 1, **kwargs: Any) -> list[dict[str, Any]]:
+        return list(self._call_with_supported_kwargs(self._impl.popular, page=page, **kwargs))
+
+    def latest(self, page: int = 1, **kwargs: Any) -> list[dict[str, Any]]:
+        fn = self._impl.latest if hasattr(self._impl, "latest") else self._impl.popular
+        return list(self._call_with_supported_kwargs(fn, page=page, **kwargs))
+
+    def search(self, query: str, page: int = 1, **kwargs: Any) -> list[dict[str, Any]]:
+        return list(self._call_with_supported_kwargs(self._impl.search, query=query, page=page, **kwargs))
 
     def detail(self, remote_id: str) -> dict[str, Any]:
         return dict(self._impl.detail(remote_id))

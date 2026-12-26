@@ -42,7 +42,7 @@ export function Panel({
           </h2>
         </div>
         <div className="flex items-center gap-2.5 shrink-0">
-          {tag && (
+          {!headRight && tag && (
             <span className={`ef-mono inline-flex items-center px-2 py-0.5 border text-[10.5px] font-bold whitespace-nowrap ${tagCls}`}>
               {tag}
             </span>

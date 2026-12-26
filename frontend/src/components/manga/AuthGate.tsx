@@ -74,7 +74,8 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
               : '请输入账号密码登录 READER HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
           </div>
           <Field
-            label="ACCOUNT // 账号名"
+            label="登录账号"
+            allowAutofill
             value={username}
             onChange={e => setUsername(e.target.value)}
             autoComplete="username"
@@ -82,8 +83,9 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
             required
           />
           <Field
-            label="PASSWORD // 登录密码"
+            label="登录密码"
             passwordToggle
+            allowAutofill
             value={password}
             onChange={e => setPassword(e.target.value)}
             autoComplete={setupRequired ? 'new-password' : 'current-password'}
@@ -93,8 +95,9 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
           />
           {setupRequired && (
             <Field
-              label="CONFIRM // 确认密码"
+              label="确认密码"
               passwordToggle
+              allowAutofill
               value={confirmPw}
               onChange={e => setConfirmPw(e.target.value)}
               autoComplete="new-password"

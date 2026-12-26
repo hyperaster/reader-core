@@ -264,7 +264,7 @@ export function AccountMenu({
               取消
             </Button>
             <Button variant="accent" disabled={savingName} type="submit" form="ef-change-username-form">
-              {savingName ? '保存中...' : '保存账号'}
+              {savingName ? '保存中...' : 'APPLY // 保存'}
             </Button>
           </>
         }
@@ -297,7 +297,7 @@ export function AccountMenu({
               取消
             </Button>
             <Button variant="accent" disabled={savingPw} type="submit" form="ef-change-password-form">
-              {savingPw ? '保存中...' : '保存新密码'}
+              {savingPw ? '保存中...' : 'APPLY // 保存'}
             </Button>
           </>
         }
@@ -306,7 +306,6 @@ export function AccountMenu({
           <Field
             label="当前密码"
             passwordToggle
-            autoComplete="current-password"
             value={curPw}
             onChange={e => {
               setCurPw(e.target.value);
@@ -318,7 +317,6 @@ export function AccountMenu({
           <Field
             label="新登录密码"
             passwordToggle
-            autoComplete="new-password"
             minLength={6}
             value={newPw}
             onChange={e => {

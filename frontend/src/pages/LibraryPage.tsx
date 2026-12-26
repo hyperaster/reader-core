@@ -98,6 +98,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
     langs: [],
     formats: [],
     ratings: [],
+    statuses: [],
   });
   const [books, setBooks] = useState<BookItem[]>([]);
   const [total, setTotal] = useState(0);
@@ -130,7 +131,6 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
   const updateFilter = useCallback(<K extends keyof FilterState>(key: K, val: FilterState[K]) => {
     setFilters(prev => {
       if (key === 'kind') {
-        // Switching major kind resets kind-specific category/author/fmt so no stale conflicting filter stays active
         return {
           ...prev,
           kind: val as FilterState['kind'],
@@ -148,28 +148,53 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
     setFilters(DEFAULT_FILTERS);
   }, []);
 
-  const loadStatsAndFacets = useCallback(async () => {
+  const loadStats = useCallback(async () => {
+    try {
+      const sRes = await api.libraryStats();
+      setStats(sRes.stats);
+    } catch {}
+  }, []);
+
+  const loadFacets = useCallback(async () => {
     facetsAbortRef.current?.abort();
     const ac = new AbortController();
     facetsAbortRef.current = ac;
     try {
-      const [sRes, fRes] = await Promise.all([
-        api.libraryStats(),
-        api.libraryFacets(filters.kind ? { kind: filters.kind } : {}, ac.signal),
-      ]);
+      const fRes = await api.libraryFacets(
+        {
+          q: filters.q,
+          kind: filters.kind,
+          category: filters.category,
+          author: filters.author,
+          lang: filters.lang,
+          format: filters.fmt,
+          rating: filters.rating,
+          status: filters.readStatus,
+        },
+        ac.signal,
+      );
       if (ac.signal.aborted) return;
-      setStats(sRes.stats);
       setFacets({
         categories: fRes.categories,
         authors: fRes.authors,
         langs: fRes.langs,
         formats: fRes.formats,
         ratings: fRes.ratings,
+        statuses: fRes.statuses || [],
       });
     } catch (e) {
       if ((e as Error)?.name === 'AbortError') return;
     }
-  }, [filters.kind]);
+  }, [
+    filters.q,
+    filters.kind,
+    filters.category,
+    filters.author,
+    filters.lang,
+    filters.fmt,
+    filters.rating,
+    filters.readStatus,
+  ]);
 
   const loadBooks = useCallback(
     async (targetPage: number, append = false) => {
@@ -218,8 +243,15 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
   );
 
   useEffect(() => {
-    void loadStatsAndFacets();
-  }, [loadStatsAndFacets, refreshTick]);
+    void loadStats();
+  }, [loadStats, refreshTick]);
+
+  useEffect(() => {
+    void loadFacets();
+    return () => {
+      facetsAbortRef.current?.abort();
+    };
+  }, [loadFacets, refreshTick]);
 
   useEffect(() => {
     void loadBooks(1, false);
@@ -228,7 +260,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
     };
   }, [loadBooks, refreshTick]);
 
-  // Waterfall infinite scroll observer (aligned with VOICE HUB & CINEMA HUB)
+  // Waterfall infinite scroll observer
   useEffect(() => {
     if (browseLayout !== 'waterfall') return;
     const el = sentinelRef.current;
@@ -265,28 +297,6 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
     [toast, onShelfChanged],
   );
 
-  const handleRandomPick = async () => {
-    try {
-      const res = await api.listBooks({
-        q: filters.q,
-        kind: filters.kind,
-        category: filters.category,
-        author: filters.author,
-        lang: filters.lang,
-        format: filters.fmt,
-        rating: filters.rating,
-        status: filters.readStatus,
-        sort: 'random',
-        page: 1,
-        page_size: 1,
-      });
-      if (res.items[0]) onSelectBook(res.items[0].id);
-      else toast('当前筛选条件下没有可随机的作品');
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
-    }
-  };
-
   const hasActiveFilter = Boolean(
     filters.q ||
       filters.kind ||
@@ -297,6 +307,12 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
       filters.rating ||
       filters.readStatus,
   );
+
+  const statusCountMap = useMemo(() => {
+    const m: Record<string, number> = {};
+    for (const s of facets.statuses || []) m[s.name] = s.count;
+    return m;
+  }, [facets.statuses]);
 
   const pageOptions = useMemo(
     () =>
@@ -310,14 +326,9 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
-        kicker="SECTOR 01 // UNIFIED LOCAL LIBRARY"
-        title="LIBRARY // 本地书库"
-        desc="统一管理本地漫画与文书馆藏，支持全格式直读、多卷自动聚合、动态标签筛选与多源元数据补全。"
-        actions={
-          <Button variant="outline" onClick={() => void handleRandomPick()}>
-            ⇄ 随机挑一本
-          </Button>
-        }
+        kicker="SECTOR 01 // UNIFIED LOCAL ARCHIVE"
+        title="ARCHIVE // 馆藏档案库"
+        desc="统一管理本地漫画与文书馆藏，支持全格式直读、多卷自动聚合、动态联动筛选与多源元数据补全。"
       />
 
       {/* 4-Card Alternating White / Green KPI Strip */}
@@ -346,9 +357,9 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
         />
       </div>
 
-      {/* Unified Filter & Search Container */}
+      {/* Unified Search + Filter Container */}
       <div className="bg-[var(--surface)] border border-[var(--border)] p-3 md:px-3.5 md:py-3 flex flex-col gap-2.5">
-        <div className="flex items-center justify-between gap-2 flex-wrap">
+        <div className="flex items-center gap-2 flex-wrap">
           <div className="flex-1 basis-[240px] min-w-0 flex items-center gap-2 px-3 bg-[var(--surface-2)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]">
             <span className="ef-mono text-[11px] font-bold text-[var(--accent-tag-fg)] shrink-0">
               SEARCH &gt;
@@ -384,16 +395,11 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
               { value: 'ebook', label: '文书' },
             ]}
           />
-
-          <span className="hidden xl:inline-block ef-mono text-[10.5px] font-bold tracking-[0.08em] text-[var(--text-3)] ml-auto">
-            FILTER // {total} ITEMS
-          </span>
         </div>
 
-        {/* Dynamic Context-Aware Filter Dropdowns */}
+        {/* Dynamic Cross-Filtered Dropdowns packed left-aligned + Reset flush-right */}
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {/* Unified Genre / Category filter across All / Manga / Ebook */}
-          {facets.categories.length > 0 && (
+          {(facets.categories.length > 0 || filters.category) && (
             <Dropdown
               size="sm"
               value={filters.category}
@@ -406,8 +412,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             />
           )}
 
-          {/* Author: dynamically from DB */}
-          {facets.authors.length > 0 && (
+          {(facets.authors.length > 0 || filters.author) && (
             <Dropdown
               size="sm"
               value={filters.author}
@@ -420,8 +425,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             />
           )}
 
-          {/* Language: dynamically from DB */}
-          {facets.langs.length > 0 && (
+          {(facets.langs.length > 0 || filters.lang) && (
             <Dropdown
               size="sm"
               value={filters.lang}
@@ -437,8 +441,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             />
           )}
 
-          {/* Format: dynamically from DB (ARC / EPUB / PDF / TXT only — DIR excluded!) */}
-          {facets.formats.length > 0 && (
+          {(facets.formats.length > 0 || filters.fmt) && (
             <Dropdown
               size="sm"
               value={filters.fmt}
@@ -454,8 +457,7 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             />
           )}
 
-          {/* Rating: dynamically from DB */}
-          {facets.ratings.length > 0 && (
+          {(facets.ratings.length > 0 || filters.rating) && (
             <Dropdown
               size="sm"
               value={filters.rating}
@@ -471,7 +473,6 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             />
           )}
 
-          {/* Read Status (placed directly to the left of Sort) */}
           <Dropdown
             size="sm"
             value={filters.readStatus}
@@ -479,13 +480,12 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             active={Boolean(filters.readStatus)}
             options={[
               { value: '', label: '全部状态' },
-              { value: 'unread', label: '未读' },
-              { value: 'reading', label: '阅读中' },
-              { value: 'completed', label: '已读完' },
+              { value: 'unread', label: `未读 (${statusCountMap.unread ?? 0})` },
+              { value: 'reading', label: `在读 (${statusCountMap.reading ?? 0})` },
+              { value: 'completed', label: `已读完 (${statusCountMap.completed ?? 0})` },
             ]}
           />
 
-          {/* Sort */}
           <Dropdown
             size="sm"
             value={filters.sort}
@@ -493,14 +493,15 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
             options={SORT_OPTIONS}
           />
 
-          {/* Persistent Reset Filter Button (Endfield v0.3.6 standard) */}
-          <Button size="sm" variant="outline" onClick={resetFilters}>
-            重置筛选
-          </Button>
+          <div className="ml-auto shrink-0">
+            <Button size="sm" variant="outline" onClick={resetFilters}>
+              重置筛选
+            </Button>
+          </div>
         </div>
       </div>
 
-      {/* Poster Grid with anti-jitter semi-transparent transition */}
+      {/* Poster Grid */}
       {loading && books.length === 0 ? (
         <div className="py-16 text-center ef-mono text-[12px] text-[var(--text-3)]">LOADING LIBRARY INDEX...</div>
       ) : books.length === 0 ? (

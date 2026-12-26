@@ -4,7 +4,7 @@ import re
 import shutil
 import time
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, urljoin, urlparse
 
 from .. import config, db
 from ..core import http_client
@@ -32,17 +32,13 @@ def _hydrate_source(row: Any, include_secrets: bool = True) -> dict[str, Any]:
     d["description"] = str(mf.get("description") or "")
     d["config_schema"] = schema
     if include_secrets:
-        secret_keys = {str(f.get("key") or "") for f in schema if isinstance(f, dict) and f.get("type") == "password"}
         schema_keys = {str(f.get("key") or "") for f in schema if isinstance(f, dict) and f.get("key")}
-        masked: dict[str, Any] = {}
+        exposed: dict[str, Any] = {}
         for k, v in cfg.items():
             if schema_keys and k not in schema_keys:
                 continue
-            if k in secret_keys or _SECRET_KEY_RE.search(str(k)):
-                masked[k] = "__KEEP__" if v else ""
-            else:
-                masked[k] = v
-        d["config"] = masked
+            exposed[k] = "" if v is None else str(v)
+        d["config"] = exposed
     else:
         d["config"] = {}
     return d
@@ -74,20 +70,50 @@ def build_adapter(source_id: str) -> SourceAdapter:
     raise ValueError(f"不支持的书源类型: {atype}")
 
 
-def make_signed_image_url(source_id: str, raw_url: str) -> str:
-    if not raw_url:
+def normalize_image_url(raw_url: str, base_url: str = "") -> str:
+    u = (raw_url or "").strip()
+    if not u:
         return ""
-    sig = http_client.sign_proxy_url(source_id, raw_url)
-    return f"/api/sources/{quote(source_id, safe='')}/image?url={quote(raw_url, safe='')}&sig={sig}"
+    if u.startswith("data:image/"):
+        return u
+    if u.startswith("//"):
+        scheme = "https"
+        if base_url:
+            p = urlparse(base_url)
+            if p.scheme in ("http", "https"):
+                scheme = p.scheme
+        return f"{scheme}:{u}"
+    if u.startswith(("http://", "https://")):
+        return u
+    if base_url:
+        return urljoin(base_url.rstrip("/") + "/", u)
+    return ""
 
 
-def attach_signed_covers(source_id: str, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def make_signed_image_url(source_id: str, raw_url: str, base_url: str = "") -> str:
+    norm = normalize_image_url(raw_url, base_url)
+    if not norm:
+        return ""
+    if norm.startswith("data:image/"):
+        return norm
+    sig = http_client.sign_proxy_url(source_id, norm)
+    return f"/api/sources/{quote(source_id, safe='')}/image?url={quote(norm, safe='')}&sig={sig}"
+
+
+def attach_signed_covers(source_id: str, items: list[dict[str, Any]], base_url: str = "") -> list[dict[str, Any]]:
+    resolved_base = base_url
+    if not resolved_base:
+        row = get_source_row(source_id)
+        if row:
+            resolved_base = str(row.get("base_url") or "")
     out: list[dict[str, Any]] = []
     for it in items:
         d = dict(it)
-        raw_cov = str(d.get("cover_url") or "")
-        if raw_cov and raw_cov.startswith(("http://", "https://")):
-            d["proxied_cover_url"] = make_signed_image_url(source_id, raw_cov)
+        raw_cov = str(d.get("cover_url") or d.get("cover") or d.get("thumb") or "").strip()
+        norm_cov = normalize_image_url(raw_cov, resolved_base)
+        if norm_cov:
+            d["cover_url"] = norm_cov
+            d["proxied_cover_url"] = make_signed_image_url(source_id, norm_cov, resolved_base)
         out.append(d)
     return out
 
@@ -286,22 +312,72 @@ def aggregate_search(query: str, source_ids: list[str] | None = None, page: int 
     return {"items": results, "errors": errors}
 
 
+def _sniff_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:
+    if raw.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if raw.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if len(raw) >= 12 and raw[:4] == b"RIFF" and raw[8:12] == b"WEBP":
+        return "image/webp"
+    if raw.startswith((b"GIF87a", b"GIF89a")):
+        return "image/gif"
+    if len(raw) >= 12 and raw[4:8] == b"ftyp" and b"avif" in raw[8:16]:
+        return "image/avif"
+    return fallback
+
+
 def fetch_proxied_image(source_id: str, target_url: str, sig: str) -> tuple[bytes, str]:
     if not http_client.verify_proxy_url(source_id, target_url, sig):
         raise PermissionError("图片代理签名校验失败")
     ad = build_adapter(source_id)
-    http_client.validate_http_url(target_url, allow_private=False, skip_dns=ad.use_proxy)
-    st, hdrs, raw, _ = http_client.fetch(
-        target_url,
-        headers=ad.image_headers(target_url),
-        timeout=25.0,
-        use_proxy=ad.use_proxy,
-        allow_private=False,
-    )
-    if st >= 400:
-        raise RuntimeError(f"图片代理失败 HTTP {st}")
-    ctype = hdrs.get("content-type", "image/jpeg").split(";", 1)[0].strip()
+    target_norm = normalize_image_url(target_url, ad.base_url)
+    if not target_norm:
+        raise ValueError("无效的图片地址")
+    http_client.validate_http_url(target_norm, allow_private=False, skip_dns=ad.use_proxy)
+
+    parsed_target = urlparse(target_norm)
+    target_origin = f"{parsed_target.scheme}://{parsed_target.netloc}/"
+
+    base_hdrs: dict[str, str] = {
+        "Accept": "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+    }
+    plugin_hdrs = ad.image_headers(target_norm) or {}
+    base_hdrs.update(plugin_hdrs)
+    if not any(k.lower() == "referer" for k in base_hdrs):
+        base_hdrs["Referer"] = (ad.base_url + "/") if ad.base_url else target_origin
+
+    attempts: list[dict[str, str]] = [base_hdrs]
+    # Fallback 1: strip Referer (CDNs that reject foreign referer)
+    no_ref = {k: v for k, v in base_hdrs.items() if k.lower() != "referer"}
+    attempts.append(no_ref)
+    # Fallback 2: target's own origin as Referer
+    if base_hdrs.get("Referer", "").rstrip("/") != target_origin.rstrip("/"):
+        attempts.append({**no_ref, "Referer": target_origin})
+
+    last_st = 0
+    raw = b""
+    hdrs: dict[str, str] = {}
+    for attempt_hdrs in attempts:
+        st, rh, data, _ = http_client.fetch(
+            target_norm,
+            headers=attempt_hdrs,
+            timeout=25.0,
+            use_proxy=ad.use_proxy,
+            allow_private=False,
+        )
+        last_st = st
+        if 200 <= st < 300 and data:
+            raw = data
+            hdrs = rh
+            break
+        if st not in (400, 401, 403):
+            break
+
+    if not raw or last_st >= 400:
+        raise RuntimeError(f"图片代理失败 HTTP {last_st}")
+    ctype = hdrs.get("content-type", "").split(";", 1)[0].strip().lower()
     if not ctype.startswith("image/"):
-        ctype = "image/jpeg"
-    raw, ctype = ad.process_image(target_url, raw, ctype)
+        ctype = _sniff_image_mime(raw, "image/jpeg")
+    raw, ctype = ad.process_image(target_norm, raw, ctype)
     return raw, ctype

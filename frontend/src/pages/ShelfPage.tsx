@@ -1,13 +1,11 @@
 import { useCallback, useEffect, useState } from 'react';
 import {
   api,
-  formatRelTime,
-  type DownloadJob,
   type ReaderSession,
   type ShelfGroup,
   type ShelfItem,
 } from '../api/client';
-import { Button, HeroBanner, KpiCard, Panel, useDialog, useToast } from '../components/endfield';
+import { Button, Field, HeroBanner, KpiCard, Modal, Panel, useDialog, useToast } from '../components/endfield';
 
 interface ShelfPageProps {
   refreshTick: number;
@@ -17,20 +15,23 @@ interface ShelfPageProps {
 
 export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
   const { toast } = useToast();
-  const { prompt, confirm } = useDialog();
+  const { confirm } = useDialog();
 
   const [shelves, setShelves] = useState<ShelfGroup[]>([]);
   const [items, setItems] = useState<ShelfItem[]>([]);
   const [activeShelfId, setActiveShelfId] = useState<number>(0);
-  const [jobs, setJobs] = useState<DownloadJob[]>([]);
+  const [newShelfName, setNewShelfName] = useState('');
+  const [creating, setCreating] = useState(false);
+  const [renameTarget, setRenameTarget] = useState<ShelfGroup | null>(null);
+  const [renameDraft, setRenameDraft] = useState('');
+  const [renaming, setRenaming] = useState(false);
   const [checking, setChecking] = useState(false);
 
   const load = useCallback(async () => {
     try {
-      const [sRes, jRes] = await Promise.all([api.shelves(), api.listDownloads()]);
+      const sRes = await api.shelves();
       setShelves(sRes.shelves);
       setItems(sRes.items);
-      setJobs(jRes.items);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -40,38 +41,39 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
     void load();
   }, [load, refreshTick]);
 
-  const createGroup = async () => {
-    const name = await prompt({
-      title: '新建书架分组',
-      message: '请输入新书架分组的名称。',
-      label: '分组名称',
-      confirmLabel: '创建',
-    });
-    if (!name || !name.trim()) return;
+  const handleCreateShelf = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmed = newShelfName.trim();
+    if (!trimmed || creating) return;
+    setCreating(true);
     try {
-      await api.createShelf(name.trim());
-      toast('分组已创建');
+      const res = await api.createShelf(trimmed);
+      setNewShelfName('');
+      setActiveShelfId(res.shelf.id);
+      toast('书架已创建');
       await load();
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setCreating(false);
     }
   };
 
-  const renameGroup = async (g: ShelfGroup) => {
-    const name = await prompt({
-      title: '重命名书架分组',
-      message: `请输入分组「${g.name}」的新名称。`,
-      label: '新名称',
-      initial: g.name,
-      confirmLabel: '保存',
-    });
-    if (!name || !name.trim() || name.trim() === g.name) return;
+  const handleRenameSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!renameTarget) return;
+    const trimmed = renameDraft.trim();
+    if (!trimmed) return;
+    setRenaming(true);
     try {
-      await api.renameShelf(g.id, name.trim());
-      toast('分组名称已更新');
+      await api.renameShelf(renameTarget.id, trimmed);
+      setRenameTarget(null);
+      toast('书架名称已更新');
       await load();
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err));
+    } finally {
+      setRenaming(false);
     }
   };
 
@@ -136,193 +138,215 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
   const completedCnt = items.filter(i => i.prog_status === 'completed').length;
   const unreadCnt = items.filter(i => i.prog_status !== 'completed').length;
 
+  const hasPanelActions = Boolean(activeGroup || cloudCnt > 0);
+  const panelTitle = activeGroup ? `SHELF // ${activeGroup.name}` : 'BOOKSHELF // 全部书架馆藏';
+
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
-        kicker="SECTOR 03 // UNIFIED BOOKSHELF & TRACKER"
-        title="BOOKSHELF // 订阅书架"
-        desc="将本地漫画、文书收藏与云端追更漫画汇入统一书架，按登录账号严格隔离并追踪归档队列。"
+        kicker="SECTOR 03 // PERSONAL BOOKSHELF"
+        title="BOOKSHELF // 个人订阅架"
+        desc="将本地漫画、文书收藏与云端追更漫画汇入统一书架，按登录账号严格隔离管理。"
+        actions={
+          <form onSubmit={handleCreateShelf} className="flex gap-2 items-center w-full sm:w-auto">
+            <input
+              type="text"
+              value={newShelfName}
+              onChange={e => setNewShelfName(e.target.value)}
+              placeholder="新建书架名称..."
+              maxLength={40}
+              required
+              className="flex-1 min-w-0 sm:w-[210px] px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
+            />
+            <Button type="submit" variant="accent" disabled={creating}>
+              {creating ? '创建中...' : '+ 新建书架'}
+            </Button>
+          </form>
+        }
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
         <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub={`共 ${shelves.length} 个书架分组`} />
-        <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub={`归档队列 ${jobs.length} 条`} accentGreen />
+        <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub="支持追更的云端订阅" accentGreen />
         <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="书架内已读完作品" />
         <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="尚未读完的收藏条目" accentGreen />
       </div>
 
-      {/* Shelf Group Tabs + Action Controls placed below KPI bar */}
-      <div className="flex flex-wrap items-center justify-between gap-2.5 bg-[var(--surface)] border border-[var(--border)] p-3">
-        <div className="flex flex-wrap items-center gap-1.5">
-          <Button size="sm" variant={activeShelfId === 0 ? 'accent' : 'outline'} onClick={() => setActiveShelfId(0)}>
-            全部书架 ({items.length})
-          </Button>
-          {shelves.map(g => {
-            const cnt = items.filter(i => i.shelf_id === g.id).length;
-            return (
-              <Button
-                key={g.id}
-                size="sm"
-                variant={activeShelfId === g.id ? 'accent' : 'outline'}
-                onClick={() => setActiveShelfId(g.id)}
-              >
-                {g.name} ({cnt})
-              </Button>
-            );
-          })}
-        </div>
-
-        <div className="flex items-center gap-2 flex-wrap">
-          <Button size="sm" variant="outline" onClick={() => void createGroup()}>
-            + 新建分组
-          </Button>
-          {activeGroup && (
-            <>
-              <Button size="sm" variant="outline" onClick={() => void renameGroup(activeGroup)}>
-                重命名
-              </Button>
-              {shelves.length > 1 && (
-                <Button size="sm" variant="danger" onClick={() => void deleteGroup(activeGroup)}>
-                  删除分组
-                </Button>
-              )}
-            </>
-          )}
-          {cloudCnt > 0 && (
-            <Button size="sm" variant="accent" disabled={checking} onClick={() => void checkUpdates()}>
-              {checking ? '检查中...' : '↻ 检查更新'}
+      {/* Shelf Group Tabs */}
+      <div className="flex flex-wrap items-center gap-1.5 bg-[var(--surface)] border border-[var(--border)] p-3">
+        <Button size="sm" variant={activeShelfId === 0 ? 'accent' : 'outline'} onClick={() => setActiveShelfId(0)}>
+          全部书架 ({items.length})
+        </Button>
+        {shelves.map(g => {
+          const cnt = items.filter(i => i.shelf_id === g.id).length;
+          return (
+            <Button
+              key={g.id}
+              size="sm"
+              variant={activeShelfId === g.id ? 'accent' : 'outline'}
+              onClick={() => setActiveShelfId(g.id)}
+            >
+              {g.name} ({cnt})
             </Button>
-          )}
-        </div>
+          );
+        })}
       </div>
 
-      {/* Unified Shelf Grid */}
-      {visibleItems.length === 0 ? (
-        <div className="bg-[var(--surface)] border border-dashed border-[var(--border-strong)] p-10 text-center text-[13px] text-[var(--text-2)]">
-          当前分组暂无收藏。可在「本地书库」卡片右上角点击星标，或在详情页加入书架。
-        </div>
-      ) : (
-        <div className="mg-poster-grid">
-          {visibleItems.map(it => {
-            const fmtBadge = (it.format_badge || (it.item_type === 'cloud' ? 'CLOUD' : 'IMG')).toUpperCase();
-            const statusText =
-              it.item_type === 'cloud'
-                ? 'CLOUD'
-                : it.prog_status === 'completed'
-                  ? 'DONE'
-                  : it.prog_status === 'reading'
-                    ? 'READING'
-                    : 'UNREAD';
-            return (
-              <article key={it.id} className="mg-book-card">
-                <div
-                  role="button"
-                  tabIndex={0}
-                  onClick={() => {
-                    if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
-                    else void openCloudItem(it);
-                  }}
-                  onKeyDown={e => {
-                    if (e.key !== 'Enter') return;
-                    if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
-                    else void openCloudItem(it);
-                  }}
-                  className="mg-book-cover"
-                >
-                  {it.cover_url ? (
-                    <img src={it.cover_url} alt={it.title} loading="lazy" />
-                  ) : (
-                    <div className="w-full h-full grid place-items-center ef-mono text-[11px] text-[var(--text-3)]">
-                      {fmtBadge}
-                    </div>
-                  )}
-                  <span
-                    className={`absolute top-[6px] left-[6px] h-[22px] px-1.5 inline-flex items-center ef-mono text-[10px] font-extrabold border ${
-                      it.item_type === 'cloud'
-                        ? 'bg-[rgba(24,26,31,0.88)] text-[#00ffa2] border-[rgba(0,255,162,0.5)]'
-                        : 'bg-[rgba(24,26,31,0.88)] text-[#f3c704] border-[rgba(243,199,4,0.5)]'
-                    }`}
+      <Panel
+        idx="SHF"
+        title={panelTitle}
+        tag={hasPanelActions ? undefined : `${visibleItems.length} BOOKS`}
+        headRight={
+          hasPanelActions ? (
+            <>
+              {cloudCnt > 0 && (
+                <Button size="sm" variant="topbar" disabled={checking} onClick={() => void checkUpdates()}>
+                  {checking ? '检查中...' : '↻ 检查更新'}
+                </Button>
+              )}
+              {activeGroup && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="topbar"
+                    onClick={() => {
+                      setRenameTarget(activeGroup);
+                      setRenameDraft(activeGroup.name);
+                    }}
                   >
-                    {fmtBadge}
-                  </span>
-                  {it.unread_count > 0 && (
-                    <span className="absolute top-[6px] right-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[var(--danger)] text-white">
-                      +{it.unread_count}
-                    </span>
+                    ✎ 重命名
+                  </Button>
+                  {shelves.length > 1 && (
+                    <Button size="sm" variant="danger" onClick={() => void deleteGroup(activeGroup)}>
+                      删除此书架
+                    </Button>
                   )}
-                  <span className="absolute bottom-[6px] left-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.86)] text-white/85 border border-white/20">
-                    {statusText}
-                  </span>
-                  {it.local_pages ? (
-                    <span className="absolute bottom-[6px] right-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.88)] text-white/95 border border-white/20 tabular-nums">
-                      {it.local_pages}P
-                    </span>
-                  ) : null}
-                </div>
-                <div className="p-2.5 flex flex-col gap-1 flex-1">
-                  <div className="text-[13px] font-extrabold text-[var(--text)] line-clamp-2">{it.title}</div>
-                  <div className="text-[11.5px] text-[var(--text-2)] truncate">
-                    {it.item_type === 'cloud'
-                      ? it.latest_chapter || it.cloud_source_id
-                      : it.author || '本地馆藏'}
-                  </div>
-                  <div className="mt-auto pt-1.5 border-t border-[var(--border)] flex items-center justify-between">
-                    <span className="ef-mono text-[10px] text-[var(--text-3)]">
-                      {it.local_lang ? it.local_lang.toUpperCase() : it.item_type.toUpperCase()}
-                    </span>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await api.removeShelfItem(it.id);
-                        toast('已移出书架');
-                        await load();
-                      }}
-                      className="bg-transparent border-0 text-[11px] font-bold text-[var(--text-3)] hover:text-[var(--danger)] cursor-pointer p-0"
-                    >
-                      移出
-                    </button>
-                  </div>
-                </div>
-              </article>
-            );
-          })}
-        </div>
-      )}
-
-      {/* CBZ Download Queue Panel */}
-      {jobs.length > 0 && (
-        <Panel idx="02" title="ARCHIVE QUEUE // 云端 CBZ 归档队列" tag={`${jobs.length} JOBS`}>
-          <div className="flex flex-col gap-2">
-            {jobs.slice(0, 15).map(j => (
-              <div
-                key={j.id}
-                className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 bg-[var(--surface-2)] border border-[var(--border)] text-[12px]"
-              >
-                <div className="min-w-0">
-                  <div className="font-bold truncate">
-                    {j.book_title} · {j.chapter_title}
-                  </div>
-                  <div className="ef-mono text-[11px] text-[var(--text-3)]">
-                    {j.status.toUpperCase()} · {j.progress}/{j.total_pages || '?'}P · {formatRelTime(j.updated_at)}
-                  </div>
-                  {j.error_msg && <div className="text-[11px] text-[var(--danger)]">{j.error_msg}</div>}
-                </div>
-                <span
-                  className={`ef-mono text-[10.5px] font-bold px-2 py-0.5 border ${
-                    j.status === 'completed'
-                      ? 'bg-[var(--ok-bg)] border-[var(--ok)] text-[var(--ok)]'
-                      : j.status === 'failed'
-                        ? 'bg-[var(--danger-bg)] border-[var(--danger)] text-[var(--danger)]'
-                        : 'bg-[var(--surface)] border-[var(--accent-ui)] text-[var(--accent-ui)]'
-                  }`}
-                >
-                  {j.status === 'completed' ? 'DONE' : j.status === 'failed' ? 'FAILED' : 'RUNNING'}
-                </span>
-              </div>
-            ))}
+                </>
+              )}
+            </>
+          ) : undefined
+        }
+      >
+        {visibleItems.length === 0 ? (
+          <div className="p-10 text-center text-[13px] text-[var(--text-2)] border border-dashed border-[var(--border-strong)]">
+            当前分组暂无收藏。可在「本地书库」卡片右上角点击星标，或在详情页加入书架。
           </div>
-        </Panel>
-      )}
+        ) : (
+          <div className="mg-poster-grid">
+            {visibleItems.map(it => {
+              const fmtBadge = (it.format_badge || (it.item_type === 'cloud' ? 'CLOUD' : 'IMG')).toUpperCase();
+              const statusText =
+                it.item_type === 'cloud'
+                  ? 'CLOUD'
+                  : it.prog_status === 'completed'
+                    ? 'DONE'
+                    : it.prog_status === 'reading'
+                      ? 'READING'
+                      : 'UNREAD';
+              return (
+                <article key={it.id} className="mg-book-card">
+                  <div
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
+                      else void openCloudItem(it);
+                    }}
+                    onKeyDown={e => {
+                      if (e.key !== 'Enter') return;
+                      if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
+                      else void openCloudItem(it);
+                    }}
+                    className="mg-book-cover"
+                  >
+                    {it.cover_url ? (
+                      <img src={it.cover_url} alt={it.title} loading="lazy" />
+                    ) : (
+                      <div className="w-full h-full grid place-items-center ef-mono text-[11px] text-[var(--text-3)]">
+                        {fmtBadge}
+                      </div>
+                    )}
+                    <span
+                      className={`absolute top-[6px] left-[6px] h-[22px] px-1.5 inline-flex items-center ef-mono text-[10px] font-extrabold border ${
+                        it.item_type === 'cloud'
+                          ? 'bg-[rgba(24,26,31,0.88)] text-[#00ffa2] border-[rgba(0,255,162,0.5)]'
+                          : 'bg-[rgba(24,26,31,0.88)] text-[#f3c704] border-[rgba(243,199,4,0.5)]'
+                      }`}
+                    >
+                      {fmtBadge}
+                    </span>
+                    {it.unread_count > 0 && (
+                      <span className="absolute top-[6px] right-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[var(--danger)] text-white">
+                        +{it.unread_count}
+                      </span>
+                    )}
+                    <span className="absolute bottom-[6px] left-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.86)] text-white/85 border border-white/20">
+                      {statusText}
+                    </span>
+                    {it.local_pages ? (
+                      <span className="absolute bottom-[6px] right-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.88)] text-white/95 border border-white/20 tabular-nums">
+                        {it.local_pages}P
+                      </span>
+                    ) : null}
+                  </div>
+                  <div className="p-2.5 flex flex-col gap-1 flex-1">
+                    <div className="text-[13px] font-extrabold text-[var(--text)] line-clamp-2">{it.title}</div>
+                    <div className="text-[11.5px] text-[var(--text-2)] truncate">
+                      {it.item_type === 'cloud'
+                        ? it.latest_chapter || it.cloud_source_id
+                        : it.author || '本地馆藏'}
+                    </div>
+                    <div className="mt-auto pt-1.5 border-t border-[var(--border)] flex items-center justify-between">
+                      <span className="ef-mono text-[10px] text-[var(--text-3)]">
+                        {it.local_lang ? it.local_lang.toUpperCase() : it.item_type.toUpperCase()}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          await api.removeShelfItem(it.id);
+                          toast('已移出书架');
+                          await load();
+                        }}
+                        className="bg-transparent border-0 text-[11px] font-bold text-[var(--text-3)] hover:text-[var(--danger)] cursor-pointer p-0"
+                      >
+                        移出
+                      </button>
+                    </div>
+                  </div>
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </Panel>
+
+      <Modal
+        open={renameTarget !== null}
+        onClose={() => !renaming && setRenameTarget(null)}
+        title="BOOKSHELF // 重命名书架"
+        size="sm"
+        footer={
+          <>
+            <Button variant="outline" disabled={renaming} onClick={() => setRenameTarget(null)}>
+              取消
+            </Button>
+            <Button variant="accent" disabled={renaming} type="submit" form="rd-rename-shelf-form">
+              {renaming ? '保存中...' : 'APPLY // 保存'}
+            </Button>
+          </>
+        }
+      >
+        <form id="rd-rename-shelf-form" onSubmit={handleRenameSubmit} className="flex flex-col gap-3">
+          <Field
+            label="书架名称"
+            value={renameDraft}
+            onChange={e => setRenameDraft(e.target.value)}
+            maxLength={40}
+            autoFocus
+            required
+          />
+        </form>
+      </Modal>
     </section>
   );
 }

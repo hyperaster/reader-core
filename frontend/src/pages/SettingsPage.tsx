@@ -34,14 +34,13 @@ interface SettingsPageProps {
   currentUser: User;
   onSettingsUpdated: (next: Partial<AppSettings>) => void;
   onUserUpdated: (user: User) => void;
-  onLogout: () => Promise<void>;
   onLibraryChanged: () => void;
 }
 
-function normalizeReaderMode(raw?: string): ImageReaderMode {
+function normalizeImageMode(raw?: string, fallback: ImageReaderMode = 'single'): ImageReaderMode {
   if (raw === 'spread' || raw === 'rtl_spread' || raw === 'ltr_spread') return 'spread';
-  if (raw === 'webtoon' || raw === 'webtoon_gap') return raw;
-  return 'single';
+  if (raw === 'webtoon' || raw === 'webtoon_gap' || raw === 'single') return raw;
+  return fallback;
 }
 
 function normalizeReaderDir(rawDir?: string, rawMode?: string): ImageReaderDir {
@@ -50,11 +49,30 @@ function normalizeReaderDir(rawDir?: string, rawMode?: string): ImageReaderDir {
   return 'rtl';
 }
 
+const IMAGE_MODE_OPTIONS = [
+  { value: 'single', label: '单页翻阅' },
+  { value: 'spread', label: '双页对开' },
+  { value: 'webtoon', label: '纵向连续' },
+  { value: 'webtoon_gap', label: '纵向留白' },
+];
+
+const EBOOK_MODE_OPTIONS = [
+  { value: 'paginated', label: '分页翻阅' },
+  { value: 'scroll', label: '连续滚动' },
+];
+
+const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
+  { key: 'scrape_douban', title: '豆瓣读书', desc: '中文出版图书与轻小说的简介、作者、出版社及评分来源。' },
+  { key: 'scrape_bangumi', title: 'Bangumi 番组计划', desc: '日漫与轻小说条目元数据及 NSFW 年龄分级标识来源。' },
+  { key: 'scrape_dlsite', title: 'DLsite 作品库', desc: 'RJ/BJ/VJ 编号同人漫画、轻书与全年龄/R-15/R-18 分级来源。' },
+  { key: 'scrape_openbd', title: 'OpenBD 日本书目', desc: '日本 9784 ISBN 图书官方 ONIX 书目简介与分级来源。' },
+  { key: 'scrape_openlibrary', title: 'OpenLibrary / AniList', desc: '国际英文图书及漫画数据库简介、标签与成人分级来源。' },
+];
+
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
   onUserUpdated,
-  onLogout,
   onLibraryChanged,
 }: SettingsPageProps) {
   const { toast } = useToast();
@@ -72,7 +90,8 @@ export function SettingsPage({
   const [scanStatus, setScanStatus] = useState<ScanStatus | null>(null);
   const [scrapeStatus, setScrapeStatus] = useState<ScrapeStatus | null>(null);
   const [users, setUsers] = useState<User[]>([]);
-  const [saving, setSaving] = useState(false);
+  const [savingPanel, setSavingPanel] = useState<string | null>(null);
+  const [ntfyTest, setNtfyTest] = useState<{ kind: '' | 'ok' | 'err'; text: string } | null>(null);
 
   // Admin create / edit user state
   const [newUsername, setNewUsername] = useState('');
@@ -100,12 +119,12 @@ export function SettingsPage({
     try {
       const res = await api.getSettings();
       const s = res.settings;
-      // Merge legacy single library_root into unified library_roots list for display
-      const roots = Array.isArray(s.library_roots) && s.library_roots.length > 0
-        ? s.library_roots
-        : s.library_root
-          ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
-          : [];
+      const roots =
+        Array.isArray(s.library_roots) && s.library_roots.length > 0
+          ? s.library_roots
+          : s.library_root
+            ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
+            : [];
       setForm({ ...s, library_roots: roots });
       if (res.cache) setCacheStats(res.cache);
       if (res.scan) setScanStatus(res.scan);
@@ -163,7 +182,7 @@ export function SettingsPage({
   };
 
   const saveAdminPanel = async (panelKey: string, keys: (keyof AppSettings)[]) => {
-    setSaving(true);
+    setSavingPanel(panelKey);
     try {
       const payload: Partial<AppSettings> = {};
       keys.forEach(k => {
@@ -180,11 +199,12 @@ export function SettingsPage({
       }
       const res = await api.saveSettings(payload);
       const s = res.settings;
-      const roots = Array.isArray(s.library_roots) && s.library_roots.length > 0
-        ? s.library_roots
-        : s.library_root
-          ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
-          : [];
+      const roots =
+        Array.isArray(s.library_roots) && s.library_roots.length > 0
+          ? s.library_roots
+          : s.library_root
+            ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
+            : [];
       setForm({ ...s, library_roots: roots });
       setDirtyPanel(prev => ({ ...prev, [panelKey]: false }));
       onSettingsUpdated(s);
@@ -192,7 +212,7 @@ export function SettingsPage({
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     } finally {
-      setSaving(false);
+      setSavingPanel(null);
     }
   };
 
@@ -214,7 +234,7 @@ export function SettingsPage({
     try {
       const res = await api.triggerScrapeMissing(300);
       setScrapeStatus(res.scrape);
-      toast('已启动元数据与简介补全');
+      toast('已启动元数据与分级补全');
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -311,8 +331,12 @@ export function SettingsPage({
   const tcMode = (form.transcode_mode || (form.webp_transcode === false ? 'off' : 'always')) as TranscodeMode;
   const tcFmt = (form.transcode_format || 'webp') as TranscodeFormat;
   const tcQuality = (form.transcode_quality || 'standard') as TranscodeQuality;
-  const readerMode = normalizeReaderMode(form.default_reader_mode);
+  const localMangaMode = normalizeImageMode(form.default_local_manga_mode || form.default_reader_mode, 'single');
+  const cloudMangaMode = normalizeImageMode(form.default_cloud_manga_mode || form.default_reader_mode, 'webtoon');
   const readerDir = normalizeReaderDir(form.default_reader_dir, form.default_reader_mode);
+  const epubMode = (form.default_epub_mode || form.default_ebook_mode || 'paginated') as EbookViewMode;
+  const txtMode = (form.default_txt_mode || form.default_ebook_mode || 'paginated') as EbookViewMode;
+  const pdfMode = normalizeImageMode(form.default_pdf_mode, 'single');
 
   const tcQualityLabel: Record<TranscodeQuality, string> = {
     low: '65% 省流',
@@ -324,25 +348,9 @@ export function SettingsPage({
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
-        kicker="SECTOR 05 // SYSTEM CONFIGURATION & RBAC"
-        title="SETTINGS // 系统设置"
+        kicker="SECTOR 04 // SYSTEM CONTROL CENTER"
+        title="SETTINGS // 系统控制台"
         desc="统一管理界面显示、阅读转码、网络代理、扫盘刮削、通知推送与账号权限。"
-        actions={
-          <Button
-            variant="danger"
-            onClick={async () => {
-              const ok = await confirm({
-                title: '退出当前登录',
-                message: '退出后需重新验证身份方可继续使用。',
-                confirmLabel: '确认退出',
-                danger: true,
-              });
-              if (ok) await onLogout();
-            }}
-          >
-            退出当前登录
-          </Button>
-        }
       />
 
       {/* 4-Card Alternating KPI Strip */}
@@ -350,7 +358,11 @@ export function SettingsPage({
         <KpiCard
           label="TRANSCODE // 图像转码"
           value={tcMode === 'off' ? 'OFF' : tcFmt.toUpperCase()}
-          sub={tcMode === 'off' ? '直出原始图像文件' : `${tcQualityLabel[tcQuality]} · ${tcMode === 'cellular' ? '仅移动流量' : '默认启用'}`}
+          sub={
+            tcMode === 'off'
+              ? '直出原始图像文件'
+              : `${tcQualityLabel[tcQuality]} · ${tcMode === 'cellular' ? '仅移动流量' : '默认启用'}`
+          }
         />
         <KpiCard
           label="PROXY // 网络代理"
@@ -366,82 +378,164 @@ export function SettingsPage({
         <KpiCard
           label="NOTIFY // 推送通知"
           value={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ENABLED' : 'OFF'}
-          sub="NTFY 追更与归档推送状态"
+          sub="NTFY 追更推送状态"
           accentGreen
         />
       </div>
 
-      {/* 01 Display & 02 Reader/Transcode (2-Column Personal Preferences) */}
-      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4">
-        <Panel idx="01" title="DISPLAY // 界面显示设置" tag="LAYOUT" bodyClassName="p-4 flex flex-col gap-3">
-          <PrefRow
-            title="浏览布局模式"
-            desc="选择列表的翻页或瀑布流自动追加方式。"
-            control={
-              <OptionGroup<'pagination' | 'waterfall'>
-                value={(form.browse_layout as 'pagination' | 'waterfall') || 'pagination'}
-                onChange={v => void updatePersonalPref({ browse_layout: v })}
-                options={[
-                  { value: 'pagination', label: '分页模式' },
-                  { value: 'waterfall', label: '瀑布流' },
-                ]}
-              />
-            }
-          />
-          <PrefRow
-            title="卡片显示密度"
-            desc="调整列表单行展示的封面尺寸与列数。"
-            control={
-              <OptionGroup<CardDensity>
-                value={(form.card_density as CardDensity) || 'standard'}
-                onChange={v => void updatePersonalPref({ card_density: v })}
-                options={[
-                  { value: 'comfortable', label: '舒适' },
-                  { value: 'standard', label: '标准' },
-                  { value: 'compact', label: '紧凑' },
-                ]}
-              />
-            }
-          />
-          <PrefRow
-            title="每页加载数量"
-            desc="控制分页模式的单页数量或瀑布流的单次追加数量。"
-            control={
-              <OptionGroup<number>
-                value={Number(form.page_size) || 30}
-                onChange={v => void updatePersonalPref({ page_size: v })}
-                options={[
-                  { value: 30, label: '30' },
-                  { value: 50, label: '50' },
-                  { value: 80, label: '80' },
-                  { value: 100, label: '100' },
-                ]}
-              />
-            }
-          />
-        </Panel>
+      {/* Balanced 2-Column Top Grid (Display + Proxy stacked left, Reader right — zero blank voids!) */}
+      <div className="grid grid-cols-1 xl:grid-cols-2 gap-4 items-start">
+        <div className="flex flex-col gap-4 min-w-0">
+          <Panel
+            idx="01"
+            title="DISPLAY // 界面显示设置"
+            tag={`${Number(form.page_size) || 30} / PAGE`}
+            bodyClassName="p-4 flex flex-col gap-3"
+          >
+            <PrefRow
+              title="浏览布局模式"
+              desc="选择列表的翻页或瀑布流自动追加方式。"
+              control={
+                <OptionGroup<'pagination' | 'waterfall'>
+                  value={(form.browse_layout as 'pagination' | 'waterfall') || 'pagination'}
+                  onChange={v => void updatePersonalPref({ browse_layout: v })}
+                  options={[
+                    { value: 'pagination', label: '分页模式' },
+                    { value: 'waterfall', label: '瀑布流' },
+                  ]}
+                />
+              }
+            />
+            <PrefRow
+              title="卡片显示密度"
+              desc="调整列表单行展示的封面尺寸与列数。"
+              control={
+                <OptionGroup<CardDensity>
+                  value={(form.card_density as CardDensity) || 'standard'}
+                  onChange={v => void updatePersonalPref({ card_density: v })}
+                  options={[
+                    { value: 'comfortable', label: '舒适' },
+                    { value: 'standard', label: '标准' },
+                    { value: 'compact', label: '紧凑' },
+                  ]}
+                />
+              }
+            />
+            <PrefRow
+              title="每页加载数量"
+              desc="控制分页模式的单页数量或瀑布流的单次追加数量。"
+              control={
+                <OptionGroup<number>
+                  value={Number(form.page_size) || 30}
+                  onChange={v => void updatePersonalPref({ page_size: v })}
+                  options={[
+                    { value: 30, label: '30' },
+                    { value: 50, label: '50' },
+                    { value: 80, label: '80' },
+                    { value: 100, label: '100' },
+                  ]}
+                />
+              }
+            />
+          </Panel>
 
-        <Panel idx="02" title="READER // 阅读转码设置" tag={tcMode === 'off' ? 'ORIGINAL' : tcFmt.toUpperCase()} bodyClassName="p-4 flex flex-col gap-3">
+          {/* 03 Network Proxy Settings (Admin Only — tucked directly under Display so PC columns pack tightly!) */}
+          {isAdmin && (
+            <Panel
+              idx="03"
+              title="PROXY // 网络代理设置"
+              tag={dirtyPanel.net ? 'UNSAVED' : form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
+              tagTone={dirtyPanel.net ? 'warn' : form.proxy_enabled ? 'ok' : ''}
+              bodyClassName="p-4 flex flex-col gap-3"
+            >
+              <PrefRow
+                title="启用网络代理"
+                desc={
+                  <>
+                    <div>开启：外网刮削与勾选代理的云端扩展通过下方代理出口访问。</div>
+                    <div>关闭：全部外网请求走容器直连网络。</div>
+                  </>
+                }
+                control={
+                  <Switch
+                    checked={Boolean(form.proxy_enabled)}
+                    onCheckedChange={v => patchAdminField('net', 'proxy_enabled', v)}
+                  />
+                }
+              />
+              <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                <Field
+                  label="代理服务地址"
+                  optional
+                  value={form.proxy_url || ''}
+                  onChange={e => patchAdminField('net', 'proxy_url', e.target.value)}
+                  hint="支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。"
+                />
+                <Field
+                  label="追更轮询周期"
+                  type="number"
+                  min={0}
+                  max={168}
+                  value={String(form.cloud_poll_hours ?? 4)}
+                  onChange={e => patchAdminField('net', 'cloud_poll_hours', Number(e.target.value) || 0)}
+                  hint="单位为小时，填 0 停用自动追更。"
+                />
+              </div>
+              <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
+                <span className="ef-mono text-[11px] text-[var(--text-3)]">
+                  {dirtyPanel.net ? 'UNSAVED // 存在未保存的网络配置' : 'SYNCED // 网络配置已同步'}
+                </span>
+                <Button
+                  variant="accent"
+                  disabled={savingPanel === 'net' || !dirtyPanel.net}
+                  onClick={() => void saveAdminPanel('net', ['proxy_enabled', 'proxy_url', 'cloud_poll_hours'])}
+                >
+                  {savingPanel === 'net' ? '保存中...' : 'APPLY // 保存'}
+                </Button>
+              </div>
+            </Panel>
+          )}
+        </div>
+
+        {/* 02 Reader & Transcode Settings */}
+        <Panel
+          idx="02"
+          title="READER // 阅读转码设置"
+          tag={tcMode === 'off' ? 'ORIGINAL' : `${tcFmt.toUpperCase()} · ${tcQuality.toUpperCase()}`}
+          bodyClassName="p-4 flex flex-col gap-3"
+        >
           <PrefRow
-            title="漫画阅读模式"
-            desc="打开漫画及扫描版文件时的默认排布方式。"
+            title="本地漫画模式"
+            desc="打开本地图包及目录漫画时的默认排布方式。"
             control={
               <Dropdown
                 size="sm"
-                value={readerMode}
-                onChange={v => void updatePersonalPref({ default_reader_mode: v as ImageReaderMode })}
-                options={[
-                  { value: 'single', label: '单页翻阅' },
-                  { value: 'spread', label: '双页对开' },
-                  { value: 'webtoon', label: '纵向连续' },
-                  { value: 'webtoon_gap', label: '纵向留白' },
-                ]}
+                value={localMangaMode}
+                onChange={v =>
+                  void updatePersonalPref({
+                    default_local_manga_mode: v as ImageReaderMode,
+                    default_reader_mode: v as ImageReaderMode,
+                  })
+                }
+                options={IMAGE_MODE_OPTIONS}
+              />
+            }
+          />
+          <PrefRow
+            title="云端漫画模式"
+            desc="打开云端扩展书源漫画时的默认排布方式。"
+            control={
+              <Dropdown
+                size="sm"
+                value={cloudMangaMode}
+                onChange={v => void updatePersonalPref({ default_cloud_manga_mode: v as ImageReaderMode })}
+                options={IMAGE_MODE_OPTIONS}
               />
             }
           />
           <PrefRow
             title="默认翻页方向"
-            desc="单页翻阅与双页对开模式下的默认阅读走向。"
+            desc="适用于漫画（单页/双页）与文书（分页）通用的默认翻页方向。"
             control={
               <Dropdown
                 size="sm"
@@ -455,23 +549,49 @@ export function SettingsPage({
             }
           />
           <PrefRow
-            title="文书阅读模式"
-            desc="打开流式电子书时的默认排版方式。"
+            title="EPUB 阅读模式"
+            desc="打开 EPUB 电子书时的默认排版方式。"
             control={
               <Dropdown
                 size="sm"
-                value={String(form.default_ebook_mode || 'paginated')}
-                onChange={v => void updatePersonalPref({ default_ebook_mode: v as EbookViewMode })}
-                options={[
-                  { value: 'paginated', label: '分页翻阅' },
-                  { value: 'scroll', label: '连续滚动' },
-                ]}
+                value={epubMode}
+                onChange={v =>
+                  void updatePersonalPref({
+                    default_epub_mode: v as EbookViewMode,
+                    default_ebook_mode: v as EbookViewMode,
+                  })
+                }
+                options={EBOOK_MODE_OPTIONS}
+              />
+            }
+          />
+          <PrefRow
+            title="TXT 阅读模式"
+            desc="打开 TXT 纯文本小说时的默认排版方式。"
+            control={
+              <Dropdown
+                size="sm"
+                value={txtMode}
+                onChange={v => void updatePersonalPref({ default_txt_mode: v as EbookViewMode })}
+                options={EBOOK_MODE_OPTIONS}
+              />
+            }
+          />
+          <PrefRow
+            title="PDF 阅读模式"
+            desc="打开 PDF 扫描文档时的默认排布方式。"
+            control={
+              <Dropdown
+                size="sm"
+                value={pdfMode}
+                onChange={v => void updatePersonalPref({ default_pdf_mode: v as ImageReaderMode })}
+                options={IMAGE_MODE_OPTIONS}
               />
             }
           />
           <PrefRow
             title="图像转码策略"
-            desc="控制加载漫画与文档页面时的实时压缩策略，阅读器内可随时切换原图。"
+            desc="控制加载漫画与 PDF 页面时的实时压缩策略，阅读器内可随时切换原图。"
             control={
               <OptionGroup<TranscodeMode>
                 value={tcMode}
@@ -523,83 +643,18 @@ export function SettingsPage({
         </Panel>
       </div>
 
-      {/* 03 Network Proxy Settings (Admin Only) */}
-      {isAdmin && (
-        <Panel
-          idx="03"
-          title="PROXY // 网络代理设置"
-          tag={dirtyPanel.net ? 'UNSAVED' : form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
-          tagTone={dirtyPanel.net ? 'warn' : form.proxy_enabled ? 'ok' : ''}
-          bodyClassName="p-4 flex flex-col gap-3"
-        >
-          <PrefRow
-            title="启用网络代理"
-            desc={
-              <>
-                <div>开启：外网刮削与勾选代理的云端扩展通过下方代理出口访问。</div>
-                <div>关闭：全部外网请求走容器直连网络。</div>
-              </>
-            }
-            control={
-              <Switch
-                checked={Boolean(form.proxy_enabled)}
-                onCheckedChange={v => patchAdminField('net', 'proxy_enabled', v)}
-              />
-            }
-          />
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <Field
-              label="代理服务地址"
-              value={form.proxy_url || ''}
-              onChange={e => patchAdminField('net', 'proxy_url', e.target.value)}
-              hint="支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H 协议地址。"
-            />
-            <Field
-              label="追更轮询周期"
-              type="number"
-              min={0}
-              max={168}
-              value={String(form.cloud_poll_hours ?? 4)}
-              onChange={e => patchAdminField('net', 'cloud_poll_hours', Number(e.target.value) || 0)}
-              hint="单位为小时，填 0 停用自动追更。"
-            />
-            <Field
-              label="归档存储目录"
-              optional
-              value={form.download_dir || ''}
-              onChange={e => patchAdminField('net', 'download_dir', e.target.value)}
-              hint="云端章节打包落盘路径，留空写入首个书库目录。"
-            />
-          </div>
-          <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
-            <span className="ef-mono text-[11px] text-[var(--text-3)]">
-              {dirtyPanel.net ? 'UNSAVED // 存在未保存的网络配置' : 'SYNCED // 网络配置已同步'}
-            </span>
-            <Button
-              variant="accent"
-              disabled={saving || !dirtyPanel.net}
-              onClick={() =>
-                void saveAdminPanel('net', ['proxy_enabled', 'proxy_url', 'cloud_poll_hours', 'download_dir'])
-              }
-            >
-              保存代理配置
-            </Button>
-          </div>
-        </Panel>
-      )}
-
       {/* 04 Scanner & Metadata Scraper (Admin Only) */}
       {isAdmin && (
         <Panel
           idx="04"
           title="SCANNER // 扫盘刮削设置"
-          tag={dirtyPanel.library ? 'UNSAVED' : 'SCRAPER'}
+          tag={dirtyPanel.library ? 'UNSAVED' : `${(form.library_roots || []).length} ROOTS`}
           tagTone={dirtyPanel.library ? 'warn' : ''}
           bodyClassName="p-4 flex flex-col gap-4"
         >
           <div className={`ef-telemetry ${telemetry.cls}`}>{telemetry.text}</div>
 
-          {/* 3 Standard Action Cards: 扫描全库 / 刮削数据 / 扫描并刮削 */}
+          {/* 3 Standard Action Cards */}
           <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
             <button
               type="button"
@@ -627,7 +682,7 @@ export function SettingsPage({
               </span>
               <span className="text-[14px] font-extrabold text-[var(--text)]">刮削数据</span>
               <span className="text-[12px] text-[var(--text-2)]">
-                按作品语种自动匹配公开书目接口，补全缺失简介与标签。
+                按作品语种自动匹配公开书目接口，补全缺失简介、标签与年龄分级。
               </span>
             </button>
 
@@ -642,18 +697,30 @@ export function SettingsPage({
               </span>
               <span className="text-[14px] font-extrabold text-[var(--text)]">扫描并刮削</span>
               <span className="text-[12px] text-[var(--text-2)]">
-                完成书库扫描入库后自动启动在线元数据与简介补全任务。
+                完成书库扫描入库后自动启动在线元数据与年龄分级补全任务。
               </span>
             </button>
           </div>
 
-          {/* Cache Telemetry, Force Reindex & Cleanup Strip */}
-          <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)]">
+          {/* Cache Telemetry + Compact Cache Limit Input directly to the left of 强制全量重扫 */}
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)]">
             <div className="ef-mono text-[11.5px] text-[var(--text-2)]">
               CACHE // 缩略图与转码 {cacheStats.thumb_files} 项 ({formatBytes(cacheStats.thumb_bytes)}) · 解压缓存{' '}
               {cacheStats.extracted_files} 项 ({formatBytes(cacheStats.extracted_bytes)})
             </div>
             <div className="flex items-center gap-2 flex-wrap">
+              <label className="inline-flex items-center gap-1.5 text-[12px] font-bold text-[var(--text-2)]">
+                <span>缓存容量上限</span>
+                <input
+                  type="number"
+                  min={128}
+                  max={65536}
+                  value={String(form.extract_cache_max_mb ?? 1024)}
+                  onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
+                  className="w-[84px] px-2 py-1 border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] ef-mono text-[12px] outline-none focus:border-[var(--accent-ui)]"
+                />
+                <span className="ef-mono text-[11px] text-[var(--text-3)]">MB</span>
+              </label>
               <Button size="sm" variant="outline" disabled={anyJobRunning} onClick={() => void triggerScan(true, false)}>
                 强制全量重扫
               </Button>
@@ -666,7 +733,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          {/* Unified Library Roots List (Merged default root + multi-library) */}
+          {/* Unified Library Roots List */}
           <div className="flex flex-col gap-2.5 p-3 bg-[var(--surface-2)] border border-[var(--border)]">
             <div className="flex items-center justify-between gap-2">
               <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
@@ -763,59 +830,46 @@ export function SettingsPage({
             )}
           </div>
 
-          <PrefRow
-            title="目录扫描深度"
-            desc="设置从根目录向下检索作品目录的最大层级。"
-            control={
-              <OptionGroup<number>
-                value={Number(form.scan_depth ?? 4)}
-                onChange={v => patchAdminField('library', 'scan_depth', v)}
-                options={[
-                  { value: 1, label: '1 层' },
-                  { value: 2, label: '2 层' },
-                  { value: 3, label: '3 层' },
-                  { value: 4, label: '4 层' },
-                  { value: 5, label: '5 层' },
-                ]}
-              />
-            }
-          />
-
-          <PrefRow
-            title="定时扫描周期"
-            desc="按设定周期自动检索新增目录并执行增量入库。"
-            control={
-              <OptionGroup<number>
-                value={Number(form.auto_scan_hours ?? 6)}
-                onChange={v => patchAdminField('library', 'auto_scan_hours', v)}
-                options={[
-                  { value: 0, label: '关闭' },
-                  { value: 1, label: '1 小时' },
-                  { value: 6, label: '6 小时' },
-                  { value: 12, label: '12 小时' },
-                  { value: 24, label: '24 小时' },
-                ]}
-              />
-            }
-          />
-
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-            <Field
-              label="缓存容量上限"
-              type="number"
-              min={128}
-              value={String(form.extract_cache_max_mb ?? 1024)}
-              onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
-              hint="单位为 MB，控制本地解压与图像转码缓存上限。"
+          <div className="grid grid-cols-1 lg:grid-cols-2 gap-3">
+            <PrefRow
+              title="目录扫描深度"
+              desc="设置从根目录向下检索作品目录的最大层级。"
+              control={
+                <OptionGroup<number>
+                  value={Number(form.scan_depth ?? 4)}
+                  onChange={v => patchAdminField('library', 'scan_depth', v)}
+                  options={[
+                    { value: 1, label: '1 层' },
+                    { value: 2, label: '2 层' },
+                    { value: 3, label: '3 层' },
+                    { value: 4, label: '4 层' },
+                    { value: 5, label: '5 层' },
+                  ]}
+                />
+              }
             />
+
+            <PrefRow
+              title="定时扫描周期"
+              desc="按设定周期自动检索新增目录并执行增量入库。"
+              control={
+                <OptionGroup<number>
+                  value={Number(form.auto_scan_hours ?? 6)}
+                  onChange={v => patchAdminField('library', 'auto_scan_hours', v)}
+                  options={[
+                    { value: 0, label: '关闭' },
+                    { value: 1, label: '1 小时' },
+                    { value: 6, label: '6 小时' },
+                    { value: 12, label: '12 小时' },
+                    { value: 24, label: '24 小时' },
+                  ]}
+                />
+              }
+            />
+
             <PrefRow
               title="入库自动刮削"
-              desc={
-                <>
-                  <div>开启：发现新增作品时自动拉取简介与标签。</div>
-                  <div>关闭：仅建立本地文件索引，不发起外部请求。</div>
-                </>
-              }
+              desc="发现新增作品时自动拉取简介、标签与年龄分级。"
               control={
                 <Switch
                   checked={Boolean(form.auto_scrape)}
@@ -823,33 +877,40 @@ export function SettingsPage({
                 />
               }
             />
+
+            <PrefRow
+              title="跳过教材刮削"
+              desc="自动跳过归类为教材与学习资料的文档，避免误匹配。"
+              control={
+                <Switch
+                  checked={Boolean(form.skip_exam_scrape ?? true)}
+                  onCheckedChange={v => patchAdminField('library', 'skip_exam_scrape', v)}
+                />
+              }
+            />
           </div>
 
-          <PrefRow
-            title="在线刮削接口"
-            desc="按作品语种依次调用已启用的公开书目数据源。"
-            control={
-              <div className="flex flex-wrap items-center gap-x-3 gap-y-2">
-                {(
-                  [
-                    ['scrape_douban', '豆瓣'],
-                    ['scrape_bangumi', 'BANGUMI'],
-                    ['scrape_openbd', 'OPENBD'],
-                    ['scrape_openlibrary', 'OPENLIB'],
-                    ['skip_exam_scrape', '跳过教材'],
-                  ] as const
-                ).map(([k, lbl]) => (
-                  <span key={k} className="inline-flex items-center gap-1.5">
-                    <span className="text-[11.5px] font-bold text-[var(--text-2)]">{lbl}</span>
+          {/* 5 Distinct Online Scraper Source Rows */}
+          <div className="flex flex-col gap-2">
+            <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+              SCRAPERS // 在线元数据刮削接口 (5 SOURCES)
+            </div>
+            <div className="flex flex-col gap-2">
+              {SCRAPER_ROWS.map(row => (
+                <PrefRow
+                  key={row.key}
+                  title={row.title}
+                  desc={row.desc}
+                  control={
                     <Switch
-                      checked={Boolean(form[k] ?? true)}
-                      onCheckedChange={v => patchAdminField('library', k, v)}
+                      checked={Boolean(form[row.key] ?? true)}
+                      onCheckedChange={v => patchAdminField('library', row.key, v as never)}
                     />
-                  </span>
-                ))}
-              </div>
-            }
-          />
+                  }
+                />
+              ))}
+            </div>
+          </div>
 
           <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
             <span className="ef-mono text-[11px] text-[var(--text-3)]">
@@ -857,7 +918,7 @@ export function SettingsPage({
             </span>
             <Button
               variant="accent"
-              disabled={saving || !dirtyPanel.library}
+              disabled={savingPanel === 'library' || !dirtyPanel.library}
               onClick={() =>
                 void saveAdminPanel('library', [
                   'library_roots',
@@ -868,13 +929,14 @@ export function SettingsPage({
                   'auto_scrape',
                   'scrape_douban',
                   'scrape_bangumi',
+                  'scrape_dlsite',
                   'scrape_openbd',
                   'scrape_openlibrary',
                   'skip_exam_scrape',
                 ])
               }
             >
-              保存扫盘配置
+              {savingPanel === 'library' ? '保存中...' : 'APPLY // 保存'}
             </Button>
           </div>
         </Panel>
@@ -887,13 +949,13 @@ export function SettingsPage({
           title="NTFY // 通知推送设置"
           tag={dirtyPanel.ntfy ? 'UNSAVED' : form.ntfy_enabled ? 'ENABLED' : 'OFF'}
           tagTone={dirtyPanel.ntfy ? 'warn' : form.ntfy_enabled ? 'ok' : ''}
-          bodyClassName="p-4 flex flex-col gap-3"
+          bodyClassName="p-4 flex flex-col gap-3.5"
         >
           <PrefRow
             title="启用通知推送"
             desc={
               <>
-                <div>开启：触发追更或归档事件时自动向目标话题推送通知卡片。</div>
+                <div>开启：触发云端追更等事件时自动向目标话题推送通知卡片。</div>
                 <div>关闭：停用推送服务，仅在界面记录状态。</div>
               </>
             }
@@ -904,12 +966,19 @@ export function SettingsPage({
               />
             }
           />
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
             <Field
-              label="推送服务地址"
-              value={form.ntfy_url || ''}
-              onChange={e => patchAdminField('ntfy', 'ntfy_url', e.target.value)}
-              hint="自建或公共 NTFY 服务端根地址。"
+              label="内网直连地址"
+              value={form.ntfy_host || ''}
+              onChange={e => patchAdminField('ntfy', 'ntfy_host', e.target.value)}
+              hint="同网络环境下优先使用的推送服务地址。"
+            />
+            <Field
+              label="公网备用地址"
+              optional
+              value={form.ntfy_base || ''}
+              onChange={e => patchAdminField('ntfy', 'ntfy_base', e.target.value)}
+              hint="内网不可达时自动回退的外部推送地址。"
             />
             <Field
               label="推送目标话题"
@@ -927,38 +996,52 @@ export function SettingsPage({
             />
           </div>
           <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
-            <Button
-              size="sm"
-              variant="outline"
-              onClick={async () => {
-                try {
-                  const res = await api.testNtfy({
-                    ntfy_url: form.ntfy_url,
-                    ntfy_topic: form.ntfy_topic,
-                    ntfy_token: form.ntfy_token,
-                  });
-                  toast(res.message);
-                } catch (e) {
-                  toast(e instanceof Error ? e.message : String(e));
+            <span className="ef-mono text-[11px] text-[var(--text-3)]">
+              {dirtyPanel.ntfy ? 'UNSAVED // 存在未保存的通知配置' : 'SYNCED // 通知配置已同步'}
+            </span>
+            <div className="flex flex-wrap items-center gap-2">
+              <Button
+                variant="outline"
+                onClick={async () => {
+                  setNtfyTest({ kind: '', text: '正在发送测试通知...' });
+                  try {
+                    const res = await api.testNtfy({
+                      ntfy_host: form.ntfy_host,
+                      ntfy_base: form.ntfy_base,
+                      ntfy_topic: form.ntfy_topic,
+                      ntfy_token: form.ntfy_token,
+                    });
+                    setNtfyTest({ kind: res.ok ? 'ok' : 'err', text: res.message || '推送成功' });
+                  } catch (e) {
+                    setNtfyTest({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+                  }
+                }}
+              >
+                发送测试通知
+              </Button>
+              <Button
+                variant="accent"
+                disabled={savingPanel === 'ntfy' || !dirtyPanel.ntfy}
+                onClick={() =>
+                  void saveAdminPanel('ntfy', ['ntfy_enabled', 'ntfy_host', 'ntfy_base', 'ntfy_topic', 'ntfy_token'])
                 }
-              }}
-            >
-              发送测试通知
-            </Button>
-            <Button
-              variant="accent"
-              disabled={saving || !dirtyPanel.ntfy}
-              onClick={() => void saveAdminPanel('ntfy', ['ntfy_enabled', 'ntfy_url', 'ntfy_topic', 'ntfy_token'])}
-            >
-              保存通知配置
-            </Button>
+              >
+                {savingPanel === 'ntfy' ? '保存中...' : 'APPLY // 保存'}
+              </Button>
+            </div>
           </div>
+          {ntfyTest && <div className={`ef-telemetry ${ntfyTest.kind}`}>{ntfyTest.text}</div>}
         </Panel>
       )}
 
       {/* 06 Account & Role Management (Admin Only, Always Last) */}
       {isAdmin && (
-        <Panel idx="06" title="ACCOUNT // 账号权限管理" tag={`${users.length} USERS`} bodyClassName="p-4 flex flex-col gap-3">
+        <Panel
+          idx="06"
+          title="ACCOUNT // 账号权限管理"
+          tag={`${users.length} USERS`}
+          bodyClassName="p-4 flex flex-col gap-3"
+        >
           <form
             onSubmit={async e => {
               e.preventDefault();
@@ -994,6 +1077,7 @@ export function SettingsPage({
             <div className="flex flex-col gap-1.5">
               <label className="text-[12.5px] font-bold text-[var(--text)]">账号角色</label>
               <OptionGroup<'user' | 'admin'>
+                size="md"
                 value={newRole}
                 onChange={setNewRole}
                 options={[
@@ -1002,7 +1086,7 @@ export function SettingsPage({
                 ]}
               />
             </div>
-            <div className="md:pt-[26px]">
+            <div className="md:pt-[26px] flex md:justify-end">
               <Button type="submit" variant="accent">
                 + 创建账号
               </Button>
@@ -1066,7 +1150,7 @@ export function SettingsPage({
                         onClick={async () => {
                           const ok = await confirm({
                             title: '删除用户账号',
-                            message: `确认永久删除账号「${u.username}」及其独立书架、书签与阅读记录？`,
+                            message: `确认永久删除账号「${u.username}」及其独立书架、书签与阅读进度？`,
                             confirmLabel: '确认删除',
                             danger: true,
                           });
@@ -1103,7 +1187,7 @@ export function SettingsPage({
               取消
             </Button>
             <Button variant="accent" disabled={editSaving} type="submit" form="rd-admin-user-edit">
-              {editSaving ? '保存中...' : '确认保存'}
+              {editSaving ? '保存中...' : 'APPLY // 保存'}
             </Button>
           </>
         }

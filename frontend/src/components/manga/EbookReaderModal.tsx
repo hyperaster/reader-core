@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   api,
@@ -10,8 +10,8 @@ import {
 import { useScrollLock } from '../../hooks/useScrollLock';
 import { Button, CloseRedButton, OptionGroup, Switch, useToast } from '../endfield';
 
-type EbookTheme = 'light' | 'sepia' | 'slate' | 'dark';
-type EbookFont = 'sans' | 'serif' | 'kai';
+type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
+type EbookFont = 'sans' | 'serif' | 'kai' | 'round' | 'mono' | 'system';
 type EbookCols = 'single' | 'double';
 
 interface EbookReaderModalProps {
@@ -22,18 +22,51 @@ interface EbookReaderModalProps {
   onProgressSaved?: () => void;
 }
 
-const THEME_STYLE: Record<EbookTheme, { bg: string; fg: string; barBg: string; border: string; label: string }> = {
-  light: { bg: '#ffffff', fg: '#191b20', barBg: '#f3f4f6', border: 'rgba(25,27,32,0.15)', label: '象牙白' },
-  sepia: { bg: '#f4ecd8', fg: '#3b2f1e', barBg: '#eae0c8', border: 'rgba(59,47,30,0.18)', label: '暖纸' },
-  slate: { bg: '#272b34', fg: '#dde1e9', barBg: '#1f222a', border: 'rgba(255,255,255,0.14)', label: '柔和灰' },
-  dark: { bg: '#13151a', fg: '#d6dae3', barBg: '#1b1e25', border: 'rgba(255,255,255,0.14)', label: '暗夜' },
+const THEME_STYLE: Record<
+  PaperTheme,
+  { bg: string; fg: string; barBg: string; border: string; label: string; isDark: boolean }
+> = {
+  ivory: { bg: '#f7f5f0', fg: '#1a1c22', barBg: '#eeebe3', border: 'rgba(26,28,34,0.16)', label: '象牙白', isDark: false },
+  warm: { bg: '#f5ebd6', fg: '#3b2f1e', barBg: '#ebe0c8', border: 'rgba(59,47,30,0.18)', label: '暖黄纸', isDark: false },
+  gray: { bg: '#e5e7eb', fg: '#1f242d', barBg: '#dadde4', border: 'rgba(31,36,45,0.16)', label: '柔和灰', isDark: false },
+  dark: { bg: '#14161a', fg: '#d8dce5', barBg: '#1b1e25', border: 'rgba(255,255,255,0.15)', label: '暗夜黑', isDark: true },
 };
 
 const FONT_STACK: Record<EbookFont, string> = {
-  sans: '"PingFang SC", "Microsoft YaHei UI", "Noto Sans SC", system-ui, sans-serif',
+  sans: '"PingFang SC", "Noto Sans SC", "HarmonyOS Sans SC", "Hiragino Sans GB", sans-serif',
   serif: '"Songti SC", "Noto Serif CJK SC", "STSong", "SimSun", Georgia, serif',
-  kai: '"Kaiti SC", "STKaiti", "KaiTi", "Noto Serif CJK SC", serif',
+  kai: '"Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif',
+  round: '"Microsoft YaHei UI", "Microsoft YaHei", "Hiragino Maru Gothic ProN", "Yuanti SC", sans-serif',
+  mono: '"Cascadia Code", "JetBrains Mono", Consolas, "Noto Sans Mono CJK SC", monospace',
+  system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
 };
+
+const FONT_OPTIONS: { value: EbookFont; label: string }[] = [
+  { value: 'sans', label: '无衬线黑体' },
+  { value: 'serif', label: '宋体明朝' },
+  { value: 'kai', label: '楷体' },
+  { value: 'round', label: '圆体/雅黑' },
+  { value: 'mono', label: '等宽终端体' },
+  { value: 'system', label: '系统默认' },
+];
+
+const MARGIN_OPTIONS: { value: number; label: string }[] = [
+  { value: 16, label: '窄' },
+  { value: 52, label: '适中' },
+  { value: 100, label: '宽' },
+  { value: 152, label: '超宽' },
+];
+
+function resolveInitialEbookMode(settings: Partial<AppSettings>, session: ReaderSession): EbookViewMode {
+  if (session.format.toLowerCase() === 'txt') {
+    return settings.default_txt_mode === 'scroll' || (!settings.default_txt_mode && settings.default_ebook_mode === 'scroll')
+      ? 'scroll'
+      : 'paginated';
+  }
+  return settings.default_epub_mode === 'scroll' || (!settings.default_epub_mode && settings.default_ebook_mode === 'scroll')
+    ? 'scroll'
+    : 'paginated';
+}
 
 export function EbookReaderModal({
   session,
@@ -53,27 +86,30 @@ export function EbookReaderModal({
   const [htmlContent, setHtmlContent] = useState('');
   const [loading, setLoading] = useState(false);
 
-  // Chrome & Drawers
+  // Chrome & Mutually Exclusive Drawers / Settings Popover
   const [chromeVisible, setChromeVisible] = useState(true);
   const [drawerTab, setDrawerTab] = useState<null | 'toc' | 'bookmarks' | 'search'>(null);
   const [styleOpen, setStyleOpen] = useState(false);
 
-  // Apple Books style reading preferences (persisted per-book & per-category!)
+  // Typography & Layout Preferences
   const [viewMode, setViewMode] = useState<EbookViewMode>('paginated');
   const [colsMode, setColsMode] = useState<EbookCols>('single');
   const [verticalMode, setVerticalMode] = useState(false);
-  const [ebookTheme, setEbookTheme] = useState<EbookTheme>('dark');
+  const [paperTheme, setPaperTheme] = useState<PaperTheme>('dark');
   const [fontFamily, setFontFamily] = useState<EbookFont>('sans');
   const [fontSize, setFontSize] = useState(18);
   const [lineHeight, setLineHeight] = useState(1.85);
-  const [marginPx, setMarginPx] = useState(40);
+  const [paraGap, setParaGap] = useState(0.85);
+  const [marginPx, setMarginPx] = useState(52);
   const [justify, setJustify] = useState(true);
 
-  // Pagination state (true multi-column Apple Books pagination)
+  // Viewport & Pagination State
+  const [winWidth, setWinWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
   const [subPage, setSubPage] = useState(0);
   const [subTotalPages, setSubTotalPages] = useState(1);
   const [scrollPct, setScrollPct] = useState(0);
   const [vpSize, setVpSize] = useState({ w: 800, h: 600 });
+  const [scrubVal, setScrubVal] = useState<number | null>(null);
 
   // Bookmarks & Search
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
@@ -82,12 +118,22 @@ export function EbookReaderModal({
   const [searchHits, setSearchHits] = useState<{ chapter_index: number; chapter_title: string; snippet: string }[]>([]);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
+  const paginatedStageRef = useRef<HTMLDivElement>(null);
   const pageFrameRef = useRef<HTMLDivElement>(null);
   const pageContentRef = useRef<HTMLDivElement>(null);
+  const progBarRef = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const wheelLockUntilRef = useRef<number>(0);
   const pendingInitialPctRef = useRef(0);
   const [dragX, setDragX] = useState(0);
-  const touchRef = useRef<{ active: boolean; startX: number; startY: number; startTime: number; axis: '' | 'x' | 'y'; moved: boolean }>({
+  const touchRef = useRef<{
+    active: boolean;
+    startX: number;
+    startY: number;
+    startTime: number;
+    axis: '' | 'x' | 'y';
+    moved: boolean;
+  }>({
     active: false,
     startX: 0,
     startY: 0,
@@ -96,6 +142,20 @@ export function EbookReaderModal({
     moved: false,
   });
   const suppressTapRef = useRef(false);
+
+  const isDouble = colsMode === 'double' && winWidth >= 960 && viewMode === 'paginated' && !verticalMode;
+  const isRtlDefault = settings.default_reader_dir === 'rtl';
+
+  // Mutually exclusive drawer/settings toggles
+  const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
+    setStyleOpen(false);
+    setDrawerTab(cur => (cur === tab ? null : tab));
+  }, []);
+
+  const toggleStyle = useCallback(() => {
+    setDrawerTab(null);
+    setStyleOpen(v => !v);
+  }, []);
 
   const activeVolIndex = useMemo(() => {
     if (!session?.volumes || !activeVolId) return -1;
@@ -106,7 +166,16 @@ export function EbookReaderModal({
     session?.volumes && activeVolIndex >= 0 && activeVolIndex + 1 < session.volumes.length,
   );
 
-  // Initialize session strictly from global default setting + load bookmarks (no per-book memory)
+  // Track window width so single/double column toggles take effect immediately
+  useEffect(() => {
+    if (!active) return;
+    const onResize = () => setWinWidth(window.innerWidth);
+    onResize();
+    window.addEventListener('resize', onResize);
+    return () => window.removeEventListener('resize', onResize);
+  }, [active]);
+
+  // Initialize session from split settings + load bookmarks
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
@@ -119,15 +188,17 @@ export function EbookReaderModal({
     setSearchHits([]);
     setSearchQ('');
     setDragX(0);
+    setScrubVal(null);
 
-    setViewMode(settings.default_ebook_mode === 'scroll' ? 'scroll' : 'paginated');
+    setViewMode(resolveInitialEbookMode(settings, session));
     setColsMode('single');
     setVerticalMode(false);
-    setEbookTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+    setPaperTheme(document.documentElement.dataset.theme === 'light' ? 'ivory' : 'dark');
     setFontFamily('sans');
     setFontSize(18);
     setLineHeight(1.85);
-    setMarginPx(40);
+    setParaGap(0.85);
+    setMarginPx(52);
     setJustify(true);
 
     void api
@@ -203,7 +274,7 @@ export function EbookReaderModal({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, session?.bookId, activeVolId, chapterIdx]);
 
-  // Measure paginated viewport & compute total pages whenever layout/typography changes
+  // Measure paginated viewport & compute total pages whenever layout/columns/margin/typography changes
   const measurePaginated = useCallback(() => {
     const frame = pageFrameRef.current;
     const content = pageContentRef.current;
@@ -212,28 +283,52 @@ export function EbookReaderModal({
     const fh = Math.max(240, frame.clientHeight);
     setVpSize(prev => (prev.w === fw && prev.h === fh ? prev : { w: fw, h: fh }));
     requestAnimationFrame(() => {
-      if (!pageFrameRef.current || !pageContentRef.current) return;
-      const stride = pageFrameRef.current.clientWidth;
-      const totalW = pageContentRef.current.scrollWidth;
-      const pages = Math.max(1, Math.round(totalW / Math.max(1, stride)));
-      setSubTotalPages(pages);
-      if (pendingInitialPctRef.current > 2) {
-        const target = Math.min(pages - 1, Math.round((pendingInitialPctRef.current / 100) * (pages - 1)));
-        setSubPage(target);
-        pendingInitialPctRef.current = 0;
-      } else {
-        setSubPage(p => Math.min(p, pages - 1));
-      }
+      requestAnimationFrame(() => {
+        if (!pageFrameRef.current || !pageContentRef.current) return;
+        const stride = pageFrameRef.current.clientWidth;
+        const colGapNow = isDouble ? 56 : 40;
+        const totalW = pageContentRef.current.scrollWidth;
+        const pages = Math.max(1, Math.round((totalW + colGapNow) / Math.max(1, stride + colGapNow)));
+        setSubTotalPages(pages);
+        if (pendingInitialPctRef.current > 2) {
+          const target = Math.min(pages - 1, Math.round((pendingInitialPctRef.current / 100) * (pages - 1)));
+          setSubPage(target);
+          pendingInitialPctRef.current = 0;
+        } else {
+          setSubPage(p => Math.min(p, pages - 1));
+        }
+      });
     });
-  }, [viewMode, verticalMode]);
+  }, [viewMode, verticalMode, isDouble]);
+
+  useLayoutEffect(() => {
+    if (!active || viewMode !== 'paginated' || verticalMode) return;
+    measurePaginated();
+  }, [
+    active,
+    viewMode,
+    verticalMode,
+    isDouble,
+    winWidth,
+    htmlContent,
+    fontSize,
+    lineHeight,
+    paraGap,
+    marginPx,
+    colsMode,
+    fontFamily,
+    justify,
+    measurePaginated,
+  ]);
 
   useEffect(() => {
     if (!active || viewMode !== 'paginated' || verticalMode) return;
-    measurePaginated();
-    const onResize = () => measurePaginated();
-    window.addEventListener('resize', onResize);
-    return () => window.removeEventListener('resize', onResize);
-  }, [active, viewMode, verticalMode, htmlContent, fontSize, lineHeight, marginPx, colsMode, fontFamily, justify, measurePaginated]);
+    const frame = pageFrameRef.current;
+    if (!frame || typeof ResizeObserver === 'undefined') return;
+    const ro = new ResizeObserver(() => measurePaginated());
+    ro.observe(frame);
+    return () => ro.disconnect();
+  }, [active, viewMode, verticalMode, measurePaginated]);
 
   // Sync scrollPct in paginated mode
   useEffect(() => {
@@ -288,7 +383,18 @@ export function EbookReaderModal({
     } else {
       toast('已读至全书末尾');
     }
-  }, [viewMode, verticalMode, subPage, subTotalPages, chapterIdx, toc.length, hasNextVolume, session?.volumes, activeVolIndex, toast]);
+  }, [
+    viewMode,
+    verticalMode,
+    subPage,
+    subTotalPages,
+    chapterIdx,
+    toc.length,
+    hasNextVolume,
+    session?.volumes,
+    activeVolIndex,
+    toast,
+  ]);
 
   const goPrev = useCallback(() => {
     if (viewMode === 'paginated' && !verticalMode) {
@@ -308,36 +414,51 @@ export function EbookReaderModal({
     }
   }, [viewMode, verticalMode, subPage, chapterIdx, session?.volumes, activeVolIndex]);
 
-  // Keyboard shortcuts (works even when range slider / buttons had focus)
+  // Non-passive wheel listener for smooth mouse-wheel paging in paginated mode
+  useEffect(() => {
+    const el = paginatedStageRef.current;
+    if (!active || !el || viewMode !== 'paginated' || verticalMode) return;
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
+      if (Math.abs(e.deltaY) < 4 && Math.abs(e.deltaX) < 4) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now < wheelLockUntilRef.current) return;
+      wheelLockUntilRef.current = now + 210;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta > 0) goNext();
+      else goPrev();
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [active, viewMode, verticalMode, goNext, goPrev]);
+
+  // Keyboard shortcuts (← / → paging + Escape)
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       const activeEl = document.activeElement as HTMLElement | null;
       const isTextInput =
-        activeEl &&
-        ((activeEl.tagName === 'INPUT' && (activeEl as HTMLInputElement).type !== 'range') ||
-          activeEl.tagName === 'TEXTAREA');
+        activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
       if (isTextInput) return;
 
       if (e.key === 'Escape') {
         if (drawerTab) setDrawerTab(null);
         else if (styleOpen) setStyleOpen(false);
         else onClose();
-      } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
+      } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        if (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'BUTTON') activeEl.blur();
-        if (verticalMode) goPrev();
+        if (verticalMode || isRtlDefault) goPrev();
         else goNext();
-      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
+      } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        if (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'BUTTON') activeEl.blur();
-        if (verticalMode) goNext();
+        if (verticalMode || isRtlDefault) goNext();
         else goPrev();
       }
     };
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
-  }, [active, drawerTab, styleOpen, verticalMode, onClose, goNext, goPrev]);
+  }, [active, drawerTab, styleOpen, verticalMode, isRtlDefault, onClose, goNext, goPrev]);
 
   const addCurrentBookmark = async () => {
     if (!session?.bookId) return;
@@ -372,10 +493,14 @@ export function EbookReaderModal({
   };
 
   if (!active || !session) return null;
-  const pal = THEME_STYLE[ebookTheme];
-  const isDouble = colsMode === 'double' && vpSize.w >= 960 && viewMode === 'paginated' && !verticalMode;
-  const colGap = isDouble ? 56 : Math.max(24, marginPx);
-  const colWidth = isDouble ? Math.floor((vpSize.w - colGap) / 2) : vpSize.w;
+  const pal = THEME_STYLE[paperTheme];
+  const colGap = isDouble ? 56 : 40;
+  const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : vpSize.w;
+
+  // Responsive effective reading width directly driven by marginPx so margin changes are immediately visible!
+  const effectiveMaxWidth = isDouble
+    ? `${Math.max(720, 1400 - marginPx * 2)}px`
+    : `${Math.max(440, 980 - marginPx * 2)}px`;
 
   const handleStageTap = (clientX: number) => {
     if (suppressTapRef.current) return;
@@ -385,14 +510,20 @@ export function EbookReaderModal({
       setStyleOpen(false);
       return;
     }
+    if (drawerTab) {
+      setDrawerTab(null);
+      return;
+    }
     if (viewMode === 'paginated' && !verticalMode) {
       const rel = clientX / w;
       if (rel < 0.28) {
-        goPrev();
+        if (isRtlDefault) goNext();
+        else goPrev();
         return;
       }
       if (rel > 0.72) {
-        goNext();
+        if (isRtlDefault) goPrev();
+        else goNext();
         return;
       }
     }
@@ -466,16 +597,46 @@ export function EbookReaderModal({
     }
   };
 
-  const overallPct = toc.length > 0 ? Math.min(100, Math.round(((chapterIdx + scrollPct / 100) / toc.length) * 100)) : 0;
+  const overallPct =
+    toc.length > 0 ? Math.min(100, Math.round(((chapterIdx + scrollPct / 100) / toc.length) * 100)) : 0;
+
+  // Square industrial progress bar helpers
+  const isPaginatedBar = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
+  const barMax = isPaginatedBar ? Math.max(1, subTotalPages - 1) : Math.max(1, toc.length - 1);
+  const barCurrent = scrubVal !== null ? scrubVal : isPaginatedBar ? subPage : chapterIdx;
+  const barPct = barMax > 0 ? Math.min(100, Math.max(0, (barCurrent / barMax) * 100)) : 100;
+
+  const calcBarIdx = (clientX: number) => {
+    const rect = progBarRef.current?.getBoundingClientRect();
+    if (!rect || !rect.width) return 0;
+    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    return Math.round(ratio * barMax);
+  };
+
+  const commitBarIdx = (idx: number) => {
+    if (isPaginatedBar) {
+      setSubPage(Math.max(0, Math.min(subTotalPages - 1, idx)));
+    } else {
+      setChapterIdx(Math.max(0, Math.min(toc.length - 1, idx)));
+      setSubPage(0);
+    }
+  };
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
       className="fixed inset-0 z-[300] flex flex-col select-text"
-      style={{ background: pal.bg, color: pal.fg, fontFamily: FONT_STACK[fontFamily] }}
+      style={
+        {
+          background: pal.bg,
+          color: pal.fg,
+          fontFamily: FONT_STACK[fontFamily],
+          '--ef-ebook-para-gap': `${paraGap}em`,
+        } as React.CSSProperties
+      }
     >
-      {/* Top Bar (Apple Books minimalist floating header) */}
+      {/* Top Bar */}
       {chromeVisible && (
         <div
           className="shrink-0 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3 border-b z-20"
@@ -492,21 +653,34 @@ export function EbookReaderModal({
               </div>
             </div>
           </div>
+          {/* Exact top-right button order: + 书签 -> 书签 -> 检索 -> 目录 -> ⚙ 设置 -> × */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button size="sm" variant={drawerTab === 'toc' ? 'accent' : 'outline'} onClick={() => setDrawerTab(t => (t === 'toc' ? null : 'toc'))}>
-              目录
-            </Button>
-            <Button size="sm" variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'} onClick={() => setDrawerTab(t => (t === 'bookmarks' ? null : 'bookmarks'))}>
-              书签 ({bookmarks.length})
-            </Button>
-            <Button size="sm" variant={drawerTab === 'search' ? 'accent' : 'outline'} onClick={() => setDrawerTab(t => (t === 'search' ? null : 'search'))}>
-              检索
-            </Button>
             <Button size="sm" variant="outline" title="添加当前页书签" onClick={() => void addCurrentBookmark()}>
               + 书签
             </Button>
-            <Button size="sm" variant={styleOpen ? 'accent' : 'outline'} onClick={() => setStyleOpen(v => !v)}>
-              Aa 排版
+            <Button
+              size="sm"
+              variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'}
+              onClick={() => toggleDrawer('bookmarks')}
+            >
+              书签{bookmarks.length > 0 ? ` (${bookmarks.length})` : ''}
+            </Button>
+            <Button
+              size="sm"
+              variant={drawerTab === 'search' ? 'accent' : 'outline'}
+              onClick={() => toggleDrawer('search')}
+            >
+              检索
+            </Button>
+            <Button
+              size="sm"
+              variant={drawerTab === 'toc' ? 'accent' : 'outline'}
+              onClick={() => toggleDrawer('toc')}
+            >
+              目录
+            </Button>
+            <Button size="sm" variant={styleOpen ? 'accent' : 'outline'} onClick={toggleStyle}>
+              ⚙ 设置
             </Button>
             <CloseRedButton onClick={onClose} />
           </div>
@@ -518,14 +692,19 @@ export function EbookReaderModal({
         <div className="flex-1 grid place-items-center ef-mono text-[12px] opacity-70">LOADING CHAPTER...</div>
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
+          ref={paginatedStageRef}
           onClick={e => handleStageTap(e.clientX)}
           onTouchStart={onPaginatedTouchStart}
           onTouchMove={onPaginatedTouchMove}
           onTouchEnd={onPaginatedTouchEnd}
           className="flex-1 min-h-0 w-full flex flex-col justify-center overflow-hidden relative"
-          style={{ padding: `20px ${Math.max(16, marginPx)}px 16px` }}
+          style={{ padding: `18px ${Math.min(marginPx, Math.floor(winWidth * 0.22))}px 14px` }}
         >
-          <div ref={pageFrameRef} className="flex-1 min-h-0 w-full overflow-hidden relative mx-auto" style={{ maxWidth: isDouble ? '1240px' : '780px' }}>
+          <div
+            ref={pageFrameRef}
+            className="flex-1 min-h-0 w-full overflow-hidden relative mx-auto transition-[max-width] duration-150"
+            style={{ maxWidth: effectiveMaxWidth }}
+          >
             <div
               ref={pageContentRef}
               onLoadCapture={measurePaginated}
@@ -544,8 +723,11 @@ export function EbookReaderModal({
               <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
             </div>
           </div>
-          {/* Subtle Apple Books page footer */}
-          <div className="shrink-0 pt-2 flex items-center justify-between ef-mono text-[10.5px] opacity-55 max-w-[1240px] w-full mx-auto">
+          {/* Subtle page footer */}
+          <div
+            className="shrink-0 pt-2 flex items-center justify-between ef-mono text-[10.5px] opacity-55 w-full mx-auto"
+            style={{ maxWidth: effectiveMaxWidth }}
+          >
             <span className="truncate">{chapterTitle}</span>
             <span>
               PAGE {subPage + 1} / {subTotalPages} · 剩余 {Math.max(0, subTotalPages - subPage - 1)} 页
@@ -557,14 +739,18 @@ export function EbookReaderModal({
           ref={scrollerRef}
           onScroll={onScroll}
           onClick={e => handleStageTap(e.clientX)}
-          className={`flex-1 min-h-0 px-4 sm:px-8 py-6 sm:py-10 ${
+          className={`flex-1 min-h-0 py-6 sm:py-10 ${
             verticalMode ? 'overflow-x-auto overflow-y-hidden ef-ebook-vertical' : 'overflow-y-auto overflow-x-hidden'
           }`}
+          style={{
+            paddingLeft: verticalMode ? '24px' : `${Math.min(marginPx, Math.floor(winWidth * 0.22))}px`,
+            paddingRight: verticalMode ? '24px' : `${Math.min(marginPx, Math.floor(winWidth * 0.22))}px`,
+          }}
         >
           <div
-            className="mx-auto"
+            className="mx-auto transition-[max-width] duration-150"
             style={{
-              maxWidth: verticalMode ? 'none' : `${Math.max(540, 960 - marginPx * 2)}px`,
+              maxWidth: verticalMode ? 'none' : effectiveMaxWidth,
               height: verticalMode ? '100%' : 'auto',
               fontSize: `${fontSize}px`,
               lineHeight,
@@ -593,97 +779,75 @@ export function EbookReaderModal({
         </div>
       )}
 
-      {/* Bottom Progress & Navigation Bar */}
+      {/* Bottom Progress & Navigation Bar (Clean bottom-left, square industrial progress bar) */}
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
           className="shrink-0 px-3 sm:px-5 py-2 border-t flex flex-col gap-2 z-20"
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
-          {viewMode === 'paginated' && !verticalMode && subTotalPages > 1 ? (
+          {(isPaginatedBar || toc.length > 1) && (
             <div className="flex items-center gap-3">
-              <span className="ef-mono text-[11px] font-bold text-[#f3c704] min-w-[68px]">
-                P{subPage + 1} / {subTotalPages}
+              <span className="ef-mono text-[11px] font-extrabold text-[#f3c704] min-w-[74px] tabular-nums">
+                {isPaginatedBar ? `P${barCurrent + 1} / ${subTotalPages}` : `CH ${barCurrent + 1} / ${toc.length}`}
               </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(0, subTotalPages - 1)}
-                value={subPage}
-                onChange={e => setSubPage(Number(e.target.value))}
-                className="flex-1 accent-[#f3c704] cursor-pointer"
-              />
-              <span className="ef-mono text-[11px] opacity-70">{overallPct}%</span>
-            </div>
-          ) : toc.length > 1 ? (
-            <div className="flex items-center gap-3">
-              <span className="ef-mono text-[11px] font-bold text-[#f3c704] min-w-[78px]">
-                CH {chapterIdx + 1} / {toc.length}
-              </span>
-              <input
-                type="range"
-                min={0}
-                max={Math.max(0, toc.length - 1)}
-                value={chapterIdx}
-                onChange={e => {
-                  setChapterIdx(Number(e.target.value));
-                  setSubPage(0);
+              {/* Flat Square Endfield Progress Bar (Zero Round Dot!) */}
+              <div
+                ref={progBarRef}
+                role="slider"
+                tabIndex={0}
+                aria-label="阅读进度"
+                aria-valuemin={1}
+                aria-valuemax={barMax + 1}
+                aria-valuenow={barCurrent + 1}
+                onPointerDown={e => {
+                  e.currentTarget.setPointerCapture(e.pointerId);
+                  setScrubVal(calcBarIdx(e.clientX));
                 }}
-                className="flex-1 accent-[#f3c704] cursor-pointer"
-              />
-              <span className="ef-mono text-[11px] opacity-70">{overallPct}%</span>
-            </div>
-          ) : null}
-
-          <div className="flex flex-wrap items-center justify-between gap-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <OptionGroup<EbookViewMode>
-                value={viewMode}
-                onChange={setViewMode}
-                options={[
-                  { value: 'paginated', label: '分页翻阅' },
-                  { value: 'scroll', label: '连续滚动' },
-                ]}
-              />
-              {viewMode === 'paginated' && !verticalMode && (
-                <OptionGroup<EbookCols>
-                  value={colsMode}
-                  onChange={setColsMode}
-                  options={[
-                    { value: 'single', label: '单栏' },
-                    { value: 'double', label: '双栏' },
-                  ]}
-                />
-              )}
-              <Button
-                size="sm"
-                variant={verticalMode ? 'accent' : 'outline'}
-                onClick={() => setVerticalMode(v => !v)}
+                onPointerMove={e => {
+                  if (scrubVal === null) return;
+                  setScrubVal(calcBarIdx(e.clientX));
+                }}
+                onPointerUp={e => {
+                  if (scrubVal === null) return;
+                  const target = calcBarIdx(e.clientX);
+                  setScrubVal(null);
+                  commitBarIdx(target);
+                }}
+                onPointerCancel={() => setScrubVal(null)}
+                onLostPointerCapture={() => setScrubVal(null)}
+                className="flex-1 h-[10px] border cursor-pointer touch-none overflow-hidden"
+                style={{
+                  background: pal.isDark ? '#0e1014' : 'rgba(20,22,26,0.12)',
+                  borderColor: pal.border,
+                }}
               >
-                {verticalMode ? '竖排 ON' : '横排'}
-              </Button>
+                <div className="h-full bg-[#f3c704] pointer-events-none" style={{ width: `${barPct}%` }} />
+              </div>
+              <span className="ef-mono text-[11px] opacity-70 tabular-nums">{overallPct}%</span>
             </div>
-            <div className="flex items-center gap-2">
-              <Button size="sm" variant="outline" onClick={goPrev}>
-                ← 上一页/章
-              </Button>
-              <Button size="sm" variant="accent" onClick={goNext}>
-                下一页/章 →
-              </Button>
-            </div>
+          )}
+
+          <div className="flex items-center justify-end gap-2">
+            <Button size="sm" variant="outline" onClick={goPrev}>
+              ← 上一页/章
+            </Button>
+            <Button size="sm" variant="accent" onClick={goNext}>
+              下一页/章 →
+            </Button>
           </div>
         </div>
       )}
 
-      {/* Apple Books Typography & Appearance Floating Sheet */}
+      {/* Top-Right Settings Popover (ALL layout, column, vertical mode, theme, 6 fonts, line height, para gap, margin) */}
       {styleOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute top-[54px] right-3 sm:right-5 z-30 w-[330px] max-w-[92vw] border p-4 shadow-2xl flex flex-col gap-3"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="absolute top-[54px] right-3 sm:right-5 z-30 w-[350px] max-w-[92vw] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] p-4 shadow-2xl flex flex-col gap-3"
+          style={{ background: pal.barBg, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
-            <span className="ef-mono text-[11px] font-bold tracking-[0.08em]">APPEARANCE // 排版与主题</span>
+            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">SETTINGS // 排版与主题</span>
             <button
               type="button"
               onClick={() => setStyleOpen(false)}
@@ -694,20 +858,51 @@ export function EbookReaderModal({
             </button>
           </div>
 
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-bold">阅读模式</span>
+            <OptionGroup<EbookViewMode>
+              value={viewMode}
+              onChange={setViewMode}
+              options={[
+                { value: 'paginated', label: '分页翻阅' },
+                { value: 'scroll', label: '连续滚动' },
+              ]}
+            />
+          </div>
+
+          {viewMode === 'paginated' && !verticalMode && (
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-[12px] font-bold">分栏排布</span>
+              <OptionGroup<EbookCols>
+                value={colsMode}
+                onChange={setColsMode}
+                options={[
+                  { value: 'single', label: '单栏' },
+                  { value: 'double', label: '双栏' },
+                ]}
+              />
+            </div>
+          )}
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-bold">竖排模式</span>
+            <Switch checked={verticalMode} onCheckedChange={setVerticalMode} />
+          </div>
+
           <div className="flex flex-col gap-1.5">
-            <span className="ef-mono text-[10.5px] opacity-70">THEME // 纸张主题</span>
+            <span className="text-[11.5px] font-bold opacity-80">纸张背景主题</span>
             <div className="grid grid-cols-4 gap-1.5">
-              {(Object.keys(THEME_STYLE) as EbookTheme[]).map(t => (
+              {(Object.keys(THEME_STYLE) as PaperTheme[]).map(t => (
                 <button
                   key={t}
                   type="button"
-                  onClick={() => setEbookTheme(t)}
-                  className="py-2 text-[11.5px] font-bold border cursor-pointer"
+                  onClick={() => setPaperTheme(t)}
+                  className="py-1.5 text-[11.5px] font-bold border cursor-pointer"
                   style={{
                     background: THEME_STYLE[t].bg,
                     color: THEME_STYLE[t].fg,
-                    borderColor: ebookTheme === t ? '#f3c704' : THEME_STYLE[t].border,
-                    boxShadow: ebookTheme === t ? 'inset 0 0 0 1px #f3c704' : undefined,
+                    borderColor: paperTheme === t ? '#f3c704' : THEME_STYLE[t].border,
+                    boxShadow: paperTheme === t ? 'inset 0 0 0 1px #f3c704' : undefined,
                   }}
                 >
                   {THEME_STYLE[t].label}
@@ -717,52 +912,65 @@ export function EbookReaderModal({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <span className="ef-mono text-[10.5px] opacity-70">FONT // 字体族</span>
-            <OptionGroup<EbookFont>
-              value={fontFamily}
-              onChange={setFontFamily}
-              options={[
-                { value: 'sans', label: '无衬线黑体' },
-                { value: 'serif', label: '宋体明朝' },
-                { value: 'kai', label: '楷体' },
-              ]}
-            />
+            <span className="text-[11.5px] font-bold opacity-80">字体选择</span>
+            <OptionGroup<EbookFont> value={fontFamily} onChange={setFontFamily} options={FONT_OPTIONS} />
           </div>
 
-          <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
+          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
             <span>字号 ({fontSize}PX)</span>
             <div className="flex items-center gap-1.5">
               <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.max(13, n - 1))}>
                 A-
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.min(30, n + 1))}>
+              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.min(32, n + 1))}>
                 A+
               </Button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
+          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
             <span>行距 ({lineHeight.toFixed(2)})</span>
             <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="outline" onClick={() => setLineHeight(n => Math.max(1.35, Number((n - 0.1).toFixed(2))))}>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setLineHeight(n => Math.max(1.3, Number((n - 0.1).toFixed(2))))}
+              >
                 -
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setLineHeight(n => Math.min(2.5, Number((n + 0.1).toFixed(2))))}>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setLineHeight(n => Math.min(2.6, Number((n + 0.1).toFixed(2))))}
+              >
                 +
               </Button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
-            <span>页边距 ({marginPx}PX)</span>
+          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
+            <span>段距 ({paraGap.toFixed(2)}EM)</span>
             <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="outline" onClick={() => setMarginPx(n => Math.max(16, n - 12))}>
-                窄
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setParaGap(n => Math.max(0.2, Number((n - 0.15).toFixed(2))))}
+              >
+                -
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setMarginPx(n => Math.min(120, n + 12))}>
-                宽
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => setParaGap(n => Math.min(2.2, Number((n + 0.15).toFixed(2))))}
+              >
+                +
               </Button>
             </div>
+          </div>
+
+          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
+            <span>页边距</span>
+            <OptionGroup<number> value={marginPx} onChange={setMarginPx} options={MARGIN_OPTIONS} />
           </div>
 
           <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
@@ -772,7 +980,7 @@ export function EbookReaderModal({
         </div>
       )}
 
-      {/* Side Drawer: TOC / Bookmarks / In-Book Search */}
+      {/* Mutually Exclusive Side Drawer: TOC / Bookmarks / In-Book Search */}
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
@@ -780,7 +988,7 @@ export function EbookReaderModal({
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
           <div className="px-3.5 py-2.5 border-b flex items-center justify-between" style={{ borderColor: pal.border }}>
-            <span className="ef-mono text-[11px] font-bold tracking-[0.08em]">
+            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704] tracking-[0.06em]">
               {drawerTab === 'toc' ? 'TOC // 目录与分卷' : drawerTab === 'bookmarks' ? 'BOOKMARKS // 书签' : 'SEARCH // 全文检索'}
             </span>
             <button
@@ -796,7 +1004,7 @@ export function EbookReaderModal({
           {drawerTab === 'toc' && (
             <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
               {session.volumes && session.volumes.length > 1 && (
-                <div className="mb-2 pb-2 border-b" style={{ borderColor: pal.border }}>
+                <div className="shrink-0 mb-2 pb-2 border-b" style={{ borderColor: pal.border }}>
                   <div className="ef-mono text-[10px] font-bold opacity-65 px-2 py-1">
                     VOLUMES // 分卷切换 ({session.volumes.length})
                   </div>
@@ -812,7 +1020,7 @@ export function EbookReaderModal({
                             setChapterIdx(0);
                             setSubPage(0);
                           }}
-                          className={`w-full text-left px-2.5 py-1.5 text-[12px] font-bold border cursor-pointer truncate ${
+                          className={`shrink-0 min-h-[34px] w-full text-left px-2.5 py-1.5 text-[12px] font-bold border cursor-pointer truncate ${
                             isCurVol
                               ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
                               : 'bg-transparent border-transparent hover:border-[#f3c704]'
@@ -837,7 +1045,7 @@ export function EbookReaderModal({
                       setSubPage(0);
                       setDrawerTab(null);
                     }}
-                    className={`w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
+                    className={`shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
                       cur
                         ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
                         : 'bg-transparent border-transparent hover:border-[#f3c704]'
@@ -860,7 +1068,11 @@ export function EbookReaderModal({
                 <div className="py-8 text-center text-[12px] opacity-65">暂无书签，点击上方按钮收藏当前阅读位置。</div>
               ) : (
                 bookmarks.map(bm => (
-                  <div key={bm.id} className="p-2.5 border flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
+                  <div
+                    key={bm.id}
+                    className="shrink-0 p-2.5 border flex items-center justify-between gap-2"
+                    style={{ borderColor: pal.border }}
+                  >
                     <button
                       type="button"
                       onClick={() => {
@@ -885,7 +1097,7 @@ export function EbookReaderModal({
                         await api.deleteBookmark(session.bookId, bm.id);
                         setBookmarks(prev => prev.filter(x => x.id !== bm.id));
                       }}
-                      className="bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer"
+                      className="bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer shrink-0"
                     >
                       删除
                     </button>
@@ -925,7 +1137,7 @@ export function EbookReaderModal({
                     setSubPage(0);
                     setDrawerTab(null);
                   }}
-                  className="w-full text-left p-2.5 border bg-transparent cursor-pointer hover:border-[#f3c704]"
+                  className="shrink-0 w-full text-left p-2.5 border bg-transparent cursor-pointer hover:border-[#f3c704]"
                   style={{ borderColor: pal.border, color: pal.fg }}
                 >
                   <div className="ef-mono text-[10.5px] font-bold text-[#f3c704] truncate">
