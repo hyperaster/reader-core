@@ -196,6 +196,22 @@
   from { opacity: 0; transform: translateX(-26px); }
   to { opacity: 1; transform: translateX(0); }
 }
+@keyframes efPopIn {
+  from { opacity: 0; transform: translateY(-6px) scale(0.975); }
+  to { opacity: 1; transform: translateY(0) scale(1); }
+}
+@keyframes efDrawerIn {
+  from { opacity: 0; transform: translateX(100%); }
+  to { opacity: 1; transform: translateX(0); }
+}
+@keyframes efBarSlideDown {
+  from { opacity: 0; transform: translateY(-100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
+@keyframes efBarSlideUp {
+  from { opacity: 0; transform: translateY(100%); }
+  to { opacity: 1; transform: translateY(0); }
+}
 @keyframes efPulse {
   0%, 100% { opacity: 1; }
   50% { opacity: 0.35; }
@@ -208,6 +224,10 @@
 .ef-anim-toast { animation: efToastIn 0.18s ease-out; }
 .ef-anim-slide-right { animation: efSlideFromRight 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
 .ef-anim-slide-left { animation: efSlideFromLeft 0.22s cubic-bezier(0.22, 1, 0.36, 1); }
+.ef-anim-pop { animation: efPopIn 0.16s cubic-bezier(0.22, 1, 0.36, 1); }
+.ef-anim-drawer { animation: efDrawerIn 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
+.ef-anim-bar-top { animation: efBarSlideDown 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+.ef-anim-bar-bottom { animation: efBarSlideUp 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
 
 /* Background 40px Technical Grid */
 .ef-bg-grid {

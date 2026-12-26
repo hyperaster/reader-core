@@ -4,7 +4,7 @@ WORKDIR /src/frontend
 COPY frontend/package.json frontend/package-lock.json* ./
 RUN if [ -f package-lock.json ]; then npm ci --no-audit --no-fund; else npm install --no-audit --no-fund; fi
 COPY frontend/ ./
-RUN npm run build
+RUN node scripts/prepare-fonts.mjs && npm run build
 
 # Stage 2: Runtime Python backend + static SPA + archive/ebook engines
 FROM python:3.12-slim

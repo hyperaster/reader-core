@@ -7,7 +7,7 @@ import threading
 import zipfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import quote
+from urllib.parse import quote, unquote
 
 from lxml import etree, html as lxml_html
 from PIL import Image
@@ -184,8 +184,31 @@ def estimate_txt_pages(path: Path) -> int:
 def render_txt_chapter_html(chapter: dict[str, str]) -> str:
     title = html.escape(chapter.get("title") or "")
     lines = [ln.strip() for ln in (chapter.get("content") or "").split("\n") if ln.strip()]
-    paras = "".join(f"<p>{html.escape(ln)}</p>" for ln in lines)
-    return f"<article class='ef-ebook-article'><h1>{title}</h1>{paras}</article>"
+    paras = "".join(f"<p data-pidx='{i + 1}'>{html.escape(ln)}</p>" for i, ln in enumerate(lines))
+    return f"<article class='ef-ebook-article'><h1 data-pidx='0'>{title}</h1>{paras}</article>"
+
+
+_CONTENT_BLOCK_TAGS = {"p", "h1", "h2", "h3", "h4", "h5", "h6", "blockquote", "li"}
+
+
+def _local_tag(el: Any) -> str:
+    tag = getattr(el, "tag", "")
+    if not isinstance(tag, str):
+        return ""
+    return tag.rsplit("}", 1)[-1].lower()
+
+
+def _iter_content_blocks(root: Any) -> list[Any]:
+    blocks: list[Any] = []
+    for el in root.iter():
+        t = _local_tag(el)
+        if t in _CONTENT_BLOCK_TAGS:
+            blocks.append(el)
+        elif t == "div":
+            has_child_block = any(_local_tag(c) in _CONTENT_BLOCK_TAGS or _local_tag(c) in ("div", "figure", "table") for c in el)
+            if not has_child_block and " ".join(el.text_content().split()):
+                blocks.append(el)
+    return blocks
 
 
 def _resolve_epub_href(base_dir: str, href: str) -> str:
@@ -407,6 +430,12 @@ def _is_unsafe_uri(val: str) -> bool:
     return False
 
 
+def _parse_epub_xhtml(raw: bytes) -> Any:
+    text = raw.decode("utf-8", errors="replace")
+    cleaned = re.sub(r"^\s*<\?xml[^>]*\?>", "", text)
+    return lxml_html.fromstring(cleaned)
+
+
 def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_chapter_id: int = 0) -> dict[str, Any]:
     info = parse_epub(path)
     chapters = info.get("chapters") or []
@@ -420,11 +449,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
     with zipfile.ZipFile(path, "r") as zf:
         raw = zf.read(member)
 
-    try:
-        doc = lxml_html.fromstring(raw)
-    except Exception:
-        cleaned_str = re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8", errors="replace"))
-        doc = lxml_html.fromstring(cleaned_str)
+    doc = _parse_epub_xhtml(raw)
 
     # Strict allowlist-oriented sanitization
     for bad in doc.xpath(_UNSAFE_TAGS_XPATH):
@@ -440,23 +465,98 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
             elif (low in ("href", "src", "action") or low.endswith("href")) and _is_unsafe_uri(el.attrib[attr]):
                 del el.attrib[attr]
 
+    member_to_idx: dict[str, int] = {}
+    for i, c in enumerate(chapters):
+        m_path = c.get("member") or ""
+        if m_path:
+            member_to_idx[m_path] = i
+            member_to_idx[unquote(m_path)] = i
+
+    # Unwrap single-image SVG wrappers (common in EPUB illustrations) into clean crisp <img>
+    for svg in list(doc.xpath(".//*[local-name()='svg']")):
+        simgs = svg.xpath(".//*[local-name()='image']")
+        if len(simgs) == 1:
+            img_src = ""
+            for attr, val in list(simgs[0].attrib.items()):
+                if attr.lower().endswith("href") and str(val).strip():
+                    img_src = str(val).strip()
+                    break
+            if img_src and not _is_unsafe_uri(img_src):
+                if not img_src.startswith(("http://", "https://", "data:")):
+                    resolved = _resolve_epub_href(ch_dir, unquote(img_src))
+                    img_src = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}"
+                fig = etree.Element("figure")
+                fig.set("class", "ef-ebook-figure")
+                new_img = etree.SubElement(fig, "img")
+                new_img.set("src", img_src)
+                new_img.set("loading", "lazy")
+                new_img.set("decoding", "async")
+                parent = svg.getparent()
+                if parent is not None:
+                    parent.replace(svg, fig)
+                    continue
+        for simg in simgs:
+            for attr in list(simg.attrib.keys()):
+                if attr.lower().endswith("href"):
+                    src = str(simg.attrib[attr]).strip()
+                    if src and not src.startswith(("http://", "https://", "data:")):
+                        resolved = _resolve_epub_href(ch_dir, unquote(src))
+                        simg.attrib[attr] = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}"
+
     for img in doc.xpath(".//img[@src]"):
         src = str(img.get("src") or "").strip()
+        for dim_attr in ("width", "height"):
+            if dim_attr in img.attrib:
+                del img.attrib[dim_attr]
         if not src or src.startswith(("http://", "https://", "data:")):
+            img.set("loading", "lazy")
+            img.set("decoding", "async")
             continue
-        resolved = _resolve_epub_href(ch_dir, src)
+        resolved = _resolve_epub_href(ch_dir, unquote(src))
         img.set("src", f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}")
         img.set("loading", "lazy")
+        img.set("decoding", "async")
 
-    for simg in doc.xpath(".//*[local-name()='image']"):
-        for attr in list(simg.attrib.keys()):
-            if attr.endswith("href"):
-                src = str(simg.attrib[attr]).strip()
-                if src and not src.startswith(("http://", "https://", "data:")):
-                    resolved = _resolve_epub_href(ch_dir, src)
-                    simg.attrib[attr] = f"/api/reader/epub-asset/{book_id}/{quote(resolved, safe='/')}{qs_suffix}"
+    # Resolve internal EPUB hyperlinks (TOC / cross-chapter / footnotes) & style external links
+    for a in doc.xpath(".//a[@href]"):
+        raw_href = str(a.get("href") or "").strip()
+        if not raw_href:
+            continue
+        low_href = raw_href.lower()
+        if low_href.startswith(("http://", "https://")):
+            a.set("target", "_blank")
+            a.set("rel", "noopener noreferrer")
+            cur_cls = str(a.get("class") or "").strip()
+            a.set("class", f"{cur_cls} ef-ebook-link".strip())
+            continue
+        if low_href.startswith(("mailto:", "tel:")):
+            continue
+        rel_part, _, frag = raw_href.partition("#")
+        frag = unquote(frag).strip()
+        target_idx: int | None = None
+        if rel_part.strip():
+            resolved = _resolve_epub_href(ch_dir, unquote(rel_part.strip()))
+            target_idx = member_to_idx.get(resolved)
+            if target_idx is None:
+                target_idx = member_to_idx.get(unquote(resolved))
+        elif frag:
+            target_idx = chapter_index
+
+        if target_idx is not None:
+            a.set("href", "#epub-jump")
+            a.set("data-epub-chapter", str(target_idx))
+            if frag:
+                a.set("data-epub-anchor", frag)
+            cur_cls = str(a.get("class") or "").strip()
+            a.set("class", f"{cur_cls} ef-ebook-link".strip())
+        else:
+            del a.attrib["href"]
 
     body = doc.find("body")
+    target_root = body if body is not None else doc
+    for pidx, blk in enumerate(_iter_content_blocks(target_root)):
+        blk.set("data-pidx", str(pidx))
+
     inner_html = (
         "".join(etree.tostring(child, encoding="unicode", method="html") for child in body)
         if body is not None
@@ -464,7 +564,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
     )
     if not inner_html.strip():
         txt = " ".join(doc.text_content().split())
-        inner_html = f"<p>{html.escape(txt)}</p>"
+        inner_html = f"<p data-pidx='0'>{html.escape(txt)}</p>"
     return {
         "index": chapter_index,
         "total": len(chapters),
@@ -473,7 +573,7 @@ def render_epub_chapter(path: Path, book_id: int, chapter_index: int, volume_cha
     }
 
 
-def search_ebook_text(path: Path, fmt: str, query: str, max_hits: int = 40) -> list[dict[str, Any]]:
+def search_ebook_text(path: Path, fmt: str, query: str, max_hits: int = 60) -> list[dict[str, Any]]:
     q = (query or "").strip()
     if not q or len(q) < 1:
         return []
@@ -483,19 +583,30 @@ def search_ebook_text(path: Path, fmt: str, query: str, max_hits: int = 40) -> l
     if fmt == "txt":
         chs = parse_txt_chapters(path)
         for idx, c in enumerate(chs):
-            text = c.get("content") or ""
-            low = text.lower()
-            pos = 0
-            while len(hits) < max_hits:
-                f = low.find(q_low, pos)
+            ch_hits = 0
+            title_txt = (c.get("title") or "").strip()
+            lines = [ln.strip() for ln in (c.get("content") or "").split("\n") if ln.strip()]
+            blocks = [title_txt, *lines]
+            for pidx, btxt in enumerate(blocks):
+                if not btxt:
+                    continue
+                f = btxt.lower().find(q_low)
                 if f < 0:
+                    continue
+                start = max(0, f - 28)
+                end = min(len(btxt), f + len(q) + 48)
+                snippet = re.sub(r"\s+", " ", btxt[start:end]).strip()
+                hits.append(
+                    {
+                        "chapter_index": idx,
+                        "chapter_title": c["title"],
+                        "paragraph_index": pidx,
+                        "snippet": snippet,
+                    }
+                )
+                ch_hits += 1
+                if len(hits) >= max_hits or ch_hits >= 6:
                     break
-                start = max(0, f - 36)
-                end = min(len(text), f + len(q) + 56)
-                snippet = re.sub(r"\s+", " ", text[start:end]).strip()
-                hits.append({"chapter_index": idx, "chapter_title": c["title"], "snippet": snippet})
-                pos = f + len(q)
-                break  # 1 representative hit per chapter first, or continue if short
             if len(hits) >= max_hits:
                 break
         return hits
@@ -509,25 +620,37 @@ def search_ebook_text(path: Path, fmt: str, query: str, max_hits: int = 40) -> l
                     break
                 try:
                     raw = zf.read(c["member"])
-                    try:
-                        doc = lxml_html.fromstring(raw)
-                    except Exception:
-                        doc = lxml_html.fromstring(re.sub(r"^\s*<\?xml[^>]*\?>", "", raw.decode("utf-8", errors="replace")))
-                    text = re.sub(r"\s+", " ", doc.text_content()).strip()
+                    doc = _parse_epub_xhtml(raw)
+                    for bad in doc.xpath(_UNSAFE_TAGS_XPATH):
+                        parent = bad.getparent()
+                        if parent is not None:
+                            parent.remove(bad)
+                    target_root = doc.find("body")
+                    if target_root is None:
+                        target_root = doc
                 except Exception:
                     continue
-                low = text.lower()
-                f = low.find(q_low)
-                if f >= 0:
-                    start = max(0, f - 36)
-                    end = min(len(text), f + len(q) + 56)
+                ch_hits = 0
+                for pidx, blk in enumerate(_iter_content_blocks(target_root)):
+                    btxt = re.sub(r"\s+", " ", blk.text_content()).strip()
+                    if not btxt:
+                        continue
+                    f = btxt.lower().find(q_low)
+                    if f < 0:
+                        continue
+                    start = max(0, f - 28)
+                    end = min(len(btxt), f + len(q) + 48)
                     hits.append(
                         {
                             "chapter_index": idx,
                             "chapter_title": c["title"],
-                            "snippet": text[start:end].strip(),
+                            "paragraph_index": pidx,
+                            "snippet": btxt[start:end].strip(),
                         }
                     )
+                    ch_hits += 1
+                    if len(hits) >= max_hits or ch_hits >= 6:
+                        break
         return hits
     return []
 

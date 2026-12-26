@@ -6,10 +6,9 @@ import {
   type BookItem,
   type ChapterItem,
   type ReaderSession,
-  type ScrapeCandidate,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { Button, Dropdown, Field, OptionGroup, useToast } from '../endfield';
+import { Button, Dropdown, Field, useToast } from '../endfield';
 
 interface BookDetailPageProps {
   bookId: number | null;
@@ -21,8 +20,8 @@ interface BookDetailPageProps {
   onBookLoaded?: (title: string) => void;
 }
 
-const READ_STATUS_OPTIONS: { value: 'unread' | 'reading' | 'completed'; label: string }[] = [
-  { value: 'unread', label: '未读' },
+const READ_STATUS_OPTIONS = [
+  { value: 'unread', label: '状态：未读' },
   { value: 'reading', label: '在读' },
   { value: 'completed', label: '已读完' },
 ];
@@ -42,7 +41,7 @@ export function BookDetailPage({
   const [loading, setLoading] = useState(false);
   const [book, setBook] = useState<BookItem | null>(null);
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
-  const [mode, setMode] = useState<'view' | 'edit' | 'scrape'>('view');
+  const [editing, setEditing] = useState(false);
   const [compact, setCompact] = useState(false);
   const [coverErr, setCoverErr] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
@@ -60,15 +59,11 @@ export function BookDetailPage({
   const [editDesc, setEditDesc] = useState('');
   const [saving, setSaving] = useState(false);
 
-  // Online scrape matcher
-  const [scrapeQ, setScrapeQ] = useState('');
-  const [scraping, setScraping] = useState(false);
-  const [candidates, setCandidates] = useState<ScrapeCandidate[]>([]);
-  const [applyingIdx, setApplyingIdx] = useState<number | null>(null);
-
   const scrollRef = useRef<HTMLDivElement>(null);
   const compactRef = useRef(false);
   const compactLockRef = useRef(0);
+  const compactRafRef = useRef(0);
+  const lastScrollTopRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -95,7 +90,6 @@ export function BookDetailPage({
         setEditTags((res.book.tags || []).join(', '));
         setEditRating(res.book.rating_age || 'all');
         setEditDesc(res.book.description || '');
-        setScrapeQ(res.book.title);
         onBookLoaded?.(res.book.title);
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e));
@@ -109,9 +103,9 @@ export function BookDetailPage({
 
   useEffect(() => {
     if (bookId) {
-      setMode('view');
-      setCandidates([]);
+      setEditing(false);
       setCompactState(false);
+      lastScrollTopRef.current = 0;
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
       void load(bookId);
     } else {
@@ -120,35 +114,41 @@ export function BookDetailPage({
     }
   }, [bookId, load, setCompactState]);
 
-  // Escape key closes inline editor/scraper first, or returns to library
+  // Escape key closes inline editor first, or returns to library
   useEffect(() => {
     if (!bookId || hasOverlayAbove) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (mode !== 'view') setMode('view');
+      if (editing) setEditing(false);
       else onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [bookId, hasOverlayAbove, mode]);
+  }, [bookId, hasOverlayAbove, editing]);
 
   const handleBodyScroll = () => {
-    const el = scrollRef.current;
-    if (!el || window.innerWidth > 900 || mode !== 'view') {
-      if (compactRef.current) setCompactState(false);
-      return;
-    }
-    const now = Date.now();
-    if (now < compactLockRef.current) return;
-    const y = el.scrollTop;
-    const hasOverflow = el.scrollHeight - el.clientHeight > 72;
-    if (y > 32 && hasOverflow && !compactRef.current) {
-      setCompactState(true);
-      compactLockRef.current = now + 320;
-    } else if (y <= 2 && compactRef.current) {
-      setCompactState(false);
-      compactLockRef.current = now + 320;
-    }
+    if (compactRafRef.current) return;
+    compactRafRef.current = requestAnimationFrame(() => {
+      compactRafRef.current = 0;
+      const el = scrollRef.current;
+      if (!el || window.innerWidth > 900 || editing) {
+        if (compactRef.current) setCompactState(false);
+        return;
+      }
+      const y = el.scrollTop;
+      const prevY = lastScrollTopRef.current;
+      lastScrollTopRef.current = y;
+      const now = Date.now();
+      if (now < compactLockRef.current) return;
+      const hasOverflow = el.scrollHeight - el.clientHeight > 72;
+      if (y > 32 && hasOverflow && !compactRef.current) {
+        setCompactState(true);
+        compactLockRef.current = now + 360;
+      } else if (y <= 2 && compactRef.current && y < prevY) {
+        setCompactState(false);
+        compactLockRef.current = now + 360;
+      }
+    });
   };
 
   const startReading = (chapterIdx = 0, pageIdx = 0) => {
@@ -220,7 +220,8 @@ export function BookDetailPage({
     }
   };
 
-  const handleStatusChange = async (nextStatus: 'unread' | 'reading' | 'completed') => {
+  const handleStatusChange = async (val: string) => {
+    const nextStatus = (val === 'reading' || val === 'completed' ? val : 'unread') as 'unread' | 'reading' | 'completed';
     if (!book || updatingStatus) return;
     const curStatus: 'unread' | 'reading' | 'completed' =
       book.progress?.status === 'completed'
@@ -283,63 +284,13 @@ export function BookDetailPage({
         description: editDesc,
       });
       toast('元数据已保存并锁定手动覆写');
-      setMode('view');
+      setEditing(false);
       await load(book.id);
       onChanged();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
-    }
-  };
-
-  const runAutoScrape = async () => {
-    if (!book) return;
-    setScraping(true);
-    try {
-      const res = await api.scrapeBook(book.id);
-      toast(`已从 ${res.source || '在线源'} 补全元数据`);
-      setMode('view');
-      await load(book.id);
-      onChanged();
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
-      setMode('scrape');
-      void runSearchCandidates(book.title);
-    } finally {
-      setScraping(false);
-    }
-  };
-
-  const runSearchCandidates = async (keyword?: string) => {
-    if (!book) return;
-    const kw = (keyword ?? scrapeQ).trim();
-    if (!kw) return;
-    setScraping(true);
-    try {
-      const res = await api.searchScrapeCandidates(book.id, kw);
-      setCandidates(res.items);
-      if (res.items.length === 0) toast('未检索到匹配条目，请尝试精简关键词');
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
-    } finally {
-      setScraping(false);
-    }
-  };
-
-  const applyCandidate = async (cand: ScrapeCandidate, idx: number) => {
-    if (!book) return;
-    setApplyingIdx(idx);
-    try {
-      await api.applyScrapeCandidate(book.id, { ...cand, overwrite_title: false });
-      toast(`已应用 ${cand.source} 元数据`);
-      setMode('view');
-      await load(book.id);
-      onChanged();
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
-    } finally {
-      setApplyingIdx(null);
     }
   };
 
@@ -359,7 +310,7 @@ export function BookDetailPage({
       aria-modal="true"
       className="ef-anim-page fixed inset-0 z-[150] w-screen h-[100dvh] bg-[var(--bg)] flex flex-col overflow-hidden"
     >
-      {/* Tactical Single-Line Topbar (modeled after VOICE HUB WorkDetailPage) */}
+      {/* Tactical Single-Line Topbar (aligned with VOICE HUB WorkDetailPage) */}
       <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 sm:px-4 sm:py-2.5 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] border-t-[3px] border-t-[#f3c704] flex-nowrap">
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden flex-nowrap">
           <Button
@@ -396,35 +347,22 @@ export function BookDetailPage({
 
         <div className="flex items-center gap-1.5 shrink-0 flex-nowrap">
           {isAdmin && book && (
-            <>
-              <Button
-                variant="topbar"
-                disabled={scraping}
-                onClick={() => {
-                  setCompactState(false);
-                  setMode(m => (m === 'scrape' ? 'view' : 'scrape'));
-                }}
-                className="!px-2 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
-              >
-                {scraping ? '刮削中...' : '↻ 在线刮削'}
-              </Button>
-              <Button
-                variant="topbar"
-                onClick={() => {
-                  setCompactState(false);
-                  setMode(m => (m === 'edit' ? 'view' : 'edit'));
-                }}
-                className="!px-2 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
-              >
-                {mode === 'edit' ? '关闭编辑' : '✎ 编辑元数据'}
-              </Button>
-            </>
+            <Button
+              variant="topbar"
+              onClick={() => {
+                setCompactState(false);
+                setEditing(v => !v);
+              }}
+              className="!px-2 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
+            >
+              {editing ? '关闭编辑' : '✎ 编辑元数据'}
+            </Button>
           )}
         </div>
       </div>
 
-      {/* Fixed Hero Header + Inline Editor / Scraper */}
-      <div className={`mg-detail-fixed-head ${mode !== 'view' ? 'editing' : ''} ${compact ? 'compact' : ''}`}>
+      {/* Fixed Hero Header + Inline Editor */}
+      <div className={`mg-detail-fixed-head ${editing ? 'editing' : ''} ${compact ? 'compact' : ''}`}>
         <div
           className="mg-detail-hero"
           onClick={e => {
@@ -434,7 +372,7 @@ export function BookDetailPage({
               !(e.target as HTMLElement).closest('button, a')
             ) {
               setCompactState(false);
-              compactLockRef.current = Date.now() + 320;
+              compactLockRef.current = Date.now() + 360;
             }
           }}
         >
@@ -536,16 +474,16 @@ export function BookDetailPage({
                       </div>
                     )}
 
-                    <p className="m-0 text-[12.5px] text-[var(--text-2)] leading-relaxed whitespace-pre-wrap max-h-[110px] overflow-y-auto pr-1">
-                      {book.description || '暂无简介信息，管理员可点击右上角「在线刮削」或「编辑元数据」补全。'}
+                    <p className="m-0 text-[12.5px] text-[var(--text-2)] leading-relaxed whitespace-pre-wrap max-h-[96px] overflow-y-auto pr-1">
+                      {book.description || '暂无简介信息，管理员可点击右上角「编辑元数据」手动补全。'}
                     </p>
                   </div>
                 </div>
 
-                {/* Primary Actions + Reading Status Selector */}
+                {/* Primary Actions + Status Dropdown (bottom-aligned flush with cover bottom edge) */}
                 <div className="mg-detail-ops-wrap">
                   <div className="mg-detail-ops-inner">
-                    <div className="flex flex-wrap items-center gap-2 pt-1">
+                    <div className="flex flex-wrap items-center gap-1.5 md:gap-2">
                       <Button variant="accent" size="sm" onClick={resumeReading}>
                         {book.progress ? '▶ 继续阅读' : '▶ 开始阅读'}
                       </Button>
@@ -556,15 +494,12 @@ export function BookDetailPage({
                       >
                         {book.in_shelf ? '★ 已在书架' : '+ 加入书架'}
                       </Button>
-                      <div className="flex items-center gap-1.5 ml-0 sm:ml-2">
-                        <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">状态</span>
-                        <OptionGroup<'unread' | 'reading' | 'completed'>
-                          size="sm"
-                          value={curReadStatus}
-                          onChange={v => void handleStatusChange(v)}
-                          options={READ_STATUS_OPTIONS}
-                        />
-                      </div>
+                      <Dropdown
+                        size="sm"
+                        options={READ_STATUS_OPTIONS}
+                        value={curReadStatus}
+                        onChange={v => void handleStatusChange(v)}
+                      />
                     </div>
                   </div>
                 </div>
@@ -574,7 +509,7 @@ export function BookDetailPage({
         </div>
 
         {/* Inline Admin Metadata Editor */}
-        {mode === 'edit' && book && (
+        {editing && book && (
           <form
             onSubmit={saveMeta}
             className="ef-anim-page mt-3 bg-[var(--surface-2)] border border-[var(--border-strong)] p-3.5 flex flex-col gap-3 max-h-[55dvh] md:max-h-none overflow-y-auto overscroll-contain"
@@ -626,7 +561,7 @@ export function BookDetailPage({
               />
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
-              <Button variant="outline" size="sm" onClick={() => setMode('view')}>
+              <Button variant="outline" size="sm" onClick={() => setEditing(false)}>
                 取消
               </Button>
               <Button type="submit" variant="accent" size="sm" disabled={saving}>
@@ -635,94 +570,20 @@ export function BookDetailPage({
             </div>
           </form>
         )}
-
-        {/* Inline Online Scrape Matcher */}
-        {mode === 'scrape' && book && (
-          <div className="ef-anim-page mt-3 bg-[var(--surface-2)] border border-[var(--border-strong)] p-3.5 flex flex-col gap-3">
-            <div className="flex flex-wrap items-center gap-2">
-              <form
-                onSubmit={e => {
-                  e.preventDefault();
-                  void runSearchCandidates();
-                }}
-                className="flex flex-1 min-w-[220px] gap-2"
-              >
-                <input
-                  type="text"
-                  value={scrapeQ}
-                  onChange={e => setScrapeQ(e.target.value)}
-                  placeholder="输入书名、编号或 ISBN 检索..."
-                  className="flex-1 min-w-0 px-3 py-1.5 border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
-                />
-                <Button type="submit" size="sm" variant="outline" disabled={scraping}>
-                  {scraping ? '检索中...' : '手动检索'}
-                </Button>
-              </form>
-              <Button size="sm" variant="accent" disabled={scraping} onClick={() => void runAutoScrape()}>
-                ▶ 智能自动匹配
-              </Button>
-              <Button size="sm" variant="outline" onClick={() => setMode('view')}>
-                收起
-              </Button>
-            </div>
-            <div className="ef-mono text-[10.5px] text-[var(--text-3)]">
-              SOURCES // 豆瓣读书 · BANGUMI · DLSITE · OPENBD · ANILIST · OPEN LIBRARY
-            </div>
-            {candidates.length > 0 && (
-              <div className="flex flex-col gap-2 max-h-[260px] overflow-y-auto pr-1">
-                {candidates.map((c, idx) => (
-                  <div
-                    key={`${c.source}-${c.provider_id}-${idx}`}
-                    className="p-2.5 bg-[var(--surface)] border border-[var(--border-strong)] flex items-start justify-between gap-3"
-                  >
-                    <div className="min-w-0 flex-1 flex flex-col gap-1">
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <span className="ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[var(--accent-ui)] text-[var(--accent-ui-ink)]">
-                          {c.source.toUpperCase()}
-                        </span>
-                        <span className="text-[13px] font-extrabold text-[var(--text)]">{c.title}</span>
-                        {c.rating_age && (
-                          <span className="ef-mono text-[10px] font-bold px-1.5 py-0.5 border border-[var(--border-strong)] text-[var(--text-2)]">
-                            {c.rating_age === 'r18' ? 'R-18' : c.rating_age === 'r15' ? 'R-15' : '全年龄'}
-                          </span>
-                        )}
-                        {c.publish_date && (
-                          <span className="ef-mono text-[11px] text-[var(--text-3)]">{c.publish_date}</span>
-                        )}
-                      </div>
-                      {c.author && <div className="text-[12px] text-[var(--text-2)]">作者：{c.author}</div>}
-                      {c.description && (
-                        <div className="text-[12px] text-[var(--text-3)] line-clamp-2">{c.description}</div>
-                      )}
-                    </div>
-                    <Button
-                      size="sm"
-                      variant="accent"
-                      disabled={applyingIdx !== null}
-                      onClick={() => void applyCandidate(c, idx)}
-                    >
-                      {applyingIdx === idx ? '应用中...' : '应用'}
-                    </Button>
-                  </div>
-                ))}
-              </div>
-            )}
-          </div>
-        )}
       </div>
 
-      {/* Independent Scrollable Chapters / Volumes Body */}
+      {/* Independent Scrollable Chapters / Volumes Body (flush-left single-column list matching VOICE HUB TracksTab) */}
       <div
         ref={scrollRef}
         onScroll={handleBodyScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 pt-3 pb-16 sm:px-5 sm:pt-4"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 pt-3 pb-16 sm:px-[22px] sm:pt-4"
       >
         {loading && !book ? (
           <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
             正在加载书籍档案...
           </div>
         ) : book ? (
-          <div className="max-w-[1440px] mx-auto flex flex-col gap-3">
+          <div className="ef-anim-page w-full flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--border)] pb-2">
               <span className="ef-mono text-[11.5px] font-extrabold tracking-[0.08em] text-[var(--text-2)]">
                 CHAPTERS // 目录与分卷 ({chapters.length})
@@ -740,7 +601,7 @@ export function BookDetailPage({
                 未检测到可阅读章节。
               </div>
             ) : (
-              <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-2">
+              <div className="flex flex-col gap-1.5">
                 {chapters.map((ch, idx) => {
                   const isLast =
                     book.progress &&
@@ -749,30 +610,41 @@ export function BookDetailPage({
                         !book.is_multi_volume &&
                         book.progress.chapter_index === idx));
                   return (
-                    <button
+                    <div
                       key={ch.id}
-                      type="button"
+                      role="button"
+                      tabIndex={0}
                       onClick={() => startReading(idx, isLast ? book.progress?.page_index || 0 : 0)}
-                      className={`ef-pressable flex items-center justify-between gap-2.5 px-3.5 py-2.5 border text-left cursor-pointer transition-colors ${
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
+                        }
+                      }}
+                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 border cursor-pointer min-w-0 transition-colors ${
                         isLast
-                          ? 'bg-[var(--accent-dim)] border-[var(--accent-ui)] text-[var(--text)]'
-                          : 'bg-[var(--surface)] border-[var(--border)] text-[var(--text)] hover:border-[var(--accent-ui)] hover:bg-[var(--surface-2)]'
+                          ? 'border-[var(--accent-ui)] border-l-[3px] bg-[var(--accent-dim)]'
+                          : 'bg-[var(--surface)] border-[var(--border)] hover:border-[var(--accent-ui)] hover:bg-[var(--surface-2)]'
                       }`}
                     >
-                      <span className="text-[13px] font-bold truncate">
-                        <span className="ef-mono text-[11px] text-[var(--text-3)] mr-2">
-                          {String(idx + 1).padStart(2, '0')}
-                        </span>
+                      <span className="ef-mono text-[11.5px] text-[var(--text-3)] w-6 shrink-0">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      <span className="flex-1 min-w-0 text-[13px] font-semibold text-[var(--text)] break-words">
                         {ch.title}
                       </span>
-                      <span className="ef-mono text-[11px] text-[var(--text-3)] shrink-0 tabular-nums">
-                        {ch.format === 'epub' || ch.format === 'txt'
-                          ? ch.page_count > 1
-                            ? `${ch.page_count}P`
-                            : ch.format.toUpperCase()
-                          : `${ch.page_count}P${ch.is_solid ? ' · SOLID' : ''}`}
+                      {ch.is_solid && (
+                        <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--warn-bg)] text-[var(--warn)] border border-[var(--warn)] shrink-0">
+                          SOLID
+                        </span>
+                      )}
+                      <span className="ef-mono text-[11px] text-[var(--text-2)] whitespace-nowrap shrink-0 tabular-nums">
+                        {ch.format.toUpperCase()}
+                        {ch.page_count > 1 || (ch.format !== 'epub' && ch.format !== 'txt')
+                          ? ` · ${ch.page_count}P`
+                          : ''}
                       </span>
-                    </button>
+                    </div>
                   );
                 })}
               </div>

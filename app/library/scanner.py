@@ -1402,7 +1402,6 @@ def resolve_library_roots(settings: dict[str, Any]) -> list[dict[str, str]]:
                 continue
             out.append(
                 {
-                    "name": str(item.get("name") or Path(p).name or "默认书库").strip(),
                     "path": p,
                     "kind_hint": str(item.get("kind_hint") or "auto").strip().lower(),
                     "structure": str(item.get("structure") or "auto").strip().lower(),
@@ -1410,7 +1409,7 @@ def resolve_library_roots(settings: dict[str, Any]) -> list[dict[str, str]]:
             )
     if not out:
         fallback = str(settings.get("library_root") or config.LIBRARY_DIR).strip()
-        out.append({"name": "", "path": fallback, "kind_hint": "auto", "structure": "auto"})
+        out.append({"path": fallback, "kind_hint": "auto", "structure": "auto"})
     return out
 
 
@@ -1451,7 +1450,7 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 force,
                 seen,
                 stats,
-                library_name=rcfg["name"],
+                library_name=lib_root.name,
                 kind_hint=rcfg["kind_hint"],
                 structure=rcfg["structure"],
             )

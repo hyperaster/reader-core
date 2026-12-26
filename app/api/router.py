@@ -349,7 +349,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     elif k == "transcode_format":
                         val = val if val in ("webp", "avif", "jpeg") else "webp"
                     elif k == "transcode_quality":
-                        val = val if val in ("low", "standard", "high", "lossless") else "standard"
+                        val = val if val in ("standard", "high", "lossless") else "standard"
                     filtered[k] = val
             prefs = auth.update_user_prefs(uid, filtered)
             merged = _merge_user_settings(db.get_settings(), prefs, is_admin)
@@ -788,8 +788,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     """
                     INSERT INTO user_bookmarks (
                         user_id, book_id, chapter_id, chapter_index, chapter_title,
-                        page_index, scroll_pct, label, created_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        page_index, paragraph_index, scroll_pct, label, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         uid,
@@ -798,6 +798,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         int(data.get("chapter_index") or 0),
                         str(data.get("chapter_title") or "")[:120],
                         max(0, int(data.get("page_index") or 0)),
+                        int(data["paragraph_index"]) if data.get("paragraph_index") is not None else -1,
                         max(0.0, min(100.0, float(data.get("scroll_pct") or 0.0))),
                         str(data.get("label") or "")[:120],
                         now,
@@ -940,7 +941,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
             q = _q1(qs, "q").strip()
             bpath, fmt, _, _ = _resolve_ebook_target(book_id, vol_ch_id)
-            hits = ebook_engine.search_ebook_text(bpath, fmt, q, max_hits=40)
+            hits = ebook_engine.search_ebook_text(bpath, fmt, q, max_hits=60)
             return json_resp({"ok": True, "hits": hits})
 
         m = re.fullmatch(r"/api/reader/epub-asset/(\d+)/(.+)", path)
@@ -1068,6 +1069,9 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if m and method == "DELETE":
             sid = int(m.group(1))
+            default_sid = db.ensure_default_shelf(uid)
+            if sid == default_sid:
+                return err_resp("默认书架不可删除", 400)
             with db.write_tx() as conn:
                 cnt = conn.execute("SELECT COUNT(1) AS c FROM shelves WHERE user_id = ?", (uid,)).fetchone()["c"]
                 if cnt <= 1:
@@ -1252,40 +1256,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "GET" and path == "/api/admin/scrape/status":
             return json_resp({"ok": True, **meta_scraper.get_scrape_status()})
 
-        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape", path)
-        if m and method == "POST":
-            book_id = int(m.group(1))
-            brow = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
-            if not brow:
-                return err_resp("图书不存在", 404)
-            meta = meta_scraper.scrape_single_book_meta(dict(brow))
-            if not meta:
-                return json_resp({"ok": False, "error": "未匹配到可靠的在线元数据，可点击「手动检索匹配」尝试自定义关键词"}, status=404)
-            updated = meta_scraper.apply_scraped_to_book(book_id, meta, overwrite_title=False)
-            return json_resp({"ok": True, "book": _format_book_row(updated), "source": meta.get("source", "")})
-
-        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape/search", path)
-        if m and method == "GET":
-            book_id = int(m.group(1))
-            brow = db.get_conn().execute("SELECT title, lang FROM books WHERE id = ?", (book_id,)).fetchone()
-            if not brow:
-                return err_resp("图书不存在", 404)
-            q = _q1(qs, "q").strip() or str(brow["title"])
-            cands = meta_scraper.search_manual_candidates(q, lang_hint=str(brow["lang"] or ""))
-            return json_resp({"ok": True, "items": cands})
-
-        m = re.fullmatch(r"/api/admin/books/(\d+)/scrape/apply", path)
-        if m and method == "POST":
-            book_id = int(m.group(1))
-            data = _parse_json(body)
-            enriched = meta_scraper.enrich_candidate_detail(data)
-            updated = meta_scraper.apply_scraped_to_book(
-                book_id,
-                enriched,
-                overwrite_title=bool(data.get("overwrite_title", False)),
-            )
-            return json_resp({"ok": True, "book": _format_book_row(updated)})
-
         m = re.fullmatch(r"/api/admin/books/(\d+)", path)
         if m and method == "PUT":
             book_id = int(m.group(1))
@@ -1350,6 +1320,24 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     data["page_size"] = 30
             if "browse_layout" in data and data["browse_layout"] not in ("pagination", "waterfall"):
                 data["browse_layout"] = "pagination"
+            if "transcode_quality" in data and data["transcode_quality"] not in ("standard", "high", "lossless"):
+                data["transcode_quality"] = "standard"
+            if "library_roots" in data and isinstance(data["library_roots"], list):
+                cleaned_roots = []
+                for item in data["library_roots"]:
+                    if not isinstance(item, dict):
+                        continue
+                    p = str(item.get("path") or "").strip()
+                    if not p:
+                        continue
+                    cleaned_roots.append(
+                        {
+                            "path": p,
+                            "kind_hint": str(item.get("kind_hint") or "auto").strip().lower(),
+                            "structure": str(item.get("structure") or "auto").strip().lower(),
+                        }
+                    )
+                data["library_roots"] = cleaned_roots
             updated = db.update_settings(data)
             merged = _merge_user_settings(updated, user.get("prefs") or {}, True)
             return json_resp({"ok": True, "settings": merged})

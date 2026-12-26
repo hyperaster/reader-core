@@ -8,10 +8,10 @@ import {
   type ReaderSession,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { Button, CloseRedButton, OptionGroup, Switch, useToast } from '../endfield';
+import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
 
 type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
-type EbookFont = 'sans' | 'serif' | 'kai' | 'round' | 'mono' | 'system';
+type EbookFont = 'syht' | 'syst' | 'lxgw' | 'zqfs' | 'hcqy';
 type EbookCols = 'single' | 'double';
 
 interface EbookReaderModalProps {
@@ -20,6 +20,13 @@ interface EbookReaderModalProps {
   onSettingsUpdated?: (next: Partial<AppSettings>) => void;
   onClose: () => void;
   onProgressSaved?: () => void;
+}
+
+interface PendingJump {
+  paragraphIndex?: number;
+  anchorId?: string;
+  scrollPct?: number;
+  flash?: boolean;
 }
 
 const THEME_STYLE: Record<
@@ -32,30 +39,47 @@ const THEME_STYLE: Record<
   dark: { bg: '#14161a', fg: '#d8dce5', barBg: '#1b1e25', border: 'rgba(255,255,255,0.15)', label: '暗夜黑', isDark: true },
 };
 
-const FONT_STACK: Record<EbookFont, string> = {
-  sans: '"PingFang SC", "Noto Sans SC", "HarmonyOS Sans SC", "Hiragino Sans GB", sans-serif',
-  serif: '"Songti SC", "Noto Serif CJK SC", "STSong", "SimSun", Georgia, serif',
-  kai: '"Kaiti SC", "STKaiti", "KaiTi", "FangSong", serif',
-  round: '"Microsoft YaHei UI", "Microsoft YaHei", "Hiragino Maru Gothic ProN", "Yuanti SC", sans-serif',
-  mono: '"Cascadia Code", "JetBrains Mono", Consolas, "Noto Sans Mono CJK SC", monospace',
-  system: 'system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif',
+const FONT_META: Record<EbookFont, { label: string; family: string; cssHref: string }> = {
+  syht: { label: '思源黑体', family: "'EF-SYHT', sans-serif", cssHref: '/fonts/syht/font.css' },
+  syst: { label: '思源宋体', family: "'EF-SYST', serif", cssHref: '/fonts/syst/font.css' },
+  lxgw: { label: '霞鹜文楷', family: "'EF-LXGW', serif", cssHref: '/fonts/lxgw/font.css' },
+  zqfs: { label: '朱雀仿宋', family: "'EF-ZQFS', serif", cssHref: '/fonts/zqfs/font.css' },
+  hcqy: { label: '寒蝉全圆', family: "'EF-HCQY', sans-serif", cssHref: '/fonts/hcqy/font.css' },
 };
 
 const FONT_OPTIONS: { value: EbookFont; label: string }[] = [
-  { value: 'sans', label: '无衬线黑体' },
-  { value: 'serif', label: '宋体明朝' },
-  { value: 'kai', label: '楷体' },
-  { value: 'round', label: '圆体/雅黑' },
-  { value: 'mono', label: '等宽终端体' },
-  { value: 'system', label: '系统默认' },
+  { value: 'syht', label: FONT_META.syht.label },
+  { value: 'syst', label: FONT_META.syst.label },
+  { value: 'lxgw', label: FONT_META.lxgw.label },
+  { value: 'zqfs', label: FONT_META.zqfs.label },
+  { value: 'hcqy', label: FONT_META.hcqy.label },
 ];
 
 const MARGIN_OPTIONS: { value: number; label: string }[] = [
   { value: 16, label: '窄' },
-  { value: 52, label: '适中' },
+  { value: 52, label: '中' },
   { value: 100, label: '宽' },
-  { value: 152, label: '超宽' },
 ];
+
+const FONT_SIZE_MIN = 15;
+const FONT_SIZE_MAX = 30;
+const LINE_HEIGHT_MIN = 1.5;
+const LINE_HEIGHT_MAX = 2.0;
+const PARA_GAP_MIN = 0.5;
+const PARA_GAP_MAX = 1.5;
+
+const loadedFonts = new Set<EbookFont>();
+function ensureEbookFontLoaded(font: EbookFont) {
+  if (typeof document === 'undefined' || loadedFonts.has(font)) return;
+  loadedFonts.add(font);
+  const linkId = `ef-ebook-font-${font}`;
+  if (document.getElementById(linkId)) return;
+  const link = document.createElement('link');
+  link.id = linkId;
+  link.rel = 'stylesheet';
+  link.href = FONT_META[font].cssHref;
+  document.head.appendChild(link);
+}
 
 function resolveInitialEbookMode(settings: Partial<AppSettings>, session: ReaderSession): EbookViewMode {
   if (session.format.toLowerCase() === 'txt') {
@@ -66,6 +90,14 @@ function resolveInitialEbookMode(settings: Partial<AppSettings>, session: Reader
   return settings.default_epub_mode === 'scroll' || (!settings.default_epub_mode && settings.default_ebook_mode === 'scroll')
     ? 'scroll'
     : 'paginated';
+}
+
+function summarizeParagraph(raw: string): string {
+  const cleaned = (raw || '').replace(/\s+/g, ' ').trim();
+  if (!cleaned) return '';
+  const firstSent = cleaned.split(/[。！？!?；;\n]/)[0]?.trim() || cleaned;
+  const base = firstSent.length >= 8 ? firstSent : cleaned;
+  return base.length > 14 ? `${base.slice(0, 14)}…` : `${base}…`;
 }
 
 export function EbookReaderModal({
@@ -79,6 +111,7 @@ export function EbookReaderModal({
   useScrollLock(active);
 
   const [toc, setToc] = useState<{ index: number; title: string }[]>([]);
+  const [tocSubTab, setTocSubTab] = useState<'chapters' | 'volumes'>('chapters');
   const [activeVolId, setActiveVolId] = useState<number>(0);
   const [volumeTitle, setVolumeTitle] = useState('');
   const [chapterIdx, setChapterIdx] = useState(0);
@@ -96,10 +129,10 @@ export function EbookReaderModal({
   const [colsMode, setColsMode] = useState<EbookCols>('single');
   const [verticalMode, setVerticalMode] = useState(false);
   const [paperTheme, setPaperTheme] = useState<PaperTheme>('dark');
-  const [fontFamily, setFontFamily] = useState<EbookFont>('sans');
+  const [fontFamily, setFontFamily] = useState<EbookFont>('syht');
   const [fontSize, setFontSize] = useState(18);
-  const [lineHeight, setLineHeight] = useState(1.85);
-  const [paraGap, setParaGap] = useState(0.85);
+  const [lineHeight, setLineHeight] = useState(1.8);
+  const [paraGap, setParaGap] = useState(0.8);
   const [marginPx, setMarginPx] = useState(52);
   const [justify, setJustify] = useState(true);
 
@@ -110,12 +143,17 @@ export function EbookReaderModal({
   const [scrollPct, setScrollPct] = useState(0);
   const [vpSize, setVpSize] = useState({ w: 800, h: 600 });
   const [scrubVal, setScrubVal] = useState<number | null>(null);
+  const [currentVisiblePidx, setCurrentVisiblePidx] = useState<number>(-1);
+  const [layoutFadeKey, setLayoutFadeKey] = useState(0);
 
   // Bookmarks & Search
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const [bookmarkFilterQ, setBookmarkFilterQ] = useState('');
   const [searchQ, setSearchQ] = useState('');
   const [searching, setSearching] = useState(false);
-  const [searchHits, setSearchHits] = useState<{ chapter_index: number; chapter_title: string; snippet: string }[]>([]);
+  const [searchHits, setSearchHits] = useState<
+    { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[]
+  >([]);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const paginatedStageRef = useRef<HTMLDivElement>(null);
@@ -124,8 +162,11 @@ export function EbookReaderModal({
   const progBarRef = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const wheelLockUntilRef = useRef<number>(0);
-  const pendingInitialPctRef = useRef(0);
+  const pendingJumpRef = useRef<PendingJump | null>(null);
   const [dragX, setDragX] = useState(0);
+
+  // PC text-selection guard (Decision 2A)
+  const pointerDownRef = useRef({ x: 0, y: 0, hadSelection: false });
   const touchRef = useRef<{
     active: boolean;
     startX: number;
@@ -145,8 +186,21 @@ export function EbookReaderModal({
 
   const isDouble = colsMode === 'double' && winWidth >= 960 && viewMode === 'paginated' && !verticalMode;
   const isRtlDefault = settings.default_reader_dir === 'rtl';
+  const hasVolumes = Boolean(session?.volumes && session.volumes.length > 1);
 
-  // Mutually exclusive drawer/settings toggles
+  const colGap = isDouble ? 48 : 36;
+  const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : Math.max(240, vpSize.w);
+  const pageStride = vpSize.w + colGap;
+  const effectiveMaxWidth = isDouble
+    ? `${Math.min(1380, Math.max(840, winWidth - Math.min(marginPx, 100) * 2))}px`
+    : '820px';
+
+  // Ensure selected self-hosted font stylesheet is loaded
+  useEffect(() => {
+    if (!active) return;
+    ensureEbookFontLoaded(fontFamily);
+  }, [active, fontFamily]);
+
   const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
     setStyleOpen(false);
     setDrawerTab(cur => (cur === tab ? null : tab));
@@ -166,7 +220,7 @@ export function EbookReaderModal({
     session?.volumes && activeVolIndex >= 0 && activeVolIndex + 1 < session.volumes.length,
   );
 
-  // Track window width so single/double column toggles take effect immediately
+  // Track window width
   useEffect(() => {
     if (!active) return;
     const onResize = () => setWinWidth(window.innerWidth);
@@ -175,29 +229,32 @@ export function EbookReaderModal({
     return () => window.removeEventListener('resize', onResize);
   }, [active]);
 
-  // Initialize session from split settings + load bookmarks
+  // Initialize session & load bookmarks
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
     setActiveVolId(session.volumeChapterId || 0);
     setChapterIdx(session.chapterIndex || 0);
-    pendingInitialPctRef.current = session.initialScrollPct || 0;
+    pendingJumpRef.current = session.initialScrollPct ? { scrollPct: session.initialScrollPct } : null;
     setDrawerTab(null);
+    setTocSubTab('chapters');
     setStyleOpen(false);
     setChromeVisible(true);
     setSearchHits([]);
     setSearchQ('');
+    setBookmarkFilterQ('');
     setDragX(0);
     setScrubVal(null);
+    setCurrentVisiblePidx(-1);
 
     setViewMode(resolveInitialEbookMode(settings, session));
     setColsMode('single');
     setVerticalMode(false);
     setPaperTheme(document.documentElement.dataset.theme === 'light' ? 'ivory' : 'dark');
-    setFontFamily('sans');
+    setFontFamily('syht');
     setFontSize(18);
-    setLineHeight(1.85);
-    setParaGap(0.85);
+    setLineHeight(1.8);
+    setParaGap(0.8);
     setMarginPx(52);
     setJustify(true);
 
@@ -220,14 +277,12 @@ export function EbookReaderModal({
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
-    void api
+    api
       .ebookToc(session.bookId, activeVolId || undefined)
       .then(res => {
-        if (!cancelled) {
-          setToc(res.toc);
-          setVolumeTitle(res.title || session.title);
-          if (res.chapter_id && !activeVolId) setActiveVolId(res.chapter_id);
-        }
+        if (cancelled) return;
+        setToc(res.toc || []);
+        setVolumeTitle(res.title || session.title);
       })
       .catch(e => {
         if (!cancelled) toast(e instanceof Error ? e.message : String(e));
@@ -235,32 +290,23 @@ export function EbookReaderModal({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId, activeVolId]);
+  }, [active, session?.bookId, session?.title, activeVolId, toast]);
 
-  // Load Chapter HTML
+  // Load chapter HTML
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
     setLoading(true);
     setSubPage(0);
-    void api
+    setSubTotalPages(1);
+    setDragX(0);
+    setCurrentVisiblePidx(-1);
+    api
       .ebookChapter(session.bookId, chapterIdx, activeVolId || undefined)
       .then(res => {
         if (cancelled) return;
-        setChapterTitle(res.title);
-        setHtmlContent(res.html);
-        requestAnimationFrame(() => {
-          const el = scrollerRef.current;
-          if (el && viewMode === 'scroll') {
-            if (pendingInitialPctRef.current > 2) {
-              el.scrollTop = (pendingInitialPctRef.current / 100) * Math.max(1, el.scrollHeight - el.clientHeight);
-              pendingInitialPctRef.current = 0;
-            } else {
-              el.scrollTop = 0;
-            }
-          }
-        });
+        setChapterTitle(res.title || `章节 ${chapterIdx + 1}`);
+        setHtmlContent(res.html || '');
       })
       .catch(e => {
         if (!cancelled) toast(e instanceof Error ? e.message : String(e));
@@ -271,55 +317,210 @@ export function EbookReaderModal({
     return () => {
       cancelled = true;
     };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId, activeVolId, chapterIdx]);
+  }, [active, session?.bookId, chapterIdx, activeVolId, toast]);
 
-  // Measure paginated viewport & compute total pages whenever layout/columns/margin/typography changes
+  // Detect the first visible [data-pidx] paragraph in current viewport (paginated / scroll / vertical)
+  const detectCurrentAnchor = useCallback((): { pidx: number; snippet: string } => {
+    const container =
+      viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollerRef.current;
+    const viewportEl =
+      viewMode === 'paginated' && !verticalMode ? pageFrameRef.current : scrollerRef.current;
+    if (!container || !viewportEl) return { pidx: 0, snippet: '' };
+
+    const blocks = Array.from(container.querySelectorAll<HTMLElement>('[data-pidx]'));
+    if (blocks.length === 0) return { pidx: 0, snippet: '' };
+
+    const vpRect = viewportEl.getBoundingClientRect();
+    let chosen: HTMLElement | null = null;
+
+    if (viewMode === 'paginated' && !verticalMode) {
+      for (const el of blocks) {
+        const txt = (el.textContent || '').trim();
+        if (!txt) continue;
+        const r = el.getBoundingClientRect();
+        if (r.right > vpRect.left + 8 && r.left < vpRect.right - 8 && r.bottom > vpRect.top + 4) {
+          chosen = el;
+          break;
+        }
+      }
+    } else if (verticalMode) {
+      for (const el of blocks) {
+        const txt = (el.textContent || '').trim();
+        if (!txt) continue;
+        const r = el.getBoundingClientRect();
+        if (r.left < vpRect.right - 6 && r.right > vpRect.left + 6) {
+          chosen = el;
+          break;
+        }
+      }
+    } else {
+      for (const el of blocks) {
+        const txt = (el.textContent || '').trim();
+        if (!txt) continue;
+        const r = el.getBoundingClientRect();
+        if (r.bottom > vpRect.top + 10) {
+          chosen = el;
+          break;
+        }
+      }
+    }
+
+    const target = chosen || blocks[0];
+    const pidx = Number(target.dataset.pidx ?? 0);
+    return { pidx: Number.isFinite(pidx) ? pidx : 0, snippet: summarizeParagraph(target.textContent || '') };
+  }, [viewMode, verticalMode]);
+
+  const flashElement = useCallback((el: HTMLElement) => {
+    el.classList.remove('ef-ebook-flash');
+    void el.offsetWidth;
+    el.classList.add('ef-ebook-flash');
+    window.setTimeout(() => el.classList.remove('ef-ebook-flash'), 1900);
+  }, []);
+
+  const locateTargetElement = useCallback((jump: PendingJump): HTMLElement | null => {
+    const root =
+      viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollerRef.current;
+    if (!root) return null;
+    if (jump.anchorId) {
+      const safeId = jump.anchorId.replace(/"/g, '\\"');
+      const byId =
+        root.querySelector<HTMLElement>(`[id="${safeId}"]`) ||
+        root.querySelector<HTMLElement>(`[name="${safeId}"]`);
+      if (byId) return byId;
+    }
+    if (typeof jump.paragraphIndex === 'number' && jump.paragraphIndex >= 0) {
+      return root.querySelector<HTMLElement>(`[data-pidx="${jump.paragraphIndex}"]`);
+    }
+    return null;
+  }, [viewMode, verticalMode]);
+
+  const scrollPaginatedTo = useCallback((pageIndex: number, stride: number, smooth = true) => {
+    const frame = pageFrameRef.current;
+    if (!frame || stride <= 0) return;
+    frame.scrollTo({
+      left: Math.max(0, pageIndex * stride),
+      behavior: smooth ? 'smooth' : 'instant' as ScrollBehavior,
+    });
+  }, []);
+
+  // Measure multi-column paginated layout using native scrollLeft (eliminates GPU texture blur!)
   const measurePaginated = useCallback(() => {
+    if (viewMode !== 'paginated' || verticalMode) return;
     const frame = pageFrameRef.current;
     const content = pageContentRef.current;
-    if (!frame || !content || viewMode !== 'paginated' || verticalMode) return;
-    const fw = Math.max(260, frame.clientWidth);
-    const fh = Math.max(240, frame.clientHeight);
-    setVpSize(prev => (prev.w === fw && prev.h === fh ? prev : { w: fw, h: fh }));
+    if (!frame || !content) return;
+    const w = Math.max(240, Math.floor(frame.clientWidth));
+    const h = Math.max(240, Math.floor(frame.clientHeight));
+    setVpSize(prev => (prev.w === w && prev.h === h ? prev : { w, h }));
+
     requestAnimationFrame(() => {
       requestAnimationFrame(() => {
-        if (!pageFrameRef.current || !pageContentRef.current) return;
-        const stride = pageFrameRef.current.clientWidth;
-        const colGapNow = isDouble ? 56 : 40;
-        const totalW = pageContentRef.current.scrollWidth;
-        const pages = Math.max(1, Math.round((totalW + colGapNow) / Math.max(1, stride + colGapNow)));
-        setSubTotalPages(pages);
-        if (pendingInitialPctRef.current > 2) {
-          const target = Math.min(pages - 1, Math.round((pendingInitialPctRef.current / 100) * (pages - 1)));
-          setSubPage(target);
-          pendingInitialPctRef.current = 0;
-        } else {
-          setSubPage(p => Math.min(p, pages - 1));
+        const f = pageFrameRef.current;
+        const c = pageContentRef.current;
+        if (!f || !c) return;
+        const curW = Math.max(240, Math.floor(f.clientWidth));
+        const curGap = isDouble ? 48 : 36;
+        const stride = curW + curGap;
+        const total = Math.max(1, Math.ceil((c.scrollWidth + curGap - 4) / stride));
+        setSubTotalPages(total);
+
+        const pending = pendingJumpRef.current;
+        if (pending) {
+          pendingJumpRef.current = null;
+          const targetEl = locateTargetElement(pending);
+          if (targetEl) {
+            const fRect = f.getBoundingClientRect();
+            const eRect = targetEl.getBoundingClientRect();
+            const absLeft = eRect.left - fRect.left + f.scrollLeft;
+            const targetSub = Math.max(0, Math.min(total - 1, Math.floor(Math.max(0, absLeft + 4) / stride)));
+            setSubPage(targetSub);
+            scrollPaginatedTo(targetSub, stride, false);
+            if (pending.flash) flashElement(targetEl);
+            requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
+            return;
+          }
+          if (pending.scrollPct && pending.scrollPct > 0) {
+            const targetSub = Math.min(total - 1, Math.max(0, Math.round((pending.scrollPct / 100) * (total - 1))));
+            setSubPage(targetSub);
+            scrollPaginatedTo(targetSub, stride, false);
+            requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
+            return;
+          }
         }
+
+        setSubPage(cur => {
+          const clamped = Math.min(cur, total - 1);
+          scrollPaginatedTo(clamped, stride, false);
+          return clamped;
+        });
+        requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
       });
     });
-  }, [viewMode, verticalMode, isDouble]);
+  }, [viewMode, verticalMode, isDouble, locateTargetElement, scrollPaginatedTo, flashElement, detectCurrentAnchor]);
 
   useLayoutEffect(() => {
-    if (!active || viewMode !== 'paginated' || verticalMode) return;
-    measurePaginated();
+    if (!active || loading) return;
+    if (viewMode === 'paginated' && !verticalMode) {
+      measurePaginated();
+      if (typeof document !== 'undefined' && document.fonts?.ready) {
+        void document.fonts.ready.then(() => measurePaginated());
+      }
+      return;
+    }
+
+    // Scroll / vertical mode jump restoration
+    requestAnimationFrame(() => {
+      const el = scrollerRef.current;
+      if (!el) return;
+      const pending = pendingJumpRef.current;
+      if (pending) {
+        pendingJumpRef.current = null;
+        const targetEl = locateTargetElement(pending);
+        if (targetEl) {
+          targetEl.scrollIntoView({ behavior: 'instant' as ScrollBehavior, block: 'start', inline: 'start' });
+          if (pending.flash) flashElement(targetEl);
+        } else if (pending.scrollPct && pending.scrollPct > 0) {
+          if (verticalMode) {
+            el.scrollLeft = -((pending.scrollPct / 100) * Math.max(0, el.scrollWidth - el.clientWidth));
+          } else {
+            el.scrollTop = (pending.scrollPct / 100) * Math.max(0, el.scrollHeight - el.clientHeight);
+          }
+        }
+      } else {
+        el.scrollTop = 0;
+        el.scrollLeft = 0;
+      }
+      setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+    });
   }, [
     active,
-    viewMode,
-    verticalMode,
-    isDouble,
-    winWidth,
+    loading,
     htmlContent,
+    viewMode,
+    colsMode,
+    verticalMode,
     fontSize,
     lineHeight,
     paraGap,
     marginPx,
-    colsMode,
     fontFamily,
     justify,
+    winWidth,
     measurePaginated,
+    locateTargetElement,
+    flashElement,
+    detectCurrentAnchor,
   ]);
+
+  // Sync native scrollLeft whenever subPage changes in paginated mode
+  useEffect(() => {
+    if (!active || loading || viewMode !== 'paginated' || verticalMode) return;
+    scrollPaginatedTo(subPage, pageStride, true);
+    const tid = window.setTimeout(() => {
+      setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+    }, 240);
+    return () => window.clearTimeout(tid);
+  }, [active, loading, viewMode, verticalMode, subPage, pageStride, scrollPaginatedTo, detectCurrentAnchor]);
 
   useEffect(() => {
     if (!active || viewMode !== 'paginated' || verticalMode) return;
@@ -330,110 +531,82 @@ export function EbookReaderModal({
     return () => ro.disconnect();
   }, [active, viewMode, verticalMode, measurePaginated]);
 
-  // Sync scrollPct in paginated mode
+  // Sync scrollPct when paginated subPage changes
   useEffect(() => {
     if (viewMode === 'paginated' && !verticalMode) {
-      const pct = subTotalPages <= 1 ? 100 : Math.round((subPage / Math.max(1, subTotalPages - 1)) * 100);
+      const pct = subTotalPages <= 1 ? 100 : Math.round(((subPage + 1) / subTotalPages) * 100);
       setScrollPct(pct);
     }
   }, [viewMode, verticalMode, subPage, subTotalPages]);
 
-  // Save reading progress
-  useEffect(() => {
-    if (!active || !session?.bookId || toc.length === 0) return;
-    if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    saveTimerRef.current = window.setTimeout(() => {
-      const isLastCh = chapterIdx >= toc.length - 1;
-      const isLastVol = !session.volumes || activeVolIndex >= session.volumes.length - 1;
-      void api
-        .saveProgress({
-          book_id: session.bookId,
-          chapter_id: activeVolId || 0,
-          chapter_index: chapterIdx,
-          chapter_title: chapterTitle || toc[chapterIdx]?.title || `第 ${chapterIdx + 1} 章`,
-          page_index: chapterIdx,
-          total_pages: toc.length,
-          scroll_pct: scrollPct,
-          status: isLastCh && isLastVol && scrollPct >= 90 ? 'completed' : 'reading',
-        })
-        .then(() => onProgressSaved?.())
-        .catch(() => {});
-    }, 650);
-    return () => {
+  const persistProgress = useCallback(
+    (pct: number) => {
+      if (!active || !session?.bookId) return;
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
-    };
-  }, [active, session, activeVolId, activeVolIndex, chapterIdx, chapterTitle, toc, scrollPct, onProgressSaved]);
+      const isLastCh = chapterIdx >= Math.max(0, toc.length - 1) && !hasNextVolume;
+      const isDone = isLastCh && pct >= 92;
+      saveTimerRef.current = window.setTimeout(() => {
+        void api
+          .saveProgress({
+            book_id: session.bookId,
+            chapter_id: activeVolId || 0,
+            chapter_index: chapterIdx,
+            chapter_title: hasVolumes && volumeTitle ? `${volumeTitle} · ${chapterTitle}` : chapterTitle,
+            page_index: subPage,
+            total_pages: Math.max(1, toc.length),
+            scroll_pct: Math.round(pct),
+            status: isDone ? 'completed' : 'reading',
+          })
+          .then(() => onProgressSaved?.())
+          .catch(() => {});
+      }, 650);
+    },
+    [active, session?.bookId, activeVolId, chapterIdx, chapterTitle, volumeTitle, hasVolumes, hasNextVolume, subPage, toc.length, onProgressSaved],
+  );
 
-  const goNext = useCallback(() => {
-    if (viewMode === 'paginated' && !verticalMode) {
-      if (subPage + 1 < subTotalPages) {
-        setSubPage(p => p + 1);
-        return;
-      }
-    }
-    if (chapterIdx + 1 < toc.length) {
-      setChapterIdx(c => c + 1);
-      setSubPage(0);
-    } else if (hasNextVolume && session?.volumes) {
-      const nextVol = session.volumes[activeVolIndex + 1];
-      setActiveVolId(nextVol.id);
-      setChapterIdx(0);
-      setSubPage(0);
-      toast(`已切换至下一卷：${nextVol.title}`);
-    } else {
-      toast('已读至全书末尾');
-    }
-  }, [
-    viewMode,
-    verticalMode,
-    subPage,
-    subTotalPages,
-    chapterIdx,
-    toc.length,
-    hasNextVolume,
-    session?.volumes,
-    activeVolIndex,
-    toast,
-  ]);
+  useEffect(() => {
+    if (active && !loading) persistProgress(scrollPct);
+  }, [active, loading, scrollPct, persistProgress]);
 
   const goPrev = useCallback(() => {
-    if (viewMode === 'paginated' && !verticalMode) {
-      if (subPage > 0) {
-        setSubPage(p => p - 1);
-        return;
-      }
+    if (viewMode === 'paginated' && !verticalMode && subPage > 0) {
+      setSubPage(p => p - 1);
+      return;
     }
     if (chapterIdx > 0) {
+      pendingJumpRef.current = viewMode === 'paginated' && !verticalMode ? { scrollPct: 100 } : null;
       setChapterIdx(c => c - 1);
-      setSubPage(0);
-    } else if (session?.volumes && activeVolIndex > 0) {
+      return;
+    }
+    if (hasVolumes && activeVolIndex > 0 && session?.volumes) {
       const prevVol = session.volumes[activeVolIndex - 1];
       setActiveVolId(prevVol.id);
       setChapterIdx(0);
-      setSubPage(0);
+      toast(`已切换至上一卷：${prevVol.title}`);
     }
-  }, [viewMode, verticalMode, subPage, chapterIdx, session?.volumes, activeVolIndex]);
+  }, [viewMode, verticalMode, subPage, chapterIdx, hasVolumes, activeVolIndex, session?.volumes, toast]);
 
-  // Non-passive wheel listener for smooth mouse-wheel paging in paginated mode
-  useEffect(() => {
-    const el = paginatedStageRef.current;
-    if (!active || !el || viewMode !== 'paginated' || verticalMode) return;
-    const onWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || e.metaKey) return;
-      if (Math.abs(e.deltaY) < 4 && Math.abs(e.deltaX) < 4) return;
-      e.preventDefault();
-      const now = Date.now();
-      if (now < wheelLockUntilRef.current) return;
-      wheelLockUntilRef.current = now + 210;
-      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      if (delta > 0) goNext();
-      else goPrev();
-    };
-    el.addEventListener('wheel', onWheel, { passive: false });
-    return () => el.removeEventListener('wheel', onWheel);
-  }, [active, viewMode, verticalMode, goNext, goPrev]);
+  const goNext = useCallback(() => {
+    if (viewMode === 'paginated' && !verticalMode && subPage + 1 < subTotalPages) {
+      setSubPage(p => p + 1);
+      return;
+    }
+    if (chapterIdx + 1 < toc.length) {
+      pendingJumpRef.current = null;
+      setChapterIdx(c => c + 1);
+      return;
+    }
+    if (hasNextVolume && session?.volumes) {
+      const nextVol = session.volumes[activeVolIndex + 1];
+      setActiveVolId(nextVol.id);
+      setChapterIdx(0);
+      toast(`已切换至下一卷：${nextVol.title}`);
+      return;
+    }
+    toast('已读至本书末尾');
+  }, [viewMode, verticalMode, subPage, subTotalPages, chapterIdx, toc.length, hasNextVolume, activeVolIndex, session?.volumes, toast]);
 
-  // Keyboard shortcuts (← / → paging + Escape)
+  // Keyboard shortcuts: ONLY ← / → paging (+ Escape)
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
@@ -448,62 +621,220 @@ export function EbookReaderModal({
         else onClose();
       } else if (e.key === 'ArrowRight') {
         e.preventDefault();
-        if (verticalMode || isRtlDefault) goPrev();
+        if (verticalMode) goPrev();
         else goNext();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        if (verticalMode || isRtlDefault) goNext();
+        if (verticalMode) goNext();
         else goPrev();
       }
     };
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
-  }, [active, drawerTab, styleOpen, verticalMode, isRtlDefault, onClose, goNext, goPrev]);
+  }, [active, drawerTab, styleOpen, verticalMode, onClose, goNext, goPrev]);
 
-  const addCurrentBookmark = async () => {
+  // Mouse wheel in paginated mode (debounced ~210ms)
+  useEffect(() => {
+    const el = paginatedStageRef.current;
+    if (!active || viewMode !== 'paginated' || verticalMode || !el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 4 && Math.abs(e.deltaX) < 4) return;
+      e.preventDefault();
+      const now = Date.now();
+      if (now < wheelLockUntilRef.current) return;
+      wheelLockUntilRef.current = now + 210;
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      if (delta > 0) goNext();
+      else goPrev();
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [active, viewMode, verticalMode, goNext, goPrev]);
+
+  // Mouse vertical wheel -> horizontal scrolling in vertical-rl mode (#12)
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (!active || !verticalMode || !el) return;
+    const onWheel = (e: WheelEvent) => {
+      if (Math.abs(e.deltaY) < 1 && Math.abs(e.deltaX) < 1) return;
+      e.preventDefault();
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      // In vertical-rl, reading advances from right to left, so wheel-down decrements scrollLeft
+      el.scrollLeft -= delta * 1.15;
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [active, verticalMode, loading]);
+
+  const onScroll = () => {
+    const el = scrollerRef.current;
+    if (!el) return;
+    if (verticalMode) {
+      const maxS = Math.max(1, el.scrollWidth - el.clientWidth);
+      const pct = Math.min(100, Math.max(0, (Math.abs(el.scrollLeft) / maxS) * 100));
+      setScrollPct(pct);
+    } else {
+      const maxS = Math.max(1, el.scrollHeight - el.clientHeight);
+      const pct = Math.min(100, Math.max(0, (el.scrollTop / maxS) * 100));
+      setScrollPct(pct);
+    }
+    setCurrentVisiblePidx(detectCurrentAnchor().pidx);
+  };
+
+  // Check if current visible paragraph / subpage already has a bookmark (#7)
+  const activeBookmark = useMemo(() => {
+    const curChBms = bookmarks.filter(
+      b => b.chapter_index === chapterIdx && (!activeVolId || b.chapter_id === activeVolId || b.chapter_id === 0),
+    );
+    if (curChBms.length === 0) return null;
+    if (currentVisiblePidx >= 0) {
+      const exact = curChBms.find(b => typeof b.paragraph_index === 'number' && b.paragraph_index === currentVisiblePidx);
+      if (exact) return exact;
+    }
+    if (viewMode === 'paginated' && !verticalMode) {
+      const bySub = curChBms.find(b => b.page_index === subPage && (b.paragraph_index ?? -1) < 0);
+      if (bySub) return bySub;
+    }
+    return null;
+  }, [bookmarks, chapterIdx, activeVolId, currentVisiblePidx, viewMode, verticalMode, subPage]);
+
+  const toggleCurrentBookmark = async () => {
     if (!session?.bookId) return;
+    if (activeBookmark) {
+      try {
+        await api.deleteBookmark(session.bookId, activeBookmark.id);
+        setBookmarks(prev => prev.filter(x => x.id !== activeBookmark.id));
+        toast('已移除当前位置书签');
+      } catch (e) {
+        toast(e instanceof Error ? e.message : String(e));
+      }
+      return;
+    }
+    const anchor = detectCurrentAnchor();
+    const label = anchor.snippet || `${chapterTitle} · ${Math.round(scrollPct)}%`;
     try {
       const res = await api.addBookmark(session.bookId, {
         chapter_id: activeVolId || 0,
         chapter_index: chapterIdx,
-        chapter_title: chapterTitle || toc[chapterIdx]?.title || `第 ${chapterIdx + 1} 章`,
+        chapter_title: chapterTitle,
         page_index: subPage,
-        scroll_pct: scrollPct,
-        label: `${chapterTitle || `第 ${chapterIdx + 1} 章`} · ${scrollPct}%`,
+        paragraph_index: anchor.pidx,
+        scroll_pct: Math.round(scrollPct),
+        label,
       });
       setBookmarks(prev => [res.item, ...prev]);
-      toast('已添加书签');
+      setCurrentVisiblePidx(anchor.pidx);
+      toast('已加入书签');
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
   };
 
-  const runInBookSearch = async () => {
+  const deleteBookmark = async (bmId: number) => {
+    if (!session?.bookId) return;
+    try {
+      await api.deleteBookmark(session.bookId, bmId);
+      setBookmarks(prev => prev.filter(x => x.id !== bmId));
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const jumpToTarget = useCallback(
+    (targetChIdx: number, jump: PendingJump, targetVolId?: number) => {
+      const needVolSwitch = Boolean(targetVolId && targetVolId !== activeVolId);
+      const sameChapter = !needVolSwitch && targetChIdx === chapterIdx;
+      setDrawerTab(null);
+      if (sameChapter) {
+        if (viewMode === 'paginated' && !verticalMode) {
+          pendingJumpRef.current = jump;
+          measurePaginated();
+        } else {
+          const el = locateTargetElement(jump);
+          if (el) {
+            el.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'start' });
+            if (jump.flash) flashElement(el);
+          } else if (typeof jump.scrollPct === 'number' && scrollerRef.current) {
+            const sc = scrollerRef.current;
+            if (verticalMode) {
+              sc.scrollLeft = -((jump.scrollPct / 100) * Math.max(0, sc.scrollWidth - sc.clientWidth));
+            } else {
+              sc.scrollTop = (jump.scrollPct / 100) * Math.max(0, sc.scrollHeight - sc.clientHeight);
+            }
+          }
+        }
+        return;
+      }
+      pendingJumpRef.current = jump;
+      if (needVolSwitch && targetVolId) setActiveVolId(targetVolId);
+      setChapterIdx(targetChIdx);
+    },
+    [activeVolId, chapterIdx, viewMode, verticalMode, measurePaginated, locateTargetElement, flashElement],
+  );
+
+  const runSearch = async (e: React.FormEvent) => {
+    e.preventDefault();
     if (!session?.bookId || !searchQ.trim()) return;
     setSearching(true);
     try {
       const res = await api.ebookSearch(session.bookId, searchQ.trim(), activeVolId || undefined);
-      setSearchHits(res.hits);
-      if (res.hits.length === 0) toast('未在当前卷检索到匹配内容');
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
+      setSearchHits(res.hits || []);
+      if ((res.hits || []).length === 0) toast('未检索到匹配正文');
+    } catch (err) {
+      toast(err instanceof Error ? err.message : String(err));
     } finally {
       setSearching(false);
     }
   };
 
-  if (!active || !session) return null;
-  const pal = THEME_STYLE[paperTheme];
-  const colGap = isDouble ? 56 : 40;
-  const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : vpSize.w;
+  const filteredBookmarks = useMemo(() => {
+    const q = bookmarkFilterQ.trim().toLowerCase();
+    if (!q) return bookmarks;
+    return bookmarks.filter(
+      b =>
+        (b.label || '').toLowerCase().includes(q) ||
+        (b.chapter_title || '').toLowerCase().includes(q),
+    );
+  }, [bookmarks, bookmarkFilterQ]);
 
-  // Responsive effective reading width directly driven by marginPx so margin changes are immediately visible!
-  const effectiveMaxWidth = isDouble
-    ? `${Math.max(720, 1400 - marginPx * 2)}px`
-    : `${Math.max(440, 980 - marginPx * 2)}px`;
+  // Intercept internal EPUB <a data-epub-chapter> clicks (#15)
+  const handleArticleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    const anchor = (e.target as HTMLElement | null)?.closest('a');
+    if (!anchor) return;
+    const chAttr = anchor.getAttribute('data-epub-chapter');
+    if (chAttr !== null) {
+      e.preventDefault();
+      e.stopPropagation();
+      const targetIdx = Number(chAttr);
+      const frag = anchor.getAttribute('data-epub-anchor') || undefined;
+      if (Number.isFinite(targetIdx) && targetIdx >= 0) {
+        jumpToTarget(targetIdx, { anchorId: frag, flash: Boolean(frag) });
+      }
+    }
+  };
 
-  const handleStageTap = (clientX: number) => {
+  // PC text selection guard + tap-zone handler (Decision 2A)
+  const handleStageMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
+    const existingSel = window.getSelection()?.toString().trim() || '';
+    pointerDownRef.current = {
+      x: e.clientX,
+      y: e.clientY,
+      hadSelection: existingSel.length > 0,
+    };
+  };
+
+  const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
     if (suppressTapRef.current) return;
+    const target = e.target as HTMLElement | null;
+    if (target?.closest('a, button, input, textarea, select')) return;
+
+    // Decision 2A: drag movement > 5px or non-empty text selection never toggles chrome
+    const movedDist = Math.hypot(e.clientX - pointerDownRef.current.x, e.clientY - pointerDownRef.current.y);
+    if (movedDist > 5) return;
+    const activeSel = window.getSelection()?.toString().trim() || '';
+    if (activeSel.length > 0 || pointerDownRef.current.hadSelection) return;
+
+    const clientX = e.clientX;
     const w = window.innerWidth;
     if (clientX < 28 || clientX > w - 28) return;
     if (styleOpen) {
@@ -519,27 +850,22 @@ export function EbookReaderModal({
       if (rel < 0.28) {
         if (isRtlDefault) goNext();
         else goPrev();
-        return;
-      }
-      if (rel > 0.72) {
+      } else if (rel > 0.72) {
         if (isRtlDefault) goPrev();
         else goNext();
-        return;
+      } else {
+        setChromeVisible(v => !v);
       }
+    } else {
+      setChromeVisible(v => !v);
     }
-    setChromeVisible(v => !v);
   };
 
+  // Mobile Touch Swipe for paginated EPUB
   const onPaginatedTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length !== 1) {
-      touchRef.current.active = false;
-      return;
-    }
+    if (viewMode !== 'paginated' || verticalMode || e.touches.length !== 1) return;
     const t = e.touches[0];
-    if (t.clientX < 28 || t.clientX > window.innerWidth - 28) {
-      touchRef.current.active = false;
-      return;
-    }
+    if (t.clientX < 28 || t.clientX > window.innerWidth - 28) return;
     touchRef.current = {
       active: true,
       startX: t.clientX,
@@ -575,88 +901,108 @@ export function EbookReaderModal({
     const endX = e.changedTouches[0]?.clientX ?? startX;
     const dx = endX - startX;
     const dt = Math.max(1, Date.now() - startTime);
-    if (Math.abs(dx) > 46 || Math.abs(dx) / dt > 0.35) {
+    if (Math.abs(dx) > 44 || Math.abs(dx) / dt > 0.34) {
       suppressTapRef.current = true;
       window.setTimeout(() => {
         suppressTapRef.current = false;
-      }, 260);
+      }, 280);
       if (dx < 0) goNext();
       else goPrev();
     }
   };
 
-  const onScroll = () => {
-    const el = scrollerRef.current;
-    if (!el) return;
-    if (verticalMode) {
-      const denom = Math.max(1, el.scrollWidth - el.clientWidth);
-      setScrollPct(Math.min(100, Math.max(0, Math.round((Math.abs(el.scrollLeft) / denom) * 100))));
-    } else {
-      const denom = Math.max(1, el.scrollHeight - el.clientHeight);
-      setScrollPct(Math.round((el.scrollTop / denom) * 100));
-    }
-  };
-
-  const overallPct =
-    toc.length > 0 ? Math.min(100, Math.round(((chapterIdx + scrollPct / 100) / toc.length) * 100)) : 0;
-
-  // Square industrial progress bar helpers
-  const isPaginatedBar = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
-  const barMax = isPaginatedBar ? Math.max(1, subTotalPages - 1) : Math.max(1, toc.length - 1);
-  const barCurrent = scrubVal !== null ? scrubVal : isPaginatedBar ? subPage : chapterIdx;
-  const barPct = barMax > 0 ? Math.min(100, Math.max(0, (barCurrent / barMax) * 100)) : 100;
-
-  const calcBarIdx = (clientX: number) => {
+  // Bottom progress bar click / scrub
+  const calcProgIndex = (clientX: number) => {
     const rect = progBarRef.current?.getBoundingClientRect();
     if (!rect || !rect.width) return 0;
     const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    return Math.round(ratio * barMax);
+    if (viewMode === 'paginated' && !verticalMode && subTotalPages > 1) {
+      return Math.round(ratio * (subTotalPages - 1));
+    }
+    return Math.round(ratio * Math.max(0, toc.length - 1));
   };
 
-  const commitBarIdx = (idx: number) => {
-    if (isPaginatedBar) {
+  const applyProgIndex = (idx: number) => {
+    if (viewMode === 'paginated' && !verticalMode && subTotalPages > 1) {
       setSubPage(Math.max(0, Math.min(subTotalPages - 1, idx)));
-    } else {
+    } else if (toc.length > 0) {
+      pendingJumpRef.current = null;
       setChapterIdx(Math.max(0, Math.min(toc.length - 1, idx)));
-      setSubPage(0);
     }
   };
+
+  if (!active || !session) return null;
+
+  const pal = THEME_STYLE[paperTheme];
+  const isPaginatedMulti = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
+  const displayVal = scrubVal !== null ? scrubVal : isPaginatedMulti ? subPage : chapterIdx;
+  const maxVal = isPaginatedMulti ? Math.max(1, subTotalPages - 1) : Math.max(1, toc.length - 1);
+  const progPct = isPaginatedMulti
+    ? subTotalPages <= 1
+      ? 100
+      : ((displayVal + 1) / subTotalPages) * 100
+    : toc.length <= 1
+      ? 100
+      : ((displayVal + 1) / toc.length) * 100;
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-[300] flex flex-col select-text"
-      style={
-        {
-          background: pal.bg,
-          color: pal.fg,
-          fontFamily: FONT_STACK[fontFamily],
-          '--ef-ebook-para-gap': `${paraGap}em`,
-        } as React.CSSProperties
-      }
+      className={`ef-anim-fade fixed inset-0 z-[200] w-screen h-[100dvh] flex flex-col overflow-hidden ${
+        pal.isDark ? 'ef-ebook-dark' : ''
+      }`}
+      style={{
+        background: pal.bg,
+        color: pal.fg,
+        fontFamily: FONT_META[fontFamily].family,
+        ['--ef-ebook-para-gap' as string]: `${paraGap}em`,
+      }}
     >
       {/* Top Bar */}
       {chromeVisible && (
         <div
-          className="shrink-0 px-3 sm:px-5 py-2.5 flex items-center justify-between gap-3 border-b z-20"
+          onClick={e => e.stopPropagation()}
+          className="ef-anim-bar-top shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 h-[54px] border-b border-t-[3px] border-t-[#f3c704] z-20"
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
-          <div className="min-w-0 flex items-center gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
             <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[#f3c704] text-[#181a1f] shrink-0">
               {session.format.toUpperCase()}
             </span>
-            <div className="min-w-0">
-              <div className="text-[13.5px] font-extrabold truncate">{volumeTitle || session.title}</div>
-              <div className="ef-mono text-[10.5px] opacity-70 truncate">
-                {chapterTitle || '正在加载'} · CH {chapterIdx + 1}/{Math.max(1, toc.length)} · {overallPct}%
-              </div>
-            </div>
+            <span className="text-[13.5px] font-extrabold truncate">{session.title}</span>
+            <span className="hidden md:inline text-[12px] opacity-70 truncate">· {chapterTitle}</span>
           </div>
-          {/* Exact top-right button order: + 书签 -> 书签 -> 检索 -> 目录 -> ⚙ 设置 -> × */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button size="sm" variant="outline" title="添加当前页书签" onClick={() => void addCurrentBookmark()}>
-              + 书签
+            <button
+              type="button"
+              title={activeBookmark ? '取消当前位置书签' : '添加当前位置书签'}
+              aria-label={activeBookmark ? '取消当前位置书签' : '添加当前位置书签'}
+              onClick={() => void toggleCurrentBookmark()}
+              className={`ef-pressable w-[32px] h-[32px] p-0 inline-flex items-center justify-center border cursor-pointer ${
+                activeBookmark
+                  ? 'ef-active-accent bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
+                  : 'bg-transparent border-[var(--border-strong)] hover:border-[#f3c704]'
+              }`}
+              style={activeBookmark ? undefined : { color: pal.fg, borderColor: pal.border }}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill={activeBookmark ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z" />
+              </svg>
+            </button>
+            <Button
+              size="sm"
+              variant={drawerTab === 'search' ? 'accent' : 'outline'}
+              onClick={() => toggleDrawer('search')}
+            >
+              检索
             </Button>
             <Button
               size="sm"
@@ -664,13 +1010,6 @@ export function EbookReaderModal({
               onClick={() => toggleDrawer('bookmarks')}
             >
               书签{bookmarks.length > 0 ? ` (${bookmarks.length})` : ''}
-            </Button>
-            <Button
-              size="sm"
-              variant={drawerTab === 'search' ? 'accent' : 'outline'}
-              onClick={() => toggleDrawer('search')}
-            >
-              检索
             </Button>
             <Button
               size="sm"
@@ -693,7 +1032,8 @@ export function EbookReaderModal({
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
           ref={paginatedStageRef}
-          onClick={e => handleStageTap(e.clientX)}
+          onMouseDown={handleStageMouseDown}
+          onClick={handleStageTap}
           onTouchStart={onPaginatedTouchStart}
           onTouchMove={onPaginatedTouchMove}
           onTouchEnd={onPaginatedTouchEnd}
@@ -702,11 +1042,13 @@ export function EbookReaderModal({
         >
           <div
             ref={pageFrameRef}
-            className="flex-1 min-h-0 w-full overflow-hidden relative mx-auto transition-[max-width] duration-150"
+            key={layoutFadeKey}
+            className="ef-anim-fade flex-1 min-h-0 w-full overflow-hidden relative mx-auto"
             style={{ maxWidth: effectiveMaxWidth }}
           >
             <div
               ref={pageContentRef}
+              onClick={handleArticleClick}
               onLoadCapture={measurePaginated}
               style={{
                 height: `${vpSize.h}px`,
@@ -716,8 +1058,7 @@ export function EbookReaderModal({
                 fontSize: `${fontSize}px`,
                 lineHeight,
                 textAlign: justify ? 'justify' : 'left',
-                transform: `translateX(${dragX - subPage * (vpSize.w + colGap)}px)`,
-                transition: dragX !== 0 ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+                transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
               }}
             >
               <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
@@ -738,7 +1079,8 @@ export function EbookReaderModal({
         <div
           ref={scrollerRef}
           onScroll={onScroll}
-          onClick={e => handleStageTap(e.clientX)}
+          onMouseDown={handleStageMouseDown}
+          onClick={handleStageTap}
           className={`flex-1 min-h-0 py-6 sm:py-10 ${
             verticalMode ? 'overflow-x-auto overflow-y-hidden ef-ebook-vertical' : 'overflow-y-auto overflow-x-hidden'
           }`}
@@ -748,7 +1090,9 @@ export function EbookReaderModal({
           }}
         >
           <div
-            className="mx-auto transition-[max-width] duration-150"
+            key={`${chapterIdx}-${verticalMode ? 'v' : 'h'}`}
+            onClick={handleArticleClick}
+            className="ef-anim-fade mx-auto"
             style={{
               maxWidth: verticalMode ? 'none' : effectiveMaxWidth,
               height: verticalMode ? '100%' : 'auto',
@@ -779,116 +1123,131 @@ export function EbookReaderModal({
         </div>
       )}
 
-      {/* Bottom Progress & Navigation Bar (Clean bottom-left, square industrial progress bar) */}
+      {/* Unified Bottom Progress Bar */}
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="shrink-0 px-3 sm:px-5 py-2 border-t flex flex-col gap-2 z-20"
+          className="ef-anim-bar-bottom shrink-0 px-3 sm:px-5 py-2.5 border-t flex flex-col gap-2 z-20"
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
-          {(isPaginatedBar || toc.length > 1) && (
-            <div className="flex items-center gap-3">
-              <span className="ef-mono text-[11px] font-extrabold text-[#f3c704] min-w-[74px] tabular-nums">
-                {isPaginatedBar ? `P${barCurrent + 1} / ${subTotalPages}` : `CH ${barCurrent + 1} / ${toc.length}`}
-              </span>
-              {/* Flat Square Endfield Progress Bar (Zero Round Dot!) */}
-              <div
-                ref={progBarRef}
-                role="slider"
-                tabIndex={0}
-                aria-label="阅读进度"
-                aria-valuemin={1}
-                aria-valuemax={barMax + 1}
-                aria-valuenow={barCurrent + 1}
-                onPointerDown={e => {
-                  e.currentTarget.setPointerCapture(e.pointerId);
-                  setScrubVal(calcBarIdx(e.clientX));
-                }}
-                onPointerMove={e => {
-                  if (scrubVal === null) return;
-                  setScrubVal(calcBarIdx(e.clientX));
-                }}
-                onPointerUp={e => {
-                  if (scrubVal === null) return;
-                  const target = calcBarIdx(e.clientX);
-                  setScrubVal(null);
-                  commitBarIdx(target);
-                }}
-                onPointerCancel={() => setScrubVal(null)}
-                onLostPointerCapture={() => setScrubVal(null)}
-                className="flex-1 h-[10px] border cursor-pointer touch-none overflow-hidden"
-                style={{
-                  background: pal.isDark ? '#0e1014' : 'rgba(20,22,26,0.12)',
-                  borderColor: pal.border,
-                }}
-              >
-                <div className="h-full bg-[#f3c704] pointer-events-none" style={{ width: `${barPct}%` }} />
+          <div className="flex items-center gap-3">
+            <span className="ef-mono text-[11px] font-bold opacity-80 shrink-0 min-w-[78px] tabular-nums">
+              {isPaginatedMulti
+                ? `P ${displayVal + 1} / ${subTotalPages}`
+                : `CH ${displayVal + 1} / ${Math.max(1, toc.length)}`}
+            </span>
+            <div
+              ref={progBarRef}
+              onPointerDown={e => {
+                e.currentTarget.setPointerCapture(e.pointerId);
+                setScrubVal(calcProgIndex(e.clientX));
+              }}
+              onPointerMove={e => {
+                if (scrubVal === null) return;
+                setScrubVal(calcProgIndex(e.clientX));
+              }}
+              onPointerUp={e => {
+                if (scrubVal === null) return;
+                const target = calcProgIndex(e.clientX);
+                setScrubVal(null);
+                applyProgIndex(target);
+              }}
+              className="flex-1 h-[22px] flex items-center cursor-pointer touch-none select-none"
+            >
+              <div className="w-full h-[6px] relative" style={{ background: pal.border }}>
+                <div
+                  className="h-full bg-[#f3c704]"
+                  style={{ width: `${Math.min(100, Math.max(0, progPct))}%` }}
+                />
+                <div
+                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[12px] h-[14px] bg-[#f3c704] border border-[#181a1f]"
+                  style={{ left: `${Math.min(100, Math.max(0, (displayVal / maxVal) * 100))}%` }}
+                />
               </div>
-              <span className="ef-mono text-[11px] opacity-70 tabular-nums">{overallPct}%</span>
             </div>
-          )}
+            <span className="ef-mono text-[11px] font-bold opacity-80 shrink-0 min-w-[44px] text-right tabular-nums">
+              {Math.round(scrollPct)}%
+            </span>
+          </div>
 
-          <div className="flex items-center justify-end gap-2">
-            <Button size="sm" variant="outline" onClick={goPrev}>
-              ← 上一页/章
-            </Button>
-            <Button size="sm" variant="accent" onClick={goNext}>
-              下一页/章 →
-            </Button>
+          <div className="flex items-center justify-between gap-2 flex-wrap">
+            <div className="flex items-center gap-1.5">
+              <Button size="sm" variant="outline" onClick={goPrev}>
+                {isPaginatedMulti ? '← 上一页' : '← 上一章'}
+              </Button>
+              <Button size="sm" variant="outline" onClick={goNext}>
+                {isPaginatedMulti ? '下一页 →' : '下一章 →'}
+              </Button>
+            </div>
+            <span className="ef-mono text-[10.5px] opacity-70 truncate">
+              {verticalMode
+                ? '竖排模式'
+                : viewMode === 'paginated'
+                  ? isDouble
+                    ? '双栏对开'
+                    : '单栏分页'
+                  : '连续滚动'}{' '}
+              · {FONT_META[fontFamily].label} · {fontSize}PX
+            </span>
           </div>
         </div>
       )}
 
-      {/* Top-Right Settings Popover (ALL layout, column, vertical mode, theme, 6 fonts, line height, para gap, margin) */}
+      {/* Reading Parameters Popover (Decision 3A: stacked layout, Structure -> Theme -> Typography) */}
       {styleOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute top-[54px] right-3 sm:right-5 z-30 w-[350px] max-w-[92vw] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] p-4 shadow-2xl flex flex-col gap-3"
-          style={{ background: pal.barBg, color: pal.fg }}
+          className="ef-anim-pop absolute top-[62px] right-3 sm:right-4 z-30 w-[370px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border p-4 flex flex-col gap-3.5 shadow-2xl"
+          style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
-            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">SETTINGS // 排版与主题</span>
+            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">SETTINGS // 阅读参数</span>
             <button
               type="button"
               onClick={() => setStyleOpen(false)}
-              className="bg-transparent border-0 cursor-pointer font-bold text-[13px]"
+              className="ef-pressable border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
               style={{ color: pal.fg }}
             >
               ✕
             </button>
           </div>
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-bold">阅读模式</span>
+          {/* 1. 排版模式 */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">排版模式</span>
             <OptionGroup<EbookViewMode>
               value={viewMode}
-              onChange={setViewMode}
+              onChange={v => {
+                setViewMode(v);
+                if (v === 'paginated') setVerticalMode(false);
+                setLayoutFadeKey(k => k + 1);
+              }}
               options={[
-                { value: 'paginated', label: '分页翻阅' },
+                { value: 'paginated', label: '分页模式' },
                 { value: 'scroll', label: '连续滚动' },
               ]}
             />
           </div>
 
+          {/* 2. 分栏排版 */}
           {viewMode === 'paginated' && !verticalMode && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-bold">分栏排布</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11.5px] font-bold opacity-80">分栏排版</span>
               <OptionGroup<EbookCols>
                 value={colsMode}
-                onChange={setColsMode}
+                onChange={v => {
+                  setColsMode(v);
+                  setLayoutFadeKey(k => k + 1);
+                }}
                 options={[
-                  { value: 'single', label: '单栏' },
-                  { value: 'double', label: '双栏' },
+                  { value: 'single', label: '单栏阅读' },
+                  { value: 'double', label: '双栏对开' },
                 ]}
               />
             </div>
           )}
 
-          <div className="flex items-center justify-between gap-2">
-            <span className="text-[12px] font-bold">竖排模式</span>
-            <Switch checked={verticalMode} onCheckedChange={setVerticalMode} />
-          </div>
-
+          {/* 3. 纸张背景主题 */}
           <div className="flex flex-col gap-1.5">
             <span className="text-[11.5px] font-bold opacity-80">纸张背景主题</span>
             <div className="grid grid-cols-4 gap-1.5">
@@ -897,7 +1256,7 @@ export function EbookReaderModal({
                   key={t}
                   type="button"
                   onClick={() => setPaperTheme(t)}
-                  className="py-1.5 text-[11.5px] font-bold border cursor-pointer"
+                  className="ef-pressable py-1.5 text-[11.5px] font-bold border cursor-pointer"
                   style={{
                     background: THEME_STYLE[t].bg,
                     color: THEME_STYLE[t].fg,
@@ -911,193 +1270,301 @@ export function EbookReaderModal({
             </div>
           </div>
 
+          {/* 4. 阅读字体 (5 Open-Source Self-Hosted 4-Char Chinese Fonts) */}
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-bold opacity-80">字体选择</span>
-            <OptionGroup<EbookFont> value={fontFamily} onChange={setFontFamily} options={FONT_OPTIONS} />
+            <span className="text-[11.5px] font-bold opacity-80">阅读字体</span>
+            <div className="grid grid-cols-3 gap-1.5">
+              {FONT_OPTIONS.map(f => {
+                const activeF = fontFamily === f.value;
+                return (
+                  <button
+                    key={f.value}
+                    type="button"
+                    onClick={() => {
+                      ensureEbookFontLoaded(f.value);
+                      setFontFamily(f.value);
+                    }}
+                    className={`ef-pressable px-2 py-1.5 text-[12px] font-bold border cursor-pointer ${
+                      activeF
+                        ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                        : 'bg-transparent hover:border-[#f3c704]'
+                    }`}
+                    style={activeF ? undefined : { borderColor: pal.border, color: pal.fg }}
+                  >
+                    {f.label}
+                  </button>
+                );
+              })}
+            </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
-            <span>字号 ({fontSize}PX)</span>
+          {/* 5. 字体大小 / 行间距 / 段间距 */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">字体大小 ({fontSize}px)</span>
             <div className="flex items-center gap-1.5">
-              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.max(13, n - 1))}>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={fontSize <= FONT_SIZE_MIN}
+                onClick={() => setFontSize(s => Math.max(FONT_SIZE_MIN, s - 1))}
+              >
                 A-
               </Button>
-              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.min(32, n + 1))}>
+              <input
+                type="range"
+                min={FONT_SIZE_MIN}
+                max={FONT_SIZE_MAX}
+                step={1}
+                value={fontSize}
+                onChange={e => setFontSize(Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Number(e.target.value))))}
+                className="flex-1 accent-[#f3c704]"
+              />
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={fontSize >= FONT_SIZE_MAX}
+                onClick={() => setFontSize(s => Math.min(FONT_SIZE_MAX, s + 1))}
+              >
                 A+
               </Button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
-            <span>行距 ({lineHeight.toFixed(2)})</span>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">行间距 ({lineHeight.toFixed(1)})</span>
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => setLineHeight(n => Math.max(1.3, Number((n - 0.1).toFixed(2))))}
+                disabled={lineHeight <= LINE_HEIGHT_MIN + 0.01}
+                onClick={() => setLineHeight(v => Math.max(LINE_HEIGHT_MIN, Number((v - 0.1).toFixed(1))))}
               >
-                -
+                −
               </Button>
+              <input
+                type="range"
+                min={LINE_HEIGHT_MIN}
+                max={LINE_HEIGHT_MAX}
+                step={0.1}
+                value={lineHeight}
+                onChange={e => setLineHeight(Number(e.target.value))}
+                className="flex-1 accent-[#f3c704]"
+              />
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => setLineHeight(n => Math.min(2.6, Number((n + 0.1).toFixed(2))))}
+                disabled={lineHeight >= LINE_HEIGHT_MAX - 0.01}
+                onClick={() => setLineHeight(v => Math.min(LINE_HEIGHT_MAX, Number((v + 0.1).toFixed(1))))}
               >
                 +
               </Button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
-            <span>段距 ({paraGap.toFixed(2)}EM)</span>
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">段间距 ({paraGap.toFixed(1)}em)</span>
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => setParaGap(n => Math.max(0.2, Number((n - 0.15).toFixed(2))))}
+                disabled={paraGap <= PARA_GAP_MIN + 0.01}
+                onClick={() => setParaGap(v => Math.max(PARA_GAP_MIN, Number((v - 0.1).toFixed(1))))}
               >
-                -
+                −
               </Button>
+              <input
+                type="range"
+                min={PARA_GAP_MIN}
+                max={PARA_GAP_MAX}
+                step={0.1}
+                value={paraGap}
+                onChange={e => setParaGap(Number(e.target.value))}
+                className="flex-1 accent-[#f3c704]"
+              />
               <Button
                 size="sm"
                 variant="outline"
-                onClick={() => setParaGap(n => Math.min(2.2, Number((n + 0.15).toFixed(2))))}
+                disabled={paraGap >= PARA_GAP_MAX - 0.01}
+                onClick={() => setParaGap(v => Math.min(PARA_GAP_MAX, Number((v + 0.1).toFixed(1))))}
               >
                 +
               </Button>
             </div>
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
-            <span>页边距</span>
-            <OptionGroup<number> value={marginPx} onChange={setMarginPx} options={MARGIN_OPTIONS} />
+          {/* 6. 页面边距 (窄 / 中 / 宽) */}
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">页面边距</span>
+            <OptionGroup<number>
+              value={marginPx}
+              onChange={setMarginPx}
+              options={MARGIN_OPTIONS}
+            />
           </div>
 
-          <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
-            <span>两端对齐</span>
+          {/* 7. 竖排与两端对齐 */}
+          <div className="flex items-center justify-between gap-2 pt-1 border-t" style={{ borderColor: pal.border }}>
+            <span className="text-[12px] font-bold">竖排模式</span>
+            <Switch
+              checked={verticalMode}
+              onCheckedChange={v => {
+                setVerticalMode(v);
+                if (v) setViewMode('scroll');
+              }}
+            />
+          </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-bold">两端对齐</span>
             <Switch checked={justify} onCheckedChange={setJustify} />
           </div>
         </div>
       )}
 
-      {/* Mutually Exclusive Side Drawer: TOC / Bookmarks / In-Book Search */}
+      {/* Mutually Exclusive Side Drawer: TOC / Bookmarks / Search */}
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute top-[52px] right-0 bottom-0 z-30 w-[320px] max-w-[88vw] border-l flex flex-col shadow-2xl"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[330px] max-w-[88vw] border-l flex flex-col shadow-2xl"
+          style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
-          <div className="px-3.5 py-2.5 border-b flex items-center justify-between" style={{ borderColor: pal.border }}>
-            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704] tracking-[0.06em]">
-              {drawerTab === 'toc' ? 'TOC // 目录与分卷' : drawerTab === 'bookmarks' ? 'BOOKMARKS // 书签' : 'SEARCH // 全文检索'}
+          <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
+            <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">
+              {drawerTab === 'toc'
+                ? `TOC // 目录 (${toc.length})`
+                : drawerTab === 'bookmarks'
+                  ? `BOOKMARKS // 书签 (${bookmarks.length})`
+                  : `SEARCH // 全文检索`}
             </span>
             <button
               type="button"
               onClick={() => setDrawerTab(null)}
-              className="bg-transparent border-0 cursor-pointer font-bold text-[13px]"
+              className="ef-pressable border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
               style={{ color: pal.fg }}
             >
               ✕
             </button>
           </div>
 
+          {/* TOC Drawer (with MangaReader-style two-tab toggle when multi-volume #19) */}
           {drawerTab === 'toc' && (
-            <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
-              {session.volumes && session.volumes.length > 1 && (
-                <div className="shrink-0 mb-2 pb-2 border-b" style={{ borderColor: pal.border }}>
-                  <div className="ef-mono text-[10px] font-bold opacity-65 px-2 py-1">
-                    VOLUMES // 分卷切换 ({session.volumes.length})
-                  </div>
-                  <div className="max-h-[180px] overflow-y-auto flex flex-col gap-1">
-                    {session.volumes.map((v, vi) => {
-                      const isCurVol = v.id === activeVolId;
-                      return (
-                        <button
-                          key={v.id}
-                          type="button"
-                          onClick={() => {
-                            setActiveVolId(v.id);
-                            setChapterIdx(0);
-                            setSubPage(0);
-                          }}
-                          className={`shrink-0 min-h-[34px] w-full text-left px-2.5 py-1.5 text-[12px] font-bold border cursor-pointer truncate ${
-                            isCurVol
-                              ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
-                              : 'bg-transparent border-transparent hover:border-[#f3c704]'
-                          }`}
-                          style={isCurVol ? undefined : { color: pal.fg }}
-                        >
-                          {String(vi + 1).padStart(2, '0')} · {v.title}
-                        </button>
-                      );
-                    })}
-                  </div>
+            <>
+              {hasVolumes && session.volumes && (
+                <div className="px-3 py-2 border-b flex gap-1.5" style={{ borderColor: pal.border }}>
+                  <Button
+                    size="sm"
+                    variant={tocSubTab === 'chapters' ? 'accent' : 'outline'}
+                    onClick={() => setTocSubTab('chapters')}
+                  >
+                    章节 ({toc.length})
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant={tocSubTab === 'volumes' ? 'accent' : 'outline'}
+                    onClick={() => setTocSubTab('volumes')}
+                  >
+                    分卷 ({session.volumes.length})
+                  </Button>
                 </div>
               )}
-              {toc.map(item => {
-                const cur = item.index === chapterIdx;
-                return (
-                  <button
-                    key={item.index}
-                    type="button"
-                    onClick={() => {
-                      setChapterIdx(item.index);
-                      setSubPage(0);
-                      setDrawerTab(null);
-                    }}
-                    className={`shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
-                      cur
-                        ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
-                        : 'bg-transparent border-transparent hover:border-[#f3c704]'
-                    }`}
-                    style={cur ? undefined : { color: pal.fg }}
-                  >
-                    {String(item.index + 1).padStart(2, '0')} · {item.title}
-                  </button>
-                );
-              })}
-            </div>
+              <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+                {tocSubTab === 'volumes' && hasVolumes && session.volumes ? (
+                  session.volumes.map((v, vIdx) => (
+                    <button
+                      key={v.id}
+                      type="button"
+                      onClick={() => {
+                        setActiveVolId(v.id);
+                        setChapterIdx(0);
+                        pendingJumpRef.current = null;
+                        setTocSubTab('chapters');
+                      }}
+                      className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
+                        v.id === activeVolId
+                          ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                          : 'bg-transparent border-transparent hover:border-[#f3c704]'
+                      }`}
+                      style={v.id === activeVolId ? undefined : { color: pal.fg }}
+                    >
+                      {String(vIdx + 1).padStart(2, '0')} · {v.title}
+                    </button>
+                  ))
+                ) : (
+                  toc.map(item => (
+                    <button
+                      key={item.index}
+                      type="button"
+                      onClick={() => {
+                        pendingJumpRef.current = null;
+                        setChapterIdx(item.index);
+                        setDrawerTab(null);
+                      }}
+                      className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
+                        item.index === chapterIdx
+                          ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                          : 'bg-transparent border-transparent hover:border-[#f3c704]'
+                      }`}
+                      style={item.index === chapterIdx ? undefined : { color: pal.fg }}
+                    >
+                      {String(item.index + 1).padStart(2, '0')} · {item.title}
+                    </button>
+                  ))
+                )}
+              </div>
+            </>
           )}
 
+          {/* Bookmarks Drawer (SearchBar replacing add button #9, exact paragraph snippet & jump #10) */}
           {drawerTab === 'bookmarks' && (
             <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <Button size="sm" variant="accent" onClick={() => void addCurrentBookmark()}>
-                + 添加当前位置书签
-              </Button>
-              {bookmarks.length === 0 ? (
-                <div className="py-8 text-center text-[12px] opacity-65">暂无书签，点击上方按钮收藏当前阅读位置。</div>
+              <SearchBar
+                prefix="FIND"
+                value={bookmarkFilterQ}
+                onChange={setBookmarkFilterQ}
+                placeholder="筛选书签段落或章节..."
+                className="w-full"
+              />
+              {filteredBookmarks.length === 0 ? (
+                <div className="py-8 text-center text-[12px] opacity-65">
+                  {bookmarks.length === 0
+                    ? '暂无书签，点击右上角书签图标即可记录当前段落。'
+                    : '未找到匹配的书签记录。'}
+                </div>
               ) : (
-                bookmarks.map(bm => (
+                filteredBookmarks.map(bm => (
                   <div
                     key={bm.id}
-                    className="shrink-0 p-2.5 border flex items-center justify-between gap-2"
+                    className="shrink-0 p-2.5 border flex items-start justify-between gap-2"
                     style={{ borderColor: pal.border }}
                   >
                     <button
                       type="button"
-                      onClick={() => {
-                        if (bm.chapter_id && session.volumes) setActiveVolId(bm.chapter_id);
-                        pendingInitialPctRef.current = bm.scroll_pct || 0;
-                        setChapterIdx(bm.chapter_index);
-                        setSubPage(bm.page_index || 0);
-                        setDrawerTab(null);
-                      }}
-                      className="flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                      onClick={() =>
+                        jumpToTarget(
+                          bm.chapter_index,
+                          {
+                            paragraphIndex:
+                              typeof bm.paragraph_index === 'number' && bm.paragraph_index >= 0
+                                ? bm.paragraph_index
+                                : undefined,
+                            scrollPct: bm.scroll_pct || 0,
+                            flash: true,
+                          },
+                          bm.chapter_id || undefined,
+                        )
+                      }
+                      className="ef-pressable flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer flex flex-col gap-0.5"
                       style={{ color: pal.fg }}
                     >
                       <div className="text-[12.5px] font-bold truncate">{bm.label || bm.chapter_title}</div>
-                      <div className="ef-mono text-[10px] opacity-65">
-                        CH {bm.chapter_index + 1} · {Math.round(bm.scroll_pct)}%
+                      <div className="ef-mono text-[10px] opacity-65 truncate">
+                        CH {bm.chapter_index + 1} · {bm.chapter_title} · {Math.round(bm.scroll_pct || 0)}%
                       </div>
                     </button>
                     <button
                       type="button"
-                      onClick={async () => {
-                        if (!session.bookId) return;
-                        await api.deleteBookmark(session.bookId, bm.id);
-                        setBookmarks(prev => prev.filter(x => x.id !== bm.id));
-                      }}
-                      className="bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer shrink-0"
+                      onClick={() => void deleteBookmark(bm.id)}
+                      className="ef-pressable bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer shrink-0"
                     >
                       删除
                     </button>
@@ -1107,43 +1574,38 @@ export function EbookReaderModal({
             </div>
           )}
 
+          {/* In-book Full Text Search (exact paragraph jump #11) */}
           {drawerTab === 'search' && (
-            <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2.5">
-              <form
-                onSubmit={e => {
-                  e.preventDefault();
-                  void runInBookSearch();
-                }}
-                className="flex gap-1.5"
-              >
-                <input
-                  type="text"
+            <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
+              <form onSubmit={runSearch} className="flex gap-1.5">
+                <SearchBar
+                  prefix="FIND"
                   value={searchQ}
-                  onChange={e => setSearchQ(e.target.value)}
-                  placeholder="输入正文关键词..."
-                  className="flex-1 min-w-0 px-2.5 py-1.5 border text-[12.5px] bg-transparent outline-none"
-                  style={{ borderColor: pal.border, color: pal.fg }}
+                  onChange={setSearchQ}
+                  placeholder="输入关键词检索正文..."
+                  className="flex-1 min-w-0"
                 />
                 <Button type="submit" size="sm" variant="accent" disabled={searching}>
-                  {searching ? '...' : '检索'}
+                  {searching ? '...' : '搜索'}
                 </Button>
               </form>
               {searchHits.map((h, i) => (
                 <button
-                  key={`${h.chapter_index}-${i}`}
+                  key={`${h.chapter_index}-${h.paragraph_index}-${i}`}
                   type="button"
-                  onClick={() => {
-                    setChapterIdx(h.chapter_index);
-                    setSubPage(0);
-                    setDrawerTab(null);
-                  }}
-                  className="shrink-0 w-full text-left p-2.5 border bg-transparent cursor-pointer hover:border-[#f3c704]"
-                  style={{ borderColor: pal.border, color: pal.fg }}
+                  onClick={() =>
+                    jumpToTarget(h.chapter_index, {
+                      paragraphIndex: h.paragraph_index,
+                      flash: true,
+                    })
+                  }
+                  className="ef-pressable shrink-0 text-left p-2.5 border cursor-pointer hover:border-[#f3c704]"
+                  style={{ borderColor: pal.border, background: 'transparent', color: pal.fg }}
                 >
-                  <div className="ef-mono text-[10.5px] font-bold text-[#f3c704] truncate">
+                  <div className="ef-mono text-[10.5px] font-bold text-[#f3c704] mb-1 truncate">
                     CH {h.chapter_index + 1} · {h.chapter_title}
                   </div>
-                  <div className="text-[12px] opacity-85 line-clamp-2 mt-0.5">{h.snippet}</div>
+                  <div className="text-[12px] opacity-85 line-clamp-2 leading-relaxed">{h.snippet}</div>
                 </button>
               ))}
             </div>

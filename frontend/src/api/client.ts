@@ -54,7 +54,6 @@ export interface BookItem {
 }
 
 export interface LibraryRootConfig {
-  name: string;
   path: string;
   kind_hint: 'auto' | 'ebook' | 'manga';
   structure: 'auto' | 'categorized' | 'collections' | 'flat';
@@ -108,21 +107,6 @@ export interface ScrapeStatus {
   failed: number;
   current_item: string;
   last_error: string;
-}
-
-export interface ScrapeCandidate {
-  source: string;
-  provider_id: string;
-  title: string;
-  original_title?: string;
-  author?: string;
-  description?: string;
-  publisher?: string;
-  isbn?: string;
-  publish_date?: string;
-  community_rating?: number;
-  tags?: string[];
-  rating_age?: string;
 }
 
 export interface LibraryStats {
@@ -228,6 +212,7 @@ export interface BookmarkItem {
   chapter_index: number;
   chapter_title: string;
   page_index: number;
+  paragraph_index?: number;
   scroll_pct: number;
   label: string;
   created_at: number;
@@ -249,7 +234,7 @@ export type EbookViewMode = 'paginated' | 'scroll';
 export type CardDensity = 'comfortable' | 'standard' | 'compact';
 export type TranscodeMode = 'always' | 'cellular' | 'off';
 export type TranscodeFormat = 'webp' | 'avif' | 'jpeg';
-export type TranscodeQuality = 'low' | 'standard' | 'high' | 'lossless';
+export type TranscodeQuality = 'standard' | 'high' | 'lossless';
 
 export interface AppSettings {
   library_root: string;
@@ -400,27 +385,13 @@ export const api = {
     }),
   scanStatus: () => req<{ ok: boolean } & ScanStatus>('/api/admin/scan/status'),
 
-  // Metadata Scraper
+  // Metadata Scraper (Batch only)
   triggerScrapeMissing: (limit = 300) =>
     req<{ ok: boolean; scrape: ScrapeStatus }>('/api/admin/scrape/missing', {
       method: 'POST',
       body: JSON.stringify({ limit }),
     }),
   scrapeStatus: () => req<{ ok: boolean } & ScrapeStatus>('/api/admin/scrape/status'),
-  scrapeBook: (bookId: number) =>
-    req<{ ok: boolean; book: BookItem; source: string }>(`/api/admin/books/${bookId}/scrape`, {
-      method: 'POST',
-      body: '{}',
-    }),
-  searchScrapeCandidates: (bookId: number, q: string) =>
-    req<{ ok: boolean; items: ScrapeCandidate[] }>(
-      `/api/admin/books/${bookId}/scrape/search?q=${encodeURIComponent(q)}`,
-    ),
-  applyScrapeCandidate: (bookId: number, cand: ScrapeCandidate & { overwrite_title?: boolean }) =>
-    req<{ ok: boolean; book: BookItem }>(`/api/admin/books/${bookId}/scrape/apply`, {
-      method: 'POST',
-      body: JSON.stringify(cand),
-    }),
 
   // Reader & Per-Book Memory & Bookmarks
   getBookPrefs: (bookId: number) => req<{ ok: boolean; prefs: Record<string, unknown> }>(`/api/reader/book-prefs/${bookId}`),
@@ -452,9 +423,10 @@ export const api = {
   ebookSearch: (bookId: number, q: string, chapterId?: number) => {
     const sp = new URLSearchParams({ q });
     if (chapterId) sp.set('chapter_id', String(chapterId));
-    return req<{ ok: boolean; hits: { chapter_index: number; chapter_title: string; snippet: string }[] }>(
-      `/api/reader/ebook/${bookId}/search?${sp.toString()}`,
-    );
+    return req<{
+      ok: boolean;
+      hits: { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[];
+    }>(`/api/reader/ebook/${bookId}/search?${sp.toString()}`);
   },
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),

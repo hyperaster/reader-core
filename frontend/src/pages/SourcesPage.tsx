@@ -87,7 +87,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   // Active dedicated plugin browse view (null = plugin management list)
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
-  const [browseMode, setBrowseMode] = useState<'ranking' | 'category'>('ranking');
+  const [browseMode, setBrowseMode] = useState<'ranking' | 'category'>('category');
   const [rankType, setRankType] = useState<'popular' | 'latest'>('popular');
   const [categoryOptions, setCategoryOptions] = useState<SourceFilterOption[]>([]);
   const [sortOptions, setSortOptions] = useState<SourceFilterOption[]>([]);
@@ -166,11 +166,11 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     [toast],
   );
 
-  // Enter a plugin's dedicated browse view & immediately auto-load default popular listing
+  // Enter a plugin's dedicated browse view & default to category filter view
   const enterPluginBrowse = useCallback(
     async (src: SourceItem) => {
       setActiveSource(src);
-      setBrowseMode('ranking');
+      setBrowseMode('category');
       setRankType('popular');
       setSelectedCategory('');
       setSelectedSort('');
@@ -181,7 +181,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       setCategoryOptions([]);
       setSortOptions([]);
 
-      // Fetch optional plugin filter metadata in parallel with initial popular listing
+      // Fetch plugin filter metadata in parallel with initial category browse listing
       void api
         .sourceFilters(src.id)
         .then(fRes => {
@@ -191,7 +191,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         .catch(() => {});
 
       await fetchPluginResults(src, {
-        mode: 'ranking',
+        mode: 'category',
         rank: 'popular',
         category: '',
         sort: '',
@@ -224,7 +224,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   const resetBrowseFilters = () => {
     if (!activeSource) return;
-    setBrowseMode('ranking');
+    setBrowseMode('category');
     setRankType('popular');
     setSelectedCategory('');
     setSelectedSort('');
@@ -232,7 +232,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     setActiveQuery('');
     setBrowsePage(1);
     void fetchPluginResults(activeSource, {
-      mode: 'ranking',
+      mode: 'category',
       rank: 'popular',
       category: '',
       sort: '',

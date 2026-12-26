@@ -218,6 +218,7 @@ def init_db() -> None:
                 chapter_index INTEGER NOT NULL DEFAULT 0,
                 chapter_title TEXT NOT NULL DEFAULT '',
                 page_index INTEGER NOT NULL DEFAULT 0,
+                paragraph_index INTEGER NOT NULL DEFAULT -1,
                 scroll_pct REAL NOT NULL DEFAULT 0,
                 label TEXT NOT NULL DEFAULT '',
                 created_at INTEGER NOT NULL
@@ -303,6 +304,11 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_lang ON books(lang)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_pub ON books(publish_date DESC)")
 
+        # Safe migration for user_bookmarks.paragraph_index
+        bm_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(user_bookmarks)").fetchall()}
+        if "paragraph_index" not in bm_cols:
+            conn.execute("ALTER TABLE user_bookmarks ADD COLUMN paragraph_index INTEGER NOT NULL DEFAULT -1")
+
         # Remove legacy removed bridge sources (suwayomi / opds) cleanly if present
         conn.execute("DELETE FROM sources WHERE adapter_type IN ('suwayomi', 'opds')")
 
@@ -364,6 +370,8 @@ def get_settings() -> dict[str, Any]:
             pass
     if not str(out.get("ntfy_host") or "").strip() and legacy_ntfy_url:
         out["ntfy_host"] = legacy_ntfy_url
+    if str(out.get("transcode_quality") or "").lower() not in ("standard", "high", "lossless"):
+        out["transcode_quality"] = "standard"
     return out
 
 

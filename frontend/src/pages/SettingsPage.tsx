@@ -130,11 +130,15 @@ export function SettingsPage({
     try {
       const res = await api.getSettings();
       const s = res.settings;
-      const roots =
+      const roots: LibraryRootConfig[] =
         Array.isArray(s.library_roots) && s.library_roots.length > 0
-          ? s.library_roots
+          ? s.library_roots.map(r => ({
+              path: r.path || '',
+              kind_hint: r.kind_hint || 'auto',
+              structure: r.structure || 'auto',
+            }))
           : s.library_root
-            ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
+            ? [{ path: s.library_root, kind_hint: 'auto', structure: 'auto' }]
             : [];
       setForm({ ...s, library_roots: roots });
       if (res.cache) setCacheStats(res.cache);
@@ -202,19 +206,25 @@ export function SettingsPage({
         }
       });
       if (keys.includes('library_roots')) {
-        const cleanRoots = (form.library_roots || []).filter(r => r.path.trim() !== '');
+        const cleanRoots = (form.library_roots || [])
+          .filter(r => r.path.trim() !== '')
+          .map(r => ({ path: r.path.trim(), kind_hint: r.kind_hint || 'auto', structure: r.structure || 'auto' }));
         payload.library_roots = cleanRoots;
         if (cleanRoots[0]?.path) {
-          payload.library_root = cleanRoots[0].path.trim();
+          payload.library_root = cleanRoots[0].path;
         }
       }
       const res = await api.saveSettings(payload);
       const s = res.settings;
-      const roots =
+      const roots: LibraryRootConfig[] =
         Array.isArray(s.library_roots) && s.library_roots.length > 0
-          ? s.library_roots
+          ? s.library_roots.map(r => ({
+              path: r.path || '',
+              kind_hint: r.kind_hint || 'auto',
+              structure: r.structure || 'auto',
+            }))
           : s.library_root
-            ? [{ name: '默认书库', path: s.library_root, kind_hint: 'auto' as const, structure: 'auto' as const }]
+            ? [{ path: s.library_root, kind_hint: 'auto', structure: 'auto' }]
             : [];
       setForm({ ...s, library_roots: roots });
       setDirtyPanel(prev => ({ ...prev, [panelKey]: false }));
@@ -341,7 +351,9 @@ export function SettingsPage({
 
   const tcMode = (form.transcode_mode || (form.webp_transcode === false ? 'off' : 'always')) as TranscodeMode;
   const tcFmt = (form.transcode_format || 'webp') as TranscodeFormat;
-  const tcQuality = (form.transcode_quality || 'standard') as TranscodeQuality;
+  const rawQuality = String(form.transcode_quality || 'standard');
+  const tcQuality: TranscodeQuality =
+    rawQuality === 'high' || rawQuality === 'lossless' ? rawQuality : 'standard';
   const localMangaMode = normalizeImageMode(form.default_local_manga_mode || form.default_reader_mode, 'single');
   const cloudMangaMode = normalizeImageMode(form.default_cloud_manga_mode || form.default_reader_mode, 'webtoon');
   const readerDir = normalizeReaderDir(form.default_reader_dir, form.default_reader_mode);
@@ -350,10 +362,9 @@ export function SettingsPage({
   const pdfMode = normalizeImageMode(form.default_pdf_mode, 'single');
 
   const tcQualityLabel: Record<TranscodeQuality, string> = {
-    low: '65% 省流',
-    standard: '80% 标准',
-    high: '90% 高清',
-    lossless: '视觉无损',
+    standard: '省流',
+    high: '标准',
+    lossless: '100% 无损',
   };
 
   return (
@@ -640,16 +651,15 @@ export function SettingsPage({
           />
           <PrefRow
             title="转码目标画质"
-            desc="控制压缩质量与最大输出分辨率，视觉无损保留原始尺寸。"
+            desc="控制压缩质量与最大输出分辨率，100% 无损保留原始尺寸。"
             control={
               <OptionGroup<TranscodeQuality>
                 value={tcQuality}
                 onChange={v => void updatePersonalPref({ transcode_quality: v })}
                 options={[
-                  { value: 'low', label: '65% 省流' },
-                  { value: 'standard', label: '80% 标准' },
-                  { value: 'high', label: '90% 高清' },
-                  { value: 'lossless', label: '视觉无损' },
+                  { value: 'standard', label: '省流' },
+                  { value: 'high', label: '标准' },
+                  { value: 'lossless', label: '100% 无损' },
                 ]}
               />
             }
@@ -750,7 +760,7 @@ export function SettingsPage({
             </div>
           </div>
 
-          {/* Unified Library Roots List */}
+          {/* Unified Library Roots List (aligned with VOICE HUB, no custom library naming) */}
           <div className="flex flex-col gap-2.5 p-3 bg-[var(--surface-2)] border border-[var(--border)]">
             <div className="flex items-center justify-between gap-2">
               <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
@@ -762,7 +772,7 @@ export function SettingsPage({
                 onClick={() => {
                   const next: LibraryRootConfig[] = [
                     ...(form.library_roots || []),
-                    { name: '新书库', path: '/LIBRARY', kind_hint: 'auto', structure: 'auto' },
+                    { path: '/LIBRARY', kind_hint: 'auto', structure: 'auto' },
                   ];
                   patchAdminField('library', 'library_roots', next);
                 }}
@@ -784,12 +794,13 @@ export function SettingsPage({
                           #{String(idx + 1).padStart(2, '0')}
                         </span>
                         <span className="text-[12.5px] font-bold text-[var(--text)] truncate">
-                          {lr.name?.trim() || `书库目录 ${String(idx + 1).padStart(2, '0')}`}
+                          书库目录 {String(idx + 1).padStart(2, '0')}
                         </span>
                       </div>
                       <Button
                         size="sm"
                         variant="danger"
+                        disabled={(form.library_roots || []).length <= 1}
                         onClick={() => {
                           const next = (form.library_roots || []).filter((_, i) => i !== idx);
                           patchAdminField('library', 'library_roots', next);
@@ -798,26 +809,15 @@ export function SettingsPage({
                         移除
                       </Button>
                     </div>
-                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                      <Field
-                        label="分库名称"
-                        value={lr.name}
-                        onChange={e => {
-                          const next = [...(form.library_roots || [])];
-                          next[idx] = { ...lr, name: e.target.value };
-                          patchAdminField('library', 'library_roots', next);
-                        }}
-                      />
-                      <Field
-                        label="目录挂载路径"
-                        value={lr.path}
-                        onChange={e => {
-                          const next = [...(form.library_roots || [])];
-                          next[idx] = { ...lr, path: e.target.value };
-                          patchAdminField('library', 'library_roots', next);
-                        }}
-                      />
-                    </div>
+                    <Field
+                      label="目录挂载路径"
+                      value={lr.path}
+                      onChange={e => {
+                        const next = [...(form.library_roots || [])];
+                        next[idx] = { ...lr, path: e.target.value };
+                        patchAdminField('library', 'library_roots', next);
+                      }}
+                    />
                     <div className="flex flex-wrap items-center gap-2">
                       <Dropdown
                         size="sm"

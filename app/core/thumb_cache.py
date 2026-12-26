@@ -92,10 +92,9 @@ def generate_placeholder_cover(key: str, title: str, badge: str) -> str:
 
 
 _QUALITY_PROFILES: dict[str, dict[str, int]] = {
-    "low": {"max_w": 1080, "webp": 65, "avif": 52, "jpeg": 68},
     "standard": {"max_w": 1440, "webp": 80, "avif": 65, "jpeg": 82},
     "high": {"max_w": 2160, "webp": 90, "avif": 78, "jpeg": 90},
-    "lossless": {"max_w": 0, "webp": 96, "avif": 88, "jpeg": 95},
+    "lossless": {"max_w": 0, "webp": 100, "avif": 100, "jpeg": 100},
 }
 
 
@@ -108,14 +107,17 @@ def transcode_page_image(
     target_fmt = (fmt or "webp").lower()
     if target_fmt not in ("webp", "avif", "jpeg"):
         target_fmt = "webp"
-    prof = _QUALITY_PROFILES.get((quality_preset or "standard").lower(), _QUALITY_PROFILES["standard"])
+    preset = (quality_preset or "standard").lower()
+    if preset not in _QUALITY_PROFILES:
+        preset = "standard"
+    prof = _QUALITY_PROFILES[preset]
     ext = "jpg" if target_fmt == "jpeg" else target_fmt
     mime_map = {"webp": "image/webp", "avif": "image/avif", "jpeg": "image/jpeg"}
 
     cache_path: Path | None = None
     if cache_key:
         config.ensure_dirs()
-        ck = make_key(f"pg:{cache_key}:{target_fmt}:{quality_preset}")
+        ck = make_key(f"pg:{cache_key}:{target_fmt}:{preset}")
         cache_path = config.THUMBS_DIR / f"pg_{ck}.{ext}"
         if cache_path.is_file():
             try:

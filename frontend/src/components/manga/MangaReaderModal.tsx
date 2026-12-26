@@ -12,7 +12,7 @@ import {
   type TranscodeQuality,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { Button, CloseRedButton, OptionGroup, Switch, useToast } from '../endfield';
+import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
 
 type ScaleMode = 'fit_screen' | 'fit_width' | 'fit_height' | 'original';
 type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
@@ -151,6 +151,9 @@ export function MangaReaderModal({
   const [paperTheme, setPaperTheme] = useState<PaperTheme>('dark');
   const [transcodeOn, setTranscodeOn] = useState(true);
   const [zoom, setZoom] = useState(100);
+  const [rotate, setRotate] = useState(0);
+  const [flipX, setFlipX] = useState(false);
+  const [mouseDragging, setMouseDragging] = useState(false);
 
   // Page turn slide animation & mobile touch drag state
   const [turnAnim, setTurnAnim] = useState<'' | 'next' | 'prev'>('');
@@ -163,6 +166,7 @@ export function MangaReaderModal({
   const [tocSubTab, setTocSubTab] = useState<'chapters' | 'pages'>('chapters');
   const [optsOpen, setOptsOpen] = useState(false);
   const [bookmarks, setBookmarks] = useState<BookmarkItem[]>([]);
+  const [bookmarkFilterQ, setBookmarkFilterQ] = useState('');
   const [widePages, setWidePages] = useState<Record<number, boolean>>({});
   const [failedPages, setFailedPages] = useState<Record<number, number>>({});
   const [scrubPage, setScrubPage] = useState<number | null>(null);
@@ -172,6 +176,14 @@ export function MangaReaderModal({
   const progBarRef = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const wheelLockUntilRef = useRef<number>(0);
+  const mousePanRef = useRef({
+    active: false,
+    moved: false,
+    startX: 0,
+    startY: 0,
+    scrollLeft: 0,
+    scrollTop: 0,
+  });
   const touchRef = useRef<{
     active: boolean;
     startX: number;
@@ -187,7 +199,15 @@ export function MangaReaderModal({
   const isRtl = readDir === 'rtl';
 
   const tcFormat = (settings.transcode_format || 'webp') as TranscodeFormat;
-  const tcQuality = (settings.transcode_quality || 'standard') as TranscodeQuality;
+  const rawTcQ = String(settings.transcode_quality || 'standard');
+  const tcQuality: TranscodeQuality = rawTcQ === 'high' || rawTcQ === 'lossless' ? rawTcQ : 'standard';
+
+  const stepZoom = useCallback((dir: 1 | -1) => {
+    setZoom(z => {
+      const snapped = dir > 0 ? Math.floor(z / 25) * 25 + 25 : Math.ceil(z / 25) * 25 - 25;
+      return Math.max(50, Math.min(300, snapped));
+    });
+  }, []);
 
   const chapterCount = useMemo(() => {
     if (!session) return 0;
@@ -230,6 +250,9 @@ export function MangaReaderModal({
     setPaperTheme('dark');
     setTranscodeOn(shouldTranscodeByDefault(settings));
     setZoom(100);
+    setRotate(0);
+    setFlipX(false);
+    setBookmarkFilterQ('');
     setDragX(0);
     setTurnAnim('');
     setChromeVisible(true);
@@ -418,14 +441,14 @@ export function MangaReaderModal({
     [pages.length, isSpread, offsetFirstPage, widePages, pageIdx, chapterIdx, isRtl],
   );
 
-  // Non-passive wheel listener: Ctrl+Wheel zoom + mouse wheel paging in single/spread modes (debounced ~210ms)
+  // Non-passive wheel listener: Ctrl+Wheel zoom (25% linear steps) + mouse wheel paging in single/spread modes
   useEffect(() => {
     const el = stageRef.current;
     if (!active || !el) return;
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
-        setZoom(z => Math.max(50, Math.min(260, z + (e.deltaY < 0 ? 12 : -12))));
+        stepZoom(e.deltaY < 0 ? 1 : -1);
         return;
       }
       if (isWebtoon || Math.abs(e.deltaY) < 4) return;
@@ -446,7 +469,43 @@ export function MangaReaderModal({
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [active, isWebtoon, stepForward, stepBackward]);
+  }, [active, isWebtoon, stepForward, stepBackward, stepZoom]);
+
+  // Mouse drag-to-pan when zoomed or content overflows viewport (#23)
+  useEffect(() => {
+    if (!active) return;
+    const onMove = (e: MouseEvent) => {
+      if (!mousePanRef.current.active) return;
+      const el = stageRef.current;
+      if (!el) return;
+      const dx = e.clientX - mousePanRef.current.startX;
+      const dy = e.clientY - mousePanRef.current.startY;
+      if (Math.hypot(dx, dy) > 5) {
+        mousePanRef.current.moved = true;
+      }
+      el.scrollLeft = mousePanRef.current.scrollLeft - dx;
+      el.scrollTop = mousePanRef.current.scrollTop - dy;
+    };
+    const onUp = () => {
+      if (!mousePanRef.current.active) return;
+      const wasMoved = mousePanRef.current.moved;
+      mousePanRef.current.active = false;
+      mousePanRef.current.moved = false;
+      setMouseDragging(false);
+      if (wasMoved) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 200);
+      }
+    };
+    window.addEventListener('mousemove', onMove);
+    window.addEventListener('mouseup', onUp);
+    return () => {
+      window.removeEventListener('mousemove', onMove);
+      window.removeEventListener('mouseup', onUp);
+    };
+  }, [active]);
 
   // Keyboard shortcuts: ONLY ← / → paging (+ Escape to close drawers/modal)
   useEffect(() => {
@@ -512,8 +571,28 @@ export function MangaReaderModal({
       .catch(() => {});
   };
 
-  const addCurrentBookmark = async () => {
+  const currentPageBookmark = useMemo(
+    () => bookmarks.find(bm => bm.chapter_index === chapterIdx && (bm.page_index || 0) === pageIdx) || null,
+    [bookmarks, chapterIdx, pageIdx],
+  );
+
+  const filteredBookmarks = useMemo(() => {
+    const q = bookmarkFilterQ.trim().toLowerCase();
+    if (!q) return bookmarks;
+    return bookmarks.filter(
+      bm =>
+        (bm.label || '').toLowerCase().includes(q) ||
+        (bm.chapter_title || '').toLowerCase().includes(q),
+    );
+  }, [bookmarks, bookmarkFilterQ]);
+
+  const toggleCurrentBookmark = async () => {
     if (!session) return;
+    if (currentPageBookmark) {
+      await removeBookmark(currentPageBookmark.id);
+      toast('已移除当前页书签');
+      return;
+    }
     const ch = session.sourceType === 'local' ? session.chapters?.[chapterIdx] : undefined;
     const label = `${currentChapterTitle} · P${pageIdx + 1}`;
     const pct = pages.length > 0 ? Math.round(((pageIdx + 1) / pages.length) * 100) : 0;
@@ -667,25 +746,37 @@ export function MangaReaderModal({
   const spreadSecond = hasSpreadPartner(pageIdx) ? pages[pageIdx + 1] : null;
   const zFactor = zoom / 100;
 
-  // Deterministic inline image sizing so switching scaleMode / zoom produces immediate visible changes
+  // Deterministic inline image sizing + rotate/flip transform
+  const extraTransform = (() => {
+    const parts: string[] = [];
+    if (scaleMode === 'original' && zoom !== 100) parts.push(`scale(${zFactor})`);
+    if (flipX) parts.push('scaleX(-1)');
+    if (rotate % 360 !== 0) parts.push(`rotate(${rotate}deg)`);
+    return parts.length > 0 ? parts.join(' ') : undefined;
+  })();
+
   const imgStyle: React.CSSProperties = (() => {
+    const base: React.CSSProperties = {
+      display: 'block',
+      transform: extraTransform,
+      transformOrigin: scaleMode === 'original' && zoom !== 100 ? 'top center' : 'center center',
+      transition: mouseDragging ? 'none' : 'transform 0.16s ease-out',
+    };
     if (scaleMode === 'fit_width') {
       const vw = spreadSecond ? 48 * zFactor : 96 * zFactor;
-      return { width: `${vw}vw`, height: 'auto', maxWidth: 'none', maxHeight: 'none', display: 'block' };
+      return { ...base, width: `${vw}vw`, height: 'auto', maxWidth: 'none', maxHeight: 'none' };
     }
     if (scaleMode === 'fit_height') {
       const vh = 92 * zFactor;
-      return { height: `${vh}vh`, width: 'auto', maxWidth: 'none', maxHeight: 'none', display: 'block' };
+      return { ...base, height: `${vh}vh`, width: 'auto', maxWidth: 'none', maxHeight: 'none' };
     }
     if (scaleMode === 'original') {
       return {
+        ...base,
         width: 'auto',
         height: 'auto',
         maxWidth: 'none',
         maxHeight: 'none',
-        display: 'block',
-        transform: zoom !== 100 ? `scale(${zFactor})` : undefined,
-        transformOrigin: 'top center',
       };
     }
     // fit_screen
@@ -693,21 +784,21 @@ export function MangaReaderModal({
       const vh = 90 * zFactor;
       const vw = (spreadSecond ? 47 : 95) * zFactor;
       return {
+        ...base,
         maxHeight: `${vh}vh`,
         maxWidth: `${vw}vw`,
         width: 'auto',
         height: `${vh}vh`,
         objectFit: 'contain',
-        display: 'block',
       };
     }
     return {
-      maxHeight: 'calc(100vh - 116px)',
+      ...base,
+      maxHeight: 'calc(100vh - 126px)',
       maxWidth: spreadSecond ? '47vw' : '95vw',
       width: 'auto',
       height: 'auto',
       objectFit: 'contain',
-      display: 'block',
     };
   })();
 
@@ -760,18 +851,25 @@ export function MangaReaderModal({
           ? 'mg-page-enter-prev'
           : '';
 
+  const toolBtnCls = (activeBtn = false) =>
+    `ef-pressable px-1.5 sm:px-2 py-1 ef-mono text-[11px] font-bold border whitespace-nowrap cursor-pointer ${
+      activeBtn
+        ? 'ef-active-accent bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
+        : 'bg-transparent hover:border-[#f3c704]'
+    }`;
+
   return createPortal(
     <div
       ref={rootRef}
       role="dialog"
       aria-modal="true"
-      className="fixed inset-0 z-[300] flex flex-col select-none"
+      className="ef-anim-fade fixed inset-0 z-[300] flex flex-col select-none"
       style={{ background: pal.bg, color: pal.fg }}
     >
       {/* Top Floating Tactical Bar */}
       {chromeVisible && (
         <div
-          className="absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 sm:gap-3"
+          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b border-t-[3px] border-t-[#f3c704] px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 sm:gap-3"
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
           <div className="min-w-0 flex items-center gap-2">
@@ -785,11 +883,31 @@ export function MangaReaderModal({
               </div>
             </div>
           </div>
-          {/* Exact unified top-right button order: + 书签 -> 书签 -> 目录 -> ⚙ 设置 -> × */}
+          {/* Unified top-right controls: Bookmark Icon -> 书签 -> 目录 -> ⚙ 设置 -> × */}
           <div className="flex items-center gap-1.5 shrink-0">
-            <Button size="sm" variant="outline" title="添加当前页书签" onClick={() => void addCurrentBookmark()}>
-              + 书签
-            </Button>
+            <button
+              type="button"
+              title={currentPageBookmark ? '取消当前页书签' : '添加当前页书签'}
+              aria-label={currentPageBookmark ? '取消当前页书签' : '添加当前页书签'}
+              onClick={() => void toggleCurrentBookmark()}
+              className={`ef-pressable w-[32px] h-[32px] p-0 inline-flex items-center justify-center border cursor-pointer ${
+                currentPageBookmark
+                  ? 'ef-active-accent bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
+                  : 'bg-transparent hover:border-[#f3c704]'
+              }`}
+              style={currentPageBookmark ? undefined : { color: pal.fg, borderColor: pal.border }}
+            >
+              <svg
+                viewBox="0 0 24 24"
+                width="16"
+                height="16"
+                fill={currentPageBookmark ? 'currentColor' : 'none'}
+                stroke="currentColor"
+                strokeWidth="2"
+              >
+                <path d="M6 3h12a1 1 0 0 1 1 1v17l-7-4-7 4V4a1 1 0 0 1 1-1z" />
+              </svg>
+            </button>
             <Button
               size="sm"
               variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'}
@@ -812,15 +930,36 @@ export function MangaReaderModal({
         </div>
       )}
 
-      {/* Main Viewport Stage */}
+      {/* Main Viewport Stage (with mouse drag-to-pan when zoomed/overflowing #23) */}
       <div
         ref={stageRef}
         onScroll={handleWebtoonScroll}
+        onMouseDown={e => {
+          if (e.button !== 0 || (e.target as HTMLElement).closest('button, a, input')) return;
+          const el = stageRef.current;
+          if (!el) return;
+          const canPan =
+            zoom > 100 ||
+            el.scrollWidth > el.clientWidth + 4 ||
+            el.scrollHeight > el.clientHeight + 4;
+          if (!canPan) return;
+          mousePanRef.current = {
+            active: true,
+            moved: false,
+            startX: e.clientX,
+            startY: e.clientY,
+            scrollLeft: el.scrollLeft,
+            scrollTop: el.scrollTop,
+          };
+          setMouseDragging(true);
+        }}
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
         onClick={e => handleTapZone(e.clientX)}
-        className="flex-1 w-full h-full overflow-y-auto overflow-x-auto touch-pan-y"
+        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto touch-pan-y ${
+          mouseDragging ? 'cursor-grabbing' : zoom > 100 || scaleMode !== 'fit_screen' ? 'cursor-grab' : ''
+        }`}
       >
         {loading ? (
           <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">正在加载页面...</div>
@@ -963,11 +1102,11 @@ export function MangaReaderModal({
         )}
       </div>
 
-      {/* Bottom Floating Control Bar (Clean — zero layout/direction buttons on bottom-left!) */}
+      {/* Bottom Floating Control Bar (VoiceHub Lightbox Rotate + View + 25% Linear Zoom parity #24) */}
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md border-t px-3 sm:px-5 py-2.5 flex flex-col gap-2"
+          className="ef-anim-bar-bottom absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md border-t px-3 sm:px-5 py-2.5 flex flex-col gap-2"
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
           {pages.length > 1 && (
@@ -1020,61 +1159,151 @@ export function MangaReaderModal({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-end gap-1.5">
-            <Button size="sm" variant="outline" onClick={() => setZoom(z => Math.max(50, z - 15))}>
-              -
-            </Button>
-            <span className="ef-mono text-[11px] font-bold min-w-[42px] text-center tabular-nums">{zoom}%</span>
-            <Button size="sm" variant="outline" onClick={() => setZoom(z => Math.min(260, z + 15))}>
-              +
-            </Button>
-            <Button size="sm" variant="outline" onClick={() => setZoom(100)}>
-              100%
-            </Button>
-            {session.sourceType === 'local' && (
-              <Button
-                size="sm"
-                variant={transcodeOn ? 'accent' : 'outline'}
-                onClick={() => setTranscodeOn(v => !v)}
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            {/* VoiceHub Lightbox parity: Rotate & View groups */}
+            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+              {!isWebtoon && (
+                <>
+                  <div
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                    style={{ borderColor: pal.border }}
+                  >
+                    <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
+                      旋转
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => setRotate(r => r - 90)}
+                      className={toolBtnCls()}
+                      style={{ borderColor: pal.border, color: pal.fg }}
+                    >
+                      ↺90°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setRotate(r => r + 90)}
+                      className={toolBtnCls()}
+                      style={{ borderColor: pal.border, color: pal.fg }}
+                    >
+                      ↻90°
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setFlipX(f => !f)}
+                      className={toolBtnCls(flipX)}
+                      style={flipX ? undefined : { borderColor: pal.border, color: pal.fg }}
+                    >
+                      ⇄翻转
+                    </button>
+                  </div>
+
+                  <div
+                    className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                    style={{ borderColor: pal.border }}
+                  >
+                    <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
+                      视图
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => handleScaleModeChange('fit_screen')}
+                      className={toolBtnCls(scaleMode === 'fit_screen')}
+                      style={scaleMode === 'fit_screen' ? undefined : { borderColor: pal.border, color: pal.fg }}
+                    >
+                      适应
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleScaleModeChange('fit_width')}
+                      className={toolBtnCls(scaleMode === 'fit_width')}
+                      style={scaleMode === 'fit_width' ? undefined : { borderColor: pal.border, color: pal.fg }}
+                    >
+                      铺满宽
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => handleScaleModeChange('original')}
+                      className={toolBtnCls(scaleMode === 'original')}
+                      style={scaleMode === 'original' ? undefined : { borderColor: pal.border, color: pal.fg }}
+                    >
+                      1:1
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+
+            <div className="flex flex-wrap items-center justify-end gap-1.5">
+              <div
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                style={{ borderColor: pal.border }}
               >
-                {transcodeOn ? tcFormat.toUpperCase() : '原图'}
-              </Button>
-            )}
-            {chapterCount > 1 && (
-              <>
+                <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
+                  缩放
+                </span>
+                <button
+                  type="button"
+                  onClick={() => stepZoom(-1)}
+                  className={toolBtnCls()}
+                  style={{ borderColor: pal.border, color: pal.fg }}
+                >
+                  −
+                </button>
+                <span className="ef-mono text-[11px] font-bold min-w-[40px] text-center tabular-nums">{zoom}%</span>
+                <button
+                  type="button"
+                  onClick={() => stepZoom(1)}
+                  className={toolBtnCls()}
+                  style={{ borderColor: pal.border, color: pal.fg }}
+                >
+                  +
+                </button>
+              </div>
+              {session.sourceType === 'local' && (
                 <Button
                   size="sm"
-                  variant="outline"
-                  disabled={chapterIdx <= 0}
-                  onClick={() => {
-                    setChapterIdx(c => Math.max(0, c - 1));
-                    setPageIdx(0);
-                  }}
+                  variant={transcodeOn ? 'accent' : 'outline'}
+                  onClick={() => setTranscodeOn(v => !v)}
                 >
-                  ← 上话
+                  {transcodeOn ? tcFormat.toUpperCase() : '原图'}
                 </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={chapterIdx >= chapterCount - 1}
-                  onClick={() => {
-                    setChapterIdx(c => Math.min(chapterCount - 1, c + 1));
-                    setPageIdx(0);
-                  }}
-                >
-                  下话 →
-                </Button>
-              </>
-            )}
+              )}
+              {chapterCount > 1 && (
+                <>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={chapterIdx <= 0}
+                    onClick={() => {
+                      setChapterIdx(c => Math.max(0, c - 1));
+                      setPageIdx(0);
+                    }}
+                  >
+                    ← 上话
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={chapterIdx >= chapterCount - 1}
+                    onClick={() => {
+                      setChapterIdx(c => Math.min(chapterCount - 1, c + 1));
+                      setPageIdx(0);
+                    }}
+                  >
+                    下话 →
+                  </Button>
+                </>
+              )}
+            </div>
           </div>
         </div>
       )}
 
-      {/* Top-Right Settings Popover (Contains ALL layout, direction, scale, gap & theme controls) */}
+      {/* Top-Right Settings Popover (Decision 3A: All controls stacked under sub-headings) */}
       {optsOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute top-[56px] right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5"
+          className="ef-anim-pop absolute top-[56px] right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5"
           style={{ background: pal.barBg, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
@@ -1082,7 +1311,7 @@ export function MangaReaderModal({
             <button
               type="button"
               onClick={() => setOptsOpen(false)}
-              className="border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
+              className="ef-pressable border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
               style={{ color: pal.fg }}
             >
               ✕
@@ -1102,8 +1331,8 @@ export function MangaReaderModal({
           </div>
 
           {!isWebtoon && (
-            <div className="flex items-center justify-between gap-2">
-              <span className="text-[12px] font-bold opacity-90">翻页方向</span>
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11.5px] font-bold opacity-80">翻页方向</span>
               <OptionGroup<ImageReaderDir>
                 value={readDir}
                 onChange={setReadDir}
@@ -1207,7 +1436,7 @@ export function MangaReaderModal({
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
-          className="absolute top-[54px] bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl"
+          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl"
           style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
@@ -1292,13 +1521,21 @@ export function MangaReaderModal({
 
           {drawerTab === 'bookmarks' && (
             <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <Button size="sm" variant="accent" onClick={() => void addCurrentBookmark()}>
-                + 添加当前页书签
-              </Button>
-              {bookmarks.length === 0 ? (
-                <div className="py-8 text-center text-[12px] opacity-65">暂无书签，点击上方按钮收藏当前页码。</div>
+              <SearchBar
+                prefix="FIND"
+                value={bookmarkFilterQ}
+                onChange={setBookmarkFilterQ}
+                placeholder="筛选书签页码或章节..."
+                className="w-full"
+              />
+              {filteredBookmarks.length === 0 ? (
+                <div className="py-8 text-center text-[12px] opacity-65">
+                  {bookmarks.length === 0
+                    ? '暂无书签，点击右上角书签图标即可收藏当前页码。'
+                    : '未找到匹配的书签记录。'}
+                </div>
               ) : (
-                bookmarks.map(bm => (
+                filteredBookmarks.map(bm => (
                   <div
                     key={bm.id}
                     className="shrink-0 p-2.5 border flex items-center justify-between gap-2"
@@ -1311,7 +1548,7 @@ export function MangaReaderModal({
                         setPageIdx(bm.page_index || 0);
                         setDrawerTab(null);
                       }}
-                      className="flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
+                      className="ef-pressable flex-1 min-w-0 text-left bg-transparent border-0 p-0 cursor-pointer"
                       style={{ color: pal.fg }}
                     >
                       <div className="text-[12.5px] font-bold truncate">{bm.label || bm.chapter_title}</div>
@@ -1322,7 +1559,7 @@ export function MangaReaderModal({
                     <button
                       type="button"
                       onClick={() => void removeBookmark(bm.id)}
-                      className="bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer shrink-0"
+                      className="ef-pressable bg-transparent border-0 text-[var(--danger)] text-[11px] font-bold cursor-pointer shrink-0"
                     >
                       删除
                     </button>

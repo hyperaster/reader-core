@@ -30,7 +30,7 @@ export function Panel({
 
   return (
     <div className={`bg-[var(--surface)] border border-[var(--border-strong)] shadow-[var(--card-shadow)] min-w-0 max-w-full ${className}`}>
-      <div className="flex items-center justify-between gap-3 px-4 py-2.5 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)]">
+      <div className="min-h-[48px] flex items-center justify-between gap-3 px-4 py-2 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)]">
         <div className="flex items-center gap-2.5 min-w-0">
           {idx && (
             <span className="ef-mono inline-flex items-center justify-center min-w-[28px] h-[22px] px-1.5 bg-[#f3c704] text-[#181a1f] text-[11px] font-extrabold tracking-[0.04em] shrink-0">
