@@ -91,7 +91,38 @@ def generate_placeholder_cover(key: str, title: str, badge: str) -> str:
     return key
 
 
-def transcode_page_webp(raw_bytes: bytes, quality: int = 84) -> bytes:
+_QUALITY_PROFILES: dict[str, dict[str, int]] = {
+    "low": {"max_w": 1080, "webp": 65, "avif": 52, "jpeg": 68},
+    "standard": {"max_w": 1440, "webp": 80, "avif": 65, "jpeg": 82},
+    "high": {"max_w": 2160, "webp": 90, "avif": 78, "jpeg": 90},
+    "lossless": {"max_w": 0, "webp": 96, "avif": 88, "jpeg": 95},
+}
+
+
+def transcode_page_image(
+    raw_bytes: bytes,
+    fmt: str = "webp",
+    quality_preset: str = "standard",
+    cache_key: str = "",
+) -> tuple[bytes, str]:
+    target_fmt = (fmt or "webp").lower()
+    if target_fmt not in ("webp", "avif", "jpeg"):
+        target_fmt = "webp"
+    prof = _QUALITY_PROFILES.get((quality_preset or "standard").lower(), _QUALITY_PROFILES["standard"])
+    ext = "jpg" if target_fmt == "jpeg" else target_fmt
+    mime_map = {"webp": "image/webp", "avif": "image/avif", "jpeg": "image/jpeg"}
+
+    cache_path: Path | None = None
+    if cache_key:
+        config.ensure_dirs()
+        ck = make_key(f"pg:{cache_key}:{target_fmt}:{quality_preset}")
+        cache_path = config.THUMBS_DIR / f"pg_{ck}.{ext}"
+        if cache_path.is_file():
+            try:
+                return cache_path.read_bytes(), mime_map[target_fmt]
+            except OSError:
+                pass
+
     with Image.open(io.BytesIO(raw_bytes)) as im:
         im = ImageOps.exif_transpose(im)
         if im.mode == "RGBA":
@@ -100,9 +131,40 @@ def transcode_page_webp(raw_bytes: bytes, quality: int = 84) -> bytes:
             im = bg
         elif im.mode != "RGB":
             im = im.convert("RGB")
+        max_w = prof["max_w"]
+        if max_w > 0 and im.width > max_w:
+            new_h = max(1, int(im.height * (max_w / float(im.width))))
+            im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
+
         buf = io.BytesIO()
-        im.save(buf, format="WEBP", quality=quality, method=1)
-        return buf.getvalue()
+        actual_fmt = target_fmt
+        try:
+            if target_fmt == "avif":
+                im.save(buf, format="AVIF", quality=prof["avif"], speed=6)
+            elif target_fmt == "jpeg":
+                im.save(buf, format="JPEG", quality=prof["jpeg"], optimize=True, progressive=True)
+            else:
+                im.save(buf, format="WEBP", quality=prof["webp"], method=1 if quality_preset != "lossless" else 4)
+        except Exception:
+            actual_fmt = "webp"
+            buf = io.BytesIO()
+            im.save(buf, format="WEBP", quality=prof["webp"], method=1)
+        out_bytes = buf.getvalue()
+
+    if cache_path and actual_fmt == target_fmt:
+        try:
+            tmp = cache_path.parent / f".tmp_{cache_path.stem}_{threading.get_ident()}.{ext}"
+            tmp.write_bytes(out_bytes)
+            os.replace(tmp, cache_path)
+        except OSError:
+            pass
+
+    return out_bytes, mime_map[actual_fmt]
+
+
+def transcode_page_webp(raw_bytes: bytes, quality: int = 84) -> bytes:
+    data, _ = transcode_page_image(raw_bytes, fmt="webp", quality_preset="standard")
+    return data
 
 
 def get_cache_stats() -> dict[str, int]:
@@ -137,6 +199,8 @@ def prune_orphan_thumbs(valid_hashes: set[str]) -> int:
             return 0
         removed = 0
         for p in config.THUMBS_DIR.glob("*.webp"):
+            if p.name.startswith("pg_"):
+                continue
             if p.name.startswith(".tmp_"):
                 try:
                     p.unlink(missing_ok=True)
@@ -160,8 +224,8 @@ def trim_thumb_cache() -> int:
             return 0
         items: list[tuple[float, int, Path]] = []
         total = 0
-        for p in config.THUMBS_DIR.glob("*.webp"):
-            if p.name.startswith(".tmp_"):
+        for p in config.THUMBS_DIR.iterdir():
+            if not p.is_file() or p.name.startswith(".tmp_"):
                 continue
             try:
                 st = p.stat()

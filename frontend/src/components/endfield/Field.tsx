@@ -4,12 +4,14 @@ interface FieldProps extends InputHTMLAttributes<HTMLInputElement> {
   label?: ReactNode;
   hint?: ReactNode;
   passwordToggle?: boolean;
+  optional?: boolean;
 }
 
 export function Field({
   label,
   hint,
   passwordToggle = false,
+  optional = false,
   type = 'text',
   className = '',
   ...rest
@@ -21,7 +23,12 @@ export function Field({
     <div className="flex flex-col gap-1.5 min-w-0">
       {label && (
         <label className="text-[12.5px] font-bold text-[var(--text)] flex items-center gap-2 flex-wrap">
-          {label}
+          <span>{label}</span>
+          {optional && (
+            <span className="px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-bold bg-[var(--surface-3)] text-[var(--text-3)] border border-[var(--border-strong)]">
+              可选
+            </span>
+          )}
         </label>
       )}
       <div className={passwordToggle ? 'flex gap-1.5 min-w-0' : 'min-w-0'}>

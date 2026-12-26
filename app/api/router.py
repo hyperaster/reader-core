@@ -15,13 +15,15 @@ from ..sources import downloader, plugin_loader, registry
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
 _USER_PREF_KEYS = (
     "browse_layout",
+    "card_density",
     "page_size",
     "default_reader_mode",
+    "default_reader_dir",
     "default_ebook_mode",
+    "transcode_mode",
+    "transcode_format",
+    "transcode_quality",
     "webp_transcode",
-    "show_card_badges",
-    "show_card_meta",
-    "category_reader_defaults",
 )
 
 
@@ -126,12 +128,15 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
             k: global_s.get(k)
             for k in (
                 "browse_layout",
+                "card_density",
                 "page_size",
                 "default_reader_mode",
+                "default_reader_dir",
                 "default_ebook_mode",
+                "transcode_mode",
+                "transcode_format",
+                "transcode_quality",
                 "webp_transcode",
-                "show_card_badges",
-                "show_card_meta",
                 "show_r18_default",
             )
         }
@@ -257,6 +262,20 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         val = iv if iv in (30, 50, 80, 100) else 30
                     elif k == "browse_layout":
                         val = val if val in ("pagination", "waterfall") else "pagination"
+                    elif k == "card_density":
+                        val = val if val in ("comfortable", "standard", "compact") else "standard"
+                    elif k == "default_reader_mode":
+                        val = val if val in ("single", "spread", "webtoon", "webtoon_gap") else "single"
+                    elif k == "default_reader_dir":
+                        val = val if val in ("rtl", "ltr") else "rtl"
+                    elif k == "default_ebook_mode":
+                        val = val if val in ("paginated", "scroll") else "paginated"
+                    elif k == "transcode_mode":
+                        val = val if val in ("always", "cellular", "off") else "always"
+                    elif k == "transcode_format":
+                        val = val if val in ("webp", "avif", "jpeg") else "webp"
+                    elif k == "transcode_quality":
+                        val = val if val in ("low", "standard", "high", "lossless") else "standard"
                     filtered[k] = val
             prefs = auth.update_user_prefs(uid, filtered)
             merged = _merge_user_settings(db.get_settings(), prefs, is_admin)
@@ -293,6 +312,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         "total_size_bytes": int(total["sz"]),
                         "reading_count": int(reading_cnt),
                         "completed_count": int(completed_cnt),
+                        "unread_count": max(0, int(total["c"]) - int(reading_cnt) - int(completed_cnt)),
                         "shelf_count": int(shelf_cnt),
                         "unread_cloud": int(unread_cloud),
                         "scan": scanner.get_scan_status(),
@@ -679,21 +699,34 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if m and method == "GET":
             ch_id = int(m.group(1))
             page_idx = int(m.group(2))
+            fmt_q = _q1(qs, "fmt", "").strip().lower()
+            qual_q = _q1(qs, "quality", "standard").strip().lower()
             want_webp = _q1(qs, "webp", "0") in ("1", "true", "yes")
+            if not fmt_q and want_webp:
+                fmt_q = "webp"
             crow = db.get_conn().execute("SELECT * FROM chapters WHERE id = ?", (ch_id,)).fetchone()
             if not crow:
                 return err_resp("章节不存在", 404)
             cpath = Path(crow["file_path"])
             cfmt = str(crow["format"])
+            cache_k = f"{ch_id}:{page_idx}:{int(crow['mtime'] or 0)}"
             if cfmt == "pdf":
                 dpi = max(96, min(240, int(_q1(qs, "dpi", "150") or 150)))
-                raw, mime = ebook_engine.render_pdf_page(cpath, page_idx, dpi=dpi, webp=want_webp)
+                raw, mime = ebook_engine.render_pdf_page(cpath, page_idx, dpi=dpi, webp=False)
+                if fmt_q in ("webp", "avif", "jpeg"):
+                    try:
+                        raw, mime = thumb_cache.transcode_page_image(
+                            raw, fmt=fmt_q, quality_preset=qual_q, cache_key=f"pdf:{cache_k}:{dpi}"
+                        )
+                    except Exception:
+                        pass
                 return bin_resp(raw, mime, cache_max_age=3600)
             raw, mime = archive_engine.read_page(cpath, cfmt, page_idx)
-            if want_webp and mime != "image/webp" and mime != "image/gif":
+            if fmt_q in ("webp", "avif", "jpeg") and mime != "image/gif":
                 try:
-                    raw = thumb_cache.transcode_page_webp(raw)
-                    mime = "image/webp"
+                    raw, mime = thumb_cache.transcode_page_image(
+                        raw, fmt=fmt_q, quality_preset=qual_q, cache_key=cache_k
+                    )
                 except Exception:
                     pass
             return bin_resp(raw, mime, cache_max_age=3600)
@@ -786,6 +819,43 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "POST" and path == "/api/reader/progress":
             data = _parse_json(body)
+            stype = str(data.get("source_type") or "local").strip().lower()
+            now = int(time.time())
+            if stype == "cloud":
+                csid = str(data.get("cloud_source_id") or "").strip()
+                crid = str(data.get("cloud_remote_id") or "").strip()
+                if not csid or not crid:
+                    return err_resp("缺少云端书源或作品 ID")
+                title = str(data.get("title") or crid)[:200]
+                cover_url = str(data.get("cover_url") or "")[:500]
+                ch_idx = max(0, int(data.get("chapter_index") or 0))
+                ch_title = str(data.get("chapter_title") or "")[:120]
+                page_idx = max(0, int(data.get("page_index") or 0))
+                total_pages = max(1, int(data.get("total_pages") or 1))
+                status = str(data.get("status") or "")
+                if status not in ("reading", "completed"):
+                    status = "completed" if page_idx + 1 >= total_pages else "reading"
+                with db.write_tx() as conn:
+                    conn.execute(
+                        """
+                        INSERT INTO user_cloud_progress (
+                            user_id, source_id, remote_id, title, cover_url,
+                            chapter_index, chapter_title, page_index, total_pages, status, updated_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        ON CONFLICT(user_id, source_id, remote_id) DO UPDATE SET
+                            title=CASE WHEN excluded.title != '' THEN excluded.title ELSE user_cloud_progress.title END,
+                            cover_url=CASE WHEN excluded.cover_url != '' THEN excluded.cover_url ELSE user_cloud_progress.cover_url END,
+                            chapter_index=excluded.chapter_index,
+                            chapter_title=excluded.chapter_title,
+                            page_index=excluded.page_index,
+                            total_pages=excluded.total_pages,
+                            status=excluded.status,
+                            updated_at=excluded.updated_at
+                        """,
+                        (uid, csid, crid, title, cover_url, ch_idx, ch_title, page_idx, total_pages, status, now),
+                    )
+                return json_resp({"ok": True})
+
             book_id = int(data.get("book_id") or 0)
             if book_id <= 0:
                 return err_resp("缺少 book_id")
@@ -798,7 +868,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             status = str(data.get("status") or "")
             if status not in ("reading", "completed"):
                 status = "completed" if (page_idx + 1 >= total_pages and scroll_pct >= 92.0) else "reading"
-            now = int(time.time())
             with db.write_tx() as conn:
                 conn.execute(
                     """
@@ -820,59 +889,99 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 )
             return json_resp({"ok": True})
 
-        # 5. History Endpoints (Per-User Isolated, Paginated)
+        # 5. History Endpoints (Per-User Isolated, Local + Cloud Split, Paginated & Clearable)
         if method == "GET" and path == "/api/history":
+            scope = _q1(qs, "scope", "all").strip().lower()
+            if scope not in ("all", "local", "cloud"):
+                scope = "all"
             page = max(1, int(_q1(qs, "page", "1") or 1))
             page_size = max(10, min(100, int(_q1(qs, "page_size", "40") or 40)))
             offset = (page - 1) * page_size
             conn = db.get_conn()
-            total_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ?",
-                    (uid,),
-                ).fetchone()["c"]
-            )
-            reading_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ? AND p.status = 'reading'",
-                    (uid,),
-                ).fetchone()["c"]
-            )
-            completed_cnt = int(
-                conn.execute(
-                    "SELECT COUNT(1) AS c FROM user_progress p JOIN books b ON b.id = p.book_id WHERE p.user_id = ? AND p.status = 'completed'",
-                    (uid,),
-                ).fetchone()["c"]
-            )
-            rows = conn.execute(
+
+            local_rows = conn.execute(
                 """
                 SELECT p.*, b.title, b.author, b.kind, b.format, b.rating_age, b.chapter_count, b.updated_at AS book_updated_at
                 FROM user_progress p
                 JOIN books b ON b.id = p.book_id
                 WHERE p.user_id = ?
                 ORDER BY p.updated_at DESC
-                LIMIT ? OFFSET ?
                 """,
-                (uid, page_size, offset),
+                (uid,),
             ).fetchall()
-            items = []
-            for r in rows:
+            cloud_rows = conn.execute(
+                """
+                SELECT cp.*, COALESCE(s.name, cp.source_id) AS source_name
+                FROM user_cloud_progress cp
+                LEFT JOIN sources s ON s.id = cp.source_id
+                WHERE cp.user_id = ?
+                ORDER BY cp.updated_at DESC
+                """,
+                (uid,),
+            ).fetchall()
+
+            local_items: list[dict[str, Any]] = []
+            for r in local_rows:
                 d = dict(r)
+                d["source_type"] = "local"
                 d["format_badge"] = _format_display_badge(str(d.get("format") or "dir"))
                 d["cover_url"] = f"/api/library/cover/{d['book_id']}?v={int(d.get('book_updated_at') or 0)}"
-                items.append(d)
+                local_items.append(d)
+
+            cloud_items: list[dict[str, Any]] = []
+            for r in cloud_rows:
+                d = dict(r)
+                d["source_type"] = "cloud"
+                d["book_id"] = 0
+                d["chapter_id"] = 0
+                d["scroll_pct"] = 0
+                d["format"] = "cloud"
+                d["format_badge"] = "CLOUD"
+                raw_cov = str(d.get("cover_url") or "")
+                if raw_cov.startswith(("http://", "https://")) and d.get("source_id"):
+                    d["cover_url"] = registry.make_signed_image_url(str(d["source_id"]), raw_cov)
+                cloud_items.append(d)
+
+            combined = local_items if scope == "local" else (cloud_items if scope == "cloud" else local_items + cloud_items)
+            combined.sort(key=lambda x: int(x.get("updated_at") or 0), reverse=True)
+            total_cnt = len(combined)
+            reading_cnt = sum(1 for x in combined if x.get("status") == "reading")
+            completed_cnt = sum(1 for x in combined if x.get("status") == "completed")
+            sliced = combined[offset : offset + page_size]
+
             return json_resp(
                 {
                     "ok": True,
-                    "items": items,
+                    "items": sliced,
                     "total": total_cnt,
+                    "local_count": len(local_items),
+                    "cloud_count": len(cloud_items),
                     "reading_count": reading_cnt,
                     "completed_count": completed_cnt,
                     "page": page,
                     "page_size": page_size,
-                    "has_more": (offset + len(items)) < total_cnt,
+                    "has_more": (offset + len(sliced)) < total_cnt,
                 }
             )
+
+        if method == "DELETE" and path == "/api/history":
+            scope = _q1(qs, "scope", "all").strip().lower()
+            with db.write_tx() as conn:
+                if scope in ("all", "local"):
+                    conn.execute("DELETE FROM user_progress WHERE user_id = ?", (uid,))
+                if scope in ("all", "cloud"):
+                    conn.execute("DELETE FROM user_cloud_progress WHERE user_id = ?", (uid,))
+            return json_resp({"ok": True})
+
+        if method == "DELETE" and path == "/api/history/cloud":
+            csid = _q1(qs, "source_id").strip()
+            crid = _q1(qs, "remote_id").strip()
+            with db.write_tx() as conn:
+                conn.execute(
+                    "DELETE FROM user_cloud_progress WHERE user_id = ? AND source_id = ? AND remote_id = ?",
+                    (uid, csid, crid),
+                )
+            return json_resp({"ok": True})
 
         m = re.fullmatch(r"/api/history/(\d+)", path)
         if m and method == "DELETE":
@@ -897,11 +1006,15 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                        b.title AS local_title, b.author AS local_author, b.kind AS local_kind,
                        b.format AS local_format, b.chapter_count AS local_chapters, b.page_count AS local_pages,
                        b.rating_age AS local_rating, b.lang AS local_lang, b.updated_at AS local_updated_at,
-                       p.chapter_title AS prog_chapter_title, p.page_index AS prog_page_index,
-                       p.total_pages AS prog_total_pages, p.status AS prog_status
+                       COALESCE(p.chapter_title, cp.chapter_title) AS prog_chapter_title,
+                       COALESCE(p.page_index, cp.page_index) AS prog_page_index,
+                       COALESCE(p.total_pages, cp.total_pages) AS prog_total_pages,
+                       COALESCE(p.status, cp.status) AS prog_status
                 FROM shelf_items si
                 LEFT JOIN books b ON b.id = si.book_id
                 LEFT JOIN user_progress p ON p.book_id = si.book_id AND p.user_id = si.user_id
+                LEFT JOIN user_cloud_progress cp ON cp.user_id = si.user_id AND si.item_type = 'cloud'
+                    AND cp.source_id = si.cloud_source_id AND cp.remote_id = si.cloud_remote_id
                 WHERE si.user_id = ?
                 ORDER BY si.added_at DESC
                 """,
@@ -1132,7 +1245,10 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         # ================== ADMIN-ONLY ROUTES (/api/admin/*) ==================
         if method == "POST" and path == "/api/admin/scan":
             data = _parse_json(body)
-            st = scanner.start_scan_async(force=bool(data.get("force", False)))
+            st = scanner.start_scan_async(
+                force=bool(data.get("force", False)),
+                scrape_after=bool(data.get("scrape", False)),
+            )
             return json_resp({"ok": True, "scan": st})
 
         if method == "GET" and path == "/api/admin/scan/status":

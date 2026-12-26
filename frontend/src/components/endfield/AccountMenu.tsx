@@ -47,8 +47,10 @@ export function AccountMenu({
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const right = Math.max(10, Math.round(window.innerWidth - rect.right));
-    const top = Math.min(window.innerHeight - 156, Math.round(rect.bottom + 4));
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const right = Math.max(8, Math.round(vw - rect.right));
+    const top = Math.min(vh - 156, Math.round(rect.bottom + 4));
     setPos({ right, top });
   }, []);
 
@@ -314,7 +316,7 @@ export function AccountMenu({
             required
           />
           <Field
-            label="新密码（至少 6 位）"
+            label="新登录密码"
             passwordToggle
             autoComplete="new-password"
             minLength={6}
@@ -323,7 +325,7 @@ export function AccountMenu({
               setNewPw(e.target.value);
               if (pwErr) setPwErr('');
             }}
-            hint="修改后当前登录凭证将自动刷新，其他设备旧会话自动失效。"
+            hint="密码长度不少于 6 位，保存后将刷新当前凭证并注销其余设备会话。"
             required
           />
           {pwErr && <div className="text-[12px] font-bold text-[var(--danger)]">{pwErr}</div>}

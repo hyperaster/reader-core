@@ -85,9 +85,8 @@ const SORT_OPTIONS = [
 export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChanged }: LibraryPageProps) {
   const { toast } = useToast();
   const browseLayout = settings.browse_layout || 'pagination';
+  const cardDensity = settings.card_density || 'standard';
   const pageSize = settings.page_size || 30;
-  const showBadges = settings.show_card_badges ?? true;
-  const showMeta = settings.show_card_meta ?? true;
 
   const [filters, setFilters] = useState<FilterState>(loadSavedFilters);
   const [searchDraft, setSearchDraft] = useState<string>(() => loadSavedFilters().q);
@@ -308,8 +307,6 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
     [totalPages],
   );
 
-  const catLabel = filters.kind === 'manga' ? '全部类型' : '全部分类';
-
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
@@ -331,20 +328,20 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
           sub={`漫画 ${stats?.manga_count ?? 0} · 文书 ${stats?.ebook_count ?? 0}`}
         />
         <KpiCard
-          label="METADATA // 已含简介"
-          value={stats?.scraped_count ?? 0}
-          sub={`总卷话 ${stats?.total_chapters ?? 0}`}
+          label="CHAPTERS // 总卷话数"
+          value={stats?.total_chapters ?? 0}
+          sub="全库索引卷与章节总数"
           accentGreen
         />
         <KpiCard
-          label="PROGRESS // 阅读中"
-          value={stats?.reading_count ?? 0}
-          sub={`已读完 ${stats?.completed_count ?? 0} 部`}
+          label="COMPLETED // 已读完"
+          value={stats?.completed_count ?? 0}
+          sub={`未读 ${stats?.unread_count ?? 0} 部`}
         />
         <KpiCard
           label="STORAGE // 馆藏体积"
           value={formatBytes(stats?.total_size_bytes ?? 0)}
-          sub={stats?.scan?.running ? '后台扫描索引进行中' : '全格式直读 + WEBP 缓存'}
+          sub={stats?.scan?.running ? '后台扫描索引进行中' : '本地书库原始文件总计'}
           accentGreen
         />
       </div>
@@ -395,15 +392,15 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
 
         {/* Dynamic Context-Aware Filter Dropdowns */}
         <div className="flex flex-wrap items-center gap-2 min-w-0">
-          {/* Category / Manga Genre: shown only when Manga or Ebook major kind is selected, dynamically from DB */}
-          {filters.kind !== '' && facets.categories.length > 0 && (
+          {/* Unified Genre / Category filter across All / Manga / Ebook */}
+          {facets.categories.length > 0 && (
             <Dropdown
               size="sm"
               value={filters.category}
               onChange={v => updateFilter('category', v)}
               active={Boolean(filters.category)}
               options={[
-                { value: '', label: catLabel },
+                { value: '', label: '全部类型' },
                 ...facets.categories.map(c => ({ value: c.name, label: `${c.name} (${c.count})` })),
               ]}
             />
@@ -519,13 +516,13 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
         </div>
       ) : (
         <>
-          <div className={`mg-poster-grid transition-opacity duration-150 ${loading ? 'opacity-60' : 'opacity-100'}`}>
+          <div
+            className={`mg-poster-grid density-${cardDensity} transition-opacity duration-150 ${loading ? 'opacity-60' : 'opacity-100'}`}
+          >
             {books.map(b => (
               <BookCard
                 key={b.id}
                 book={b}
-                showBadges={showBadges}
-                showMeta={showMeta}
                 onClick={() => onSelectBook(b.id)}
                 onToggleFavorite={handleToggleFavorite}
               />

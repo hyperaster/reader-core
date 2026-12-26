@@ -133,6 +133,7 @@ export interface LibraryStats {
   total_size_bytes: number;
   reading_count: number;
   completed_count: number;
+  unread_count?: number;
   shelf_count: number;
   unread_cloud: number;
   scan: ScanStatus;
@@ -220,6 +221,10 @@ export interface ShelfItem {
 }
 
 export interface HistoryItem extends ProgressInfo {
+  source_type?: 'local' | 'cloud';
+  source_id?: string;
+  source_name?: string;
+  remote_id?: string;
   book_id: number;
   title: string;
   author: string;
@@ -256,8 +261,13 @@ export interface DownloadJob {
   updated_at: number;
 }
 
-export type ImageReaderMode = 'rtl' | 'ltr' | 'rtl_spread' | 'ltr_spread' | 'webtoon' | 'webtoon_gap';
+export type ImageReaderMode = 'single' | 'spread' | 'webtoon' | 'webtoon_gap';
+export type ImageReaderDir = 'rtl' | 'ltr';
 export type EbookViewMode = 'paginated' | 'scroll';
+export type CardDensity = 'comfortable' | 'standard' | 'compact';
+export type TranscodeMode = 'always' | 'cellular' | 'off';
+export type TranscodeFormat = 'webp' | 'avif' | 'jpeg';
+export type TranscodeQuality = 'low' | 'standard' | 'high' | 'lossless';
 
 export interface AppSettings {
   library_root: string;
@@ -265,12 +275,15 @@ export interface AppSettings {
   scan_depth: number;
   auto_scan_hours: number;
   browse_layout: 'pagination' | 'waterfall';
+  card_density: CardDensity;
   page_size: number;
   default_reader_mode: ImageReaderMode;
+  default_reader_dir: ImageReaderDir;
   default_ebook_mode: EbookViewMode;
+  transcode_mode: TranscodeMode;
+  transcode_format: TranscodeFormat;
+  transcode_quality: TranscodeQuality;
   webp_transcode: boolean;
-  show_card_badges: boolean;
-  show_card_meta: boolean;
   thumb_cache_max_mb: number;
   extract_cache_max_mb: number;
   proxy_enabled: boolean;
@@ -290,7 +303,6 @@ export interface AppSettings {
   scrape_dlsite: boolean;
   skip_exam_scrape: boolean;
   stream_mode?: 'NTFY' | 'NONE';
-  category_reader_defaults?: Record<string, Record<string, unknown>>;
 }
 
 export interface ReaderSession {
@@ -298,6 +310,7 @@ export interface ReaderSession {
   sourceType: 'local' | 'cloud';
   bookId?: number;
   title: string;
+  coverUrl?: string;
   format: string;
   kind?: 'manga' | 'ebook';
   category?: string;
@@ -387,8 +400,11 @@ export const api = {
   bookDetail: (id: number) => req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`),
   updateBookMeta: (id: number, patch: Record<string, unknown>) =>
     req<{ ok: boolean; book: BookItem }>(`/api/admin/books/${id}`, { method: 'PUT', body: JSON.stringify(patch) }),
-  triggerScan: (force = false) =>
-    req<{ ok: boolean; scan: ScanStatus }>('/api/admin/scan', { method: 'POST', body: JSON.stringify({ force }) }),
+  triggerScan: (force = false, scrape = false) =>
+    req<{ ok: boolean; scan: ScanStatus }>('/api/admin/scan', {
+      method: 'POST',
+      body: JSON.stringify({ force, scrape }),
+    }),
   scanStatus: () => req<{ ok: boolean } & ScanStatus>('/api/admin/scan/status'),
 
   // Metadata Scraper
@@ -450,18 +466,27 @@ export const api = {
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
-  // History (paginated)
-  history: (page = 1, pageSize = 40) =>
+  // History (paginated, local/cloud split & clearable)
+  history: (page = 1, pageSize = 40, scope: 'all' | 'local' | 'cloud' = 'all') =>
     req<{
       ok: boolean;
       items: HistoryItem[];
       total: number;
+      local_count: number;
+      cloud_count: number;
       reading_count: number;
       completed_count: number;
       page: number;
       has_more: boolean;
-    }>(`/api/history?page=${page}&page_size=${pageSize}`),
+    }>(`/api/history?page=${page}&page_size=${pageSize}&scope=${scope}`),
   deleteHistory: (bookId: number) => req<{ ok: boolean }>(`/api/history/${bookId}`, { method: 'DELETE' }),
+  deleteCloudHistory: (sourceId: string, remoteId: string) =>
+    req<{ ok: boolean }>(
+      `/api/history/cloud?source_id=${encodeURIComponent(sourceId)}&remote_id=${encodeURIComponent(remoteId)}`,
+      { method: 'DELETE' },
+    ),
+  clearHistory: (scope: 'all' | 'local' | 'cloud' = 'all') =>
+    req<{ ok: boolean }>(`/api/history?scope=${scope}`, { method: 'DELETE' }),
 
   // Shelves
   shelves: () =>

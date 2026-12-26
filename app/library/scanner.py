@@ -37,6 +37,38 @@ _EBOOK_CATEGORY_ALIAS: dict[str, str] = {
     "FICTION": "小说",
 }
 
+# Known container directories under a unified library root that denote major kind + structure rather than a category
+_ROOT_CONTAINER_MAP: dict[str, tuple[str, str]] = {
+    "BOOK-EPUB": ("ebook", "categorized"),
+    "IMAGE-BOOK": ("ebook", "categorized"),
+    "EBOOK": ("ebook", "categorized"),
+    "EBOOKS": ("ebook", "categorized"),
+    "BOOK-MANGA": ("manga", "collections"),
+    "IMAGE-MANGA": ("manga", "collections"),
+    "MANGA": ("manga", "collections"),
+}
+
+_FORMAT_NOISE_CATS: set[str] = {
+    "EPUB",
+    "PDF",
+    "TXT",
+    "ZIP",
+    "CBZ",
+    "RAR",
+    "CBR",
+    "7Z",
+    "CB7",
+    "ARC",
+    "IMG",
+    "MANGA",
+    "BOOK",
+    "EBOOK",
+    "BOOK-EPUB",
+    "BOOK-MANGA",
+    "IMAGE-BOOK",
+    "IMAGE-MANGA",
+}
+
 # Manga work naming: C-AUTHOR-单行本-200101-Title  (also supports missing lang prefix & 商业本/PIXIV)
 _MANGA_NAME_RE = re.compile(
     r"^(?:(C|J|E)-)?([^-]+)-(单行本|同人志|合同本|商业志|商业本|同人CG|FANBOX|PIXIV|画集|短篇|杂志|图集)-(\d{6})-(.+)$"
@@ -89,8 +121,12 @@ def _dir_size(path: Path) -> int:
 
 def _clean_category_name(dirname: str) -> str:
     raw = dirname.strip()
+    if raw.upper() in _FORMAT_NOISE_CATS:
+        return ""
     m = _CAT_PREFIX_RE.match(raw)
     cleaned = m.group(1).strip() if m else raw
+    if cleaned.upper() in _FORMAT_NOISE_CATS:
+        return ""
     return _EBOOK_CATEGORY_ALIAS.get(cleaned, _EBOOK_CATEGORY_ALIAS.get(raw.upper(), cleaned))
 
 
@@ -1199,6 +1235,25 @@ def _walk_library(
             if not entry.is_dir():
                 continue
 
+            # Mode 0: Unified root container (e.g. /LIBRARY/BOOK-EPUB or /LIBRARY/BOOK-MANGA)
+            container_hint = _ROOT_CONTAINER_MAP.get(entry.name.upper())
+            if container_hint and structure == "auto" and depth == 0:
+                c_kind, c_struct = container_hint
+                _walk_library(
+                    entry,
+                    0,
+                    max_depth,
+                    force,
+                    seen,
+                    stats,
+                    library_name=library_name or entry.name,
+                    kind_hint=c_kind,
+                    structure=c_struct,
+                    category="",
+                    collection="",
+                )
+                continue
+
             # Mode 1: Collection container (e.g. AUTHOR-合集 / #MISC-合集 or top-level in structure='collections')
             col_match = _COLLECTION_DIR_RE.match(entry.name)
             if col_match or (structure == "collections" and depth == 0):
@@ -1359,7 +1414,7 @@ def resolve_library_roots(settings: dict[str, Any]) -> list[dict[str, str]]:
     return out
 
 
-def run_scan(force: bool = False) -> dict[str, Any]:
+def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
     with _scan_lock:
         if _scan_state["running"]:
             return dict(_scan_state)
@@ -1420,10 +1475,10 @@ def run_scan(force: bool = False) -> dict[str, Any]:
 
         thumb_cache.trim_thumb_cache()
 
-        if settings.get("auto_scrape") and (stats["added"] > 0 or stats["updated"] > 0):
+        if scrape_after or (settings.get("auto_scrape") and (stats["added"] > 0 or stats["updated"] > 0)):
             from ..metadata import scraper as meta_scraper
 
-            meta_scraper.start_scrape_missing_async(limit=100)
+            meta_scraper.start_scrape_missing_async(limit=300 if scrape_after else 100)
     except Exception as exc:
         stats["errors"].append(str(exc))
     finally:
@@ -1444,11 +1499,11 @@ def run_scan(force: bool = False) -> dict[str, Any]:
     return result
 
 
-def start_scan_async(force: bool = False) -> dict[str, Any]:
+def start_scan_async(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
     with _scan_lock:
         if _scan_state["running"]:
             return dict(_scan_state)
-    t = threading.Thread(target=run_scan, args=(force,), daemon=True, name="library-scanner")
+    t = threading.Thread(target=run_scan, args=(force, scrape_after), daemon=True, name="library-scanner")
     t.start()
     time.sleep(0.05)
     return get_scan_status()

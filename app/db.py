@@ -13,12 +13,15 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "scan_depth": 4,
     "auto_scan_hours": 6,
     "browse_layout": "pagination",
+    "card_density": "standard",
     "page_size": 30,
-    "default_reader_mode": "rtl",
+    "default_reader_mode": "single",
+    "default_reader_dir": "rtl",
     "default_ebook_mode": "paginated",
+    "transcode_mode": "always",
+    "transcode_format": "webp",
+    "transcode_quality": "standard",
     "webp_transcode": True,
-    "show_card_badges": True,
-    "show_card_meta": True,
     "thumb_cache_max_mb": 512,
     "extract_cache_max_mb": 1024,
     "proxy_enabled": False,
@@ -192,6 +195,22 @@ def init_db() -> None:
                 PRIMARY KEY (user_id, book_id)
             );
             CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON user_progress(user_id, updated_at DESC);
+
+            CREATE TABLE IF NOT EXISTS user_cloud_progress (
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                cover_url TEXT NOT NULL DEFAULT '',
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                chapter_title TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'reading',
+                updated_at INTEGER NOT NULL,
+                PRIMARY KEY (user_id, source_id, remote_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_cloud_progress_user_updated ON user_cloud_progress(user_id, updated_at DESC);
 
             CREATE TABLE IF NOT EXISTS user_book_prefs (
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,

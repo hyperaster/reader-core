@@ -117,6 +117,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
         mode: 'image',
         sourceType: 'cloud',
         title: it.title,
+        coverUrl: it.cover_url || '',
         format: 'CLOUD',
         cloudSourceId: it.cloud_source_id,
         cloudRemoteId: it.cloud_remote_id,
@@ -132,7 +133,8 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
   const activeGroup = shelves.find(s => s.id === activeShelfId) || null;
   const localCnt = items.filter(i => i.item_type === 'local').length;
   const cloudCnt = items.filter(i => i.item_type === 'cloud').length;
-  const unreadSum = items.reduce((acc, i) => acc + (i.unread_count || 0), 0);
+  const completedCnt = items.filter(i => i.prog_status === 'completed').length;
+  const unreadCnt = items.filter(i => i.prog_status !== 'completed').length;
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
@@ -143,10 +145,10 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <KpiCard label="BOOKSHELF // 书架总藏" value={items.length} sub={`共 ${shelves.length} 个分组`} />
-        <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub="本地漫画与文书" accentGreen />
-        <KpiCard label="CLOUD // 云端追更" value={cloudCnt} sub="支持定时轮询与通知" />
-        <KpiCard label="UNREAD // 未读新话" value={unreadSum} sub={`CBZ 归档队列 ${jobs.length} 条`} accentGreen />
+        <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub={`共 ${shelves.length} 个书架分组`} />
+        <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub={`归档队列 ${jobs.length} 条`} accentGreen />
+        <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="书架内已读完作品" />
+        <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="尚未读完的收藏条目" accentGreen />
       </div>
 
       {/* Shelf Group Tabs + Action Controls placed below KPI bar */}

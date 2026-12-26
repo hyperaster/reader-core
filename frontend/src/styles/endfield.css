@@ -240,6 +240,9 @@
 .ef-chamfer-btn {
   clip-path: polygon(0 0, calc(100% - 9px) 0, 100% 9px, 100% 100%, 0 100%);
 }
+.ef-active-accent {
+  clip-path: polygon(0 0, calc(100% - 8px) 0, 100% 8px, 100% 100%, 0 100%);
+}
 .ef-chamfer-card {
   clip-path: polygon(0 0, calc(100% - 16px) 0, 100% 16px, 100% 100%, 0 100%);
 }
@@ -264,6 +267,7 @@
 }
 [data-theme="light"] .ef-active-accent {
   color: #f3c704 !important;
+  box-shadow: inset 3px 0 0 #f3c704;
 }
 
 /* PRTS-Masked Framed Hero Banner */

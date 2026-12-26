@@ -15,16 +15,12 @@ export function StarIcon({ filled, size = 12 }: { filled: boolean; size?: number
 
 interface BookCardProps {
   book: BookItem;
-  showBadges?: boolean;
-  showMeta?: boolean;
   onClick: () => void;
   onToggleFavorite?: (book: BookItem) => void;
 }
 
 export function BookCard({
   book,
-  showBadges = true,
-  showMeta = true,
   onClick,
   onToggleFavorite,
 }: BookCardProps) {
@@ -72,17 +68,15 @@ export function BookCard({
         )}
 
         {/* Top-left: Format English badge */}
-        {showBadges && (
-          <span
-            className={`absolute top-[6px] left-[6px] h-[22px] px-1.5 inline-flex items-center ef-mono text-[10px] leading-none font-extrabold border ${
-              isEbook
-                ? 'bg-[rgba(24,26,31,0.88)] text-[#00ffa2] border-[rgba(0,255,162,0.5)]'
-                : 'bg-[rgba(24,26,31,0.88)] text-[#f3c704] border-[rgba(243,199,4,0.5)]'
-            }`}
-          >
-            {fmtBadge}
-          </span>
-        )}
+        <span
+          className={`absolute top-[6px] left-[6px] h-[22px] px-1.5 inline-flex items-center ef-mono text-[10px] leading-none font-extrabold border ${
+            isEbook
+              ? 'bg-[rgba(24,26,31,0.88)] text-[#00ffa2] border-[rgba(0,255,162,0.5)]'
+              : 'bg-[rgba(24,26,31,0.88)] text-[#f3c704] border-[rgba(243,199,4,0.5)]'
+          }`}
+        >
+          {fmtBadge}
+        </span>
 
         {/* Top-right: Exact VOICE HUB 22x22 square Star Favorite button */}
         {onToggleFavorite && (
@@ -104,20 +98,16 @@ export function BookCard({
         )}
 
         {/* Bottom-left: Read status English badge */}
-        {showBadges && (
-          <span
-            className={`absolute bottom-[6px] left-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold border ${statusBadge.cls}`}
-          >
-            {statusBadge.text}
-          </span>
-        )}
+        <span
+          className={`absolute bottom-[6px] left-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold border ${statusBadge.cls}`}
+        >
+          {statusBadge.text}
+        </span>
 
         {/* Bottom-right: Page count English badge */}
-        {showBadges && (
-          <span className="absolute bottom-[6px] right-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.88)] text-white/95 border border-white/20 tabular-nums">
-            {pagesLabel}
-          </span>
-        )}
+        <span className="absolute bottom-[6px] right-[6px] px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-extrabold bg-[rgba(18,20,25,0.88)] text-white/95 border border-white/20 tabular-nums">
+          {pagesLabel}
+        </span>
 
         {/* Thin progress strip along bottom edge */}
         {pct > 0 && (
@@ -135,41 +125,40 @@ export function BookCard({
           {book.title}
         </div>
 
-        {showMeta && (
-          <>
-            <div className="text-[11.5px] font-medium text-[var(--text-2)] truncate" title={book.author || ''}>
-              {book.author || (isEbook ? '文书馆藏' : '漫画馆藏')}
-            </div>
+        <div className="text-[11.5px] font-medium text-[var(--text-2)] truncate" title={book.author || ''}>
+          {book.author || (isEbook ? '文书馆藏' : '漫画馆藏')}
+        </div>
 
-            <div className="mt-auto pt-1 flex flex-wrap items-center gap-1">
-              {book.category && (
-                <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-2)] truncate max-w-[84px]">
-                  {book.category}
-                </span>
-              )}
-              {langCode && (
-                <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)]">
-                  {langCode}
-                </span>
-              )}
-              {book.rating_age === 'r18' && (
-                <span className="ef-mono text-[10px] font-extrabold px-1.5 py-[1px] bg-[var(--danger-bg)] border border-[var(--danger)] text-[var(--danger)]">
-                  R-18
-                </span>
-              )}
-              {book.rating_age === 'r15' && (
-                <span className="ef-mono text-[10px] font-extrabold px-1.5 py-[1px] bg-[rgba(255,184,0,0.14)] border border-[var(--warn)] text-[var(--warn)]">
-                  R-15
-                </span>
-              )}
-              {book.is_multi_volume && book.chapter_count > 1 && (
-                <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)] tabular-nums">
-                  {book.chapter_count}V
-                </span>
-              )}
-            </div>
-          </>
-        )}
+        <div className="mt-auto pt-1 flex flex-wrap items-center gap-1">
+          <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--surface-3)] border border-[var(--border-strong)] text-[var(--text-2)]">
+            {isEbook ? '文书' : '漫画'}
+          </span>
+          {book.category && (
+            <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-2)] truncate max-w-[84px]">
+              {book.category}
+            </span>
+          )}
+          {langCode && (
+            <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)]">
+              {langCode}
+            </span>
+          )}
+          {book.rating_age === 'r18' && (
+            <span className="ef-mono text-[10px] font-extrabold px-1.5 py-[1px] bg-[var(--danger-bg)] border border-[var(--danger)] text-[var(--danger)]">
+              R-18
+            </span>
+          )}
+          {book.rating_age === 'r15' && (
+            <span className="ef-mono text-[10px] font-extrabold px-1.5 py-[1px] bg-[rgba(255,184,0,0.14)] border border-[var(--warn)] text-[var(--warn)]">
+              R-15
+            </span>
+          )}
+          {book.is_multi_volume && book.chapter_count > 1 && (
+            <span className="ef-mono text-[10px] px-1.5 py-[1px] bg-[var(--surface-2)] border border-[var(--border)] text-[var(--text-3)] tabular-nums">
+              {book.chapter_count}V
+            </span>
+          )}
+        </div>
       </div>
     </article>
   );

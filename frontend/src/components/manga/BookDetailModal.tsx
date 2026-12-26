@@ -264,30 +264,13 @@ export function BookDetailModal({
       dismissOnBackdrop={mode === 'view'}
       headRight={
         book && isAdmin ? (
-          <div className="flex items-center gap-1.5">
-            <Button
-              size="sm"
-              variant={mode === 'scrape' ? 'accent' : 'outline'}
-              disabled={scraping}
-              onClick={() => {
-                if (mode === 'scrape') {
-                  setMode('view');
-                } else {
-                  setMode('scrape');
-                  if (candidates.length === 0) void runSearchCandidates(book.title);
-                }
-              }}
-            >
-              在线刮削
-            </Button>
-            <Button
-              size="sm"
-              variant={mode === 'edit' ? 'accent' : 'outline'}
-              onClick={() => setMode(m => (m === 'edit' ? 'view' : 'edit'))}
-            >
-              {mode === 'edit' ? '返回详情' : '编辑元数据'}
-            </Button>
-          </div>
+          <Button
+            size="sm"
+            variant={mode === 'edit' ? 'accent' : 'outline'}
+            onClick={() => setMode(m => (m === 'edit' ? 'view' : 'edit'))}
+          >
+            {mode === 'edit' ? '返回详情' : '编辑元数据'}
+          </Button>
         ) : undefined
       }
     >

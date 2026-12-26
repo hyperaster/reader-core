@@ -40,16 +40,19 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.1.4');
+  const [version, setVersion] = useState('0.1.5');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
+    card_density: 'standard',
     page_size: 30,
-    default_reader_mode: 'rtl',
+    default_reader_mode: 'single',
+    default_reader_dir: 'rtl',
     default_ebook_mode: 'paginated',
+    transcode_mode: 'always',
+    transcode_format: 'webp',
+    transcode_quality: 'standard',
     webp_transcode: true,
-    show_card_badges: true,
-    show_card_meta: true,
     stream_mode: 'NONE',
   });
 

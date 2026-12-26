@@ -38,7 +38,6 @@ const FONT_STACK: Record<EbookFont, string> = {
 export function EbookReaderModal({
   session,
   settings,
-  onSettingsUpdated,
   onClose,
   onProgressSaved,
 }: EbookReaderModalProps) {
@@ -86,13 +85,17 @@ export function EbookReaderModal({
   const pageFrameRef = useRef<HTMLDivElement>(null);
   const pageContentRef = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
-  const prefLoadedRef = useRef(false);
   const pendingInitialPctRef = useRef(0);
-
-  const catKey = useMemo(() => {
-    if (!session) return 'ebook:default';
-    return `ebook:${session.lang || 'ZH'}:${session.category || 'general'}`;
-  }, [session]);
+  const [dragX, setDragX] = useState(0);
+  const touchRef = useRef<{ active: boolean; startX: number; startY: number; startTime: number; axis: '' | 'x' | 'y'; moved: boolean }>({
+    active: false,
+    startX: 0,
+    startY: 0,
+    startTime: 0,
+    axis: '',
+    moved: false,
+  });
+  const suppressTapRef = useRef(false);
 
   const activeVolIndex = useMemo(() => {
     if (!session?.volumes || !activeVolId) return -1;
@@ -103,31 +106,10 @@ export function EbookReaderModal({
     session?.volumes && activeVolIndex >= 0 && activeVolIndex + 1 < session.volumes.length,
   );
 
-  // Persist reading mode & typography memory per-book + per-category
-  const persistReaderPref = useCallback(
-    (patch: Record<string, unknown>) => {
-      if (!session?.bookId || !prefLoadedRef.current) return;
-      void api.saveBookPrefs(session.bookId, patch).catch(() => {});
-      const nextCatDefaults = {
-        ...(settings.category_reader_defaults || {}),
-        [catKey]: {
-          ...((settings.category_reader_defaults || {})[catKey] || {}),
-          ...patch,
-        },
-      };
-      void api
-        .updatePrefs({ category_reader_defaults: nextCatDefaults })
-        .then(r => onSettingsUpdated?.(r.settings))
-        .catch(() => {});
-    },
-    [session?.bookId, catKey, settings.category_reader_defaults, onSettingsUpdated],
-  );
-
-  // Initialize session + load per-book memory & bookmarks
+  // Initialize session strictly from global default setting + load bookmarks (no per-book memory)
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
-    prefLoadedRef.current = false;
     setActiveVolId(session.volumeChapterId || 0);
     setChapterIdx(session.chapterIndex || 0);
     pendingInitialPctRef.current = session.initialScrollPct || 0;
@@ -136,32 +118,26 @@ export function EbookReaderModal({
     setChromeVisible(true);
     setSearchHits([]);
     setSearchQ('');
+    setDragX(0);
 
-    const catDef = ((settings.category_reader_defaults || {})[catKey] || {}) as Record<string, unknown>;
-    const applyPrefs = (p: Record<string, unknown>) => {
-      const vm = (p.viewMode || catDef.viewMode || settings.default_ebook_mode || 'paginated') as EbookViewMode;
-      setViewMode(vm === 'scroll' ? 'scroll' : 'paginated');
-      setColsMode((p.colsMode || catDef.colsMode || 'single') === 'double' ? 'double' : 'single');
-      setVerticalMode(Boolean(p.verticalMode ?? catDef.verticalMode ?? false));
-      const th = (p.ebookTheme || catDef.ebookTheme || (document.documentElement.dataset.theme === 'light' ? 'light' : 'dark')) as EbookTheme;
-      setEbookTheme(th in THEME_STYLE ? th : 'dark');
-      const ff = (p.fontFamily || catDef.fontFamily || 'sans') as EbookFont;
-      setFontFamily(ff in FONT_STACK ? ff : 'sans');
-      setFontSize(Number(p.fontSize || catDef.fontSize || 18));
-      setLineHeight(Number(p.lineHeight || catDef.lineHeight || 1.85));
-      setMarginPx(Number(p.marginPx || catDef.marginPx || 40));
-      setJustify(p.justify !== undefined ? Boolean(p.justify) : true);
-    };
+    setViewMode(settings.default_ebook_mode === 'scroll' ? 'scroll' : 'paginated');
+    setColsMode('single');
+    setVerticalMode(false);
+    setEbookTheme(document.documentElement.dataset.theme === 'light' ? 'light' : 'dark');
+    setFontFamily('sans');
+    setFontSize(18);
+    setLineHeight(1.85);
+    setMarginPx(40);
+    setJustify(true);
 
-    void Promise.all([
-      api.getBookPrefs(session.bookId).catch(() => ({ prefs: {} })),
-      api.listBookmarks(session.bookId).catch(() => ({ items: [] })),
-    ]).then(([pRes, bRes]) => {
-      if (cancelled) return;
-      applyPrefs(pRes.prefs || {});
-      setBookmarks(bRes.items || []);
-      prefLoadedRef.current = true;
-    });
+    void api
+      .listBookmarks(session.bookId)
+      .then(bRes => {
+        if (!cancelled) setBookmarks(bRes.items || []);
+      })
+      .catch(() => {
+        if (!cancelled) setBookmarks([]);
+      });
 
     return () => {
       cancelled = true;
@@ -332,27 +308,35 @@ export function EbookReaderModal({
     }
   }, [viewMode, verticalMode, subPage, chapterIdx, session?.volumes, activeVolIndex]);
 
-  // Keyboard shortcuts
+  // Keyboard shortcuts (works even when range slider / buttons had focus)
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
-      if (document.activeElement?.tagName === 'INPUT') return;
+      const activeEl = document.activeElement as HTMLElement | null;
+      const isTextInput =
+        activeEl &&
+        ((activeEl.tagName === 'INPUT' && (activeEl as HTMLInputElement).type !== 'range') ||
+          activeEl.tagName === 'TEXTAREA');
+      if (isTextInput) return;
+
       if (e.key === 'Escape') {
         if (drawerTab) setDrawerTab(null);
         else if (styleOpen) setStyleOpen(false);
         else onClose();
-      } else if (e.key === 'ArrowRight' || e.key === ' ') {
+      } else if (e.key === 'ArrowRight' || e.key === 'PageDown' || e.key === ' ') {
         e.preventDefault();
+        if (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'BUTTON') activeEl.blur();
         if (verticalMode) goPrev();
         else goNext();
-      } else if (e.key === 'ArrowLeft') {
+      } else if (e.key === 'ArrowLeft' || e.key === 'PageUp') {
         e.preventDefault();
+        if (activeEl?.tagName === 'INPUT' || activeEl?.tagName === 'BUTTON') activeEl.blur();
         if (verticalMode) goNext();
         else goPrev();
       }
     };
-    window.addEventListener('keydown', onKey);
-    return () => window.removeEventListener('keydown', onKey);
+    window.addEventListener('keydown', onKey, { capture: true });
+    return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [active, drawerTab, styleOpen, verticalMode, onClose, goNext, goPrev]);
 
   const addCurrentBookmark = async () => {
@@ -394,6 +378,7 @@ export function EbookReaderModal({
   const colWidth = isDouble ? Math.floor((vpSize.w - colGap) / 2) : vpSize.w;
 
   const handleStageTap = (clientX: number) => {
+    if (suppressTapRef.current) return;
     const w = window.innerWidth;
     if (clientX < 28 || clientX > w - 28) return;
     if (styleOpen) {
@@ -412,6 +397,61 @@ export function EbookReaderModal({
       }
     }
     setChromeVisible(v => !v);
+  };
+
+  const onPaginatedTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length !== 1) {
+      touchRef.current.active = false;
+      return;
+    }
+    const t = e.touches[0];
+    if (t.clientX < 28 || t.clientX > window.innerWidth - 28) {
+      touchRef.current.active = false;
+      return;
+    }
+    touchRef.current = {
+      active: true,
+      startX: t.clientX,
+      startY: t.clientY,
+      startTime: Date.now(),
+      axis: '',
+      moved: false,
+    };
+    setDragX(0);
+  };
+
+  const onPaginatedTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchRef.current.active || e.touches.length !== 1) return;
+    const t = e.touches[0];
+    const dx = t.clientX - touchRef.current.startX;
+    const dy = t.clientY - touchRef.current.startY;
+    if (!touchRef.current.axis) {
+      if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+      touchRef.current.axis = Math.abs(dx) > Math.abs(dy) * 1.15 ? 'x' : 'y';
+    }
+    if (touchRef.current.axis === 'x') {
+      touchRef.current.moved = true;
+      setDragX(Math.max(-160, Math.min(160, dx * 0.72)));
+    }
+  };
+
+  const onPaginatedTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (!touchRef.current.active) return;
+    const { startX, startTime, axis, moved } = touchRef.current;
+    touchRef.current.active = false;
+    setDragX(0);
+    if (axis !== 'x' || !moved) return;
+    const endX = e.changedTouches[0]?.clientX ?? startX;
+    const dx = endX - startX;
+    const dt = Math.max(1, Date.now() - startTime);
+    if (Math.abs(dx) > 46 || Math.abs(dx) / dt > 0.35) {
+      suppressTapRef.current = true;
+      window.setTimeout(() => {
+        suppressTapRef.current = false;
+      }, 260);
+      if (dx < 0) goNext();
+      else goPrev();
+    }
   };
 
   const onScroll = () => {
@@ -479,6 +519,9 @@ export function EbookReaderModal({
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
           onClick={e => handleStageTap(e.clientX)}
+          onTouchStart={onPaginatedTouchStart}
+          onTouchMove={onPaginatedTouchMove}
+          onTouchEnd={onPaginatedTouchEnd}
           className="flex-1 min-h-0 w-full flex flex-col justify-center overflow-hidden relative"
           style={{ padding: `20px ${Math.max(16, marginPx)}px 16px` }}
         >
@@ -494,8 +537,8 @@ export function EbookReaderModal({
                 fontSize: `${fontSize}px`,
                 lineHeight,
                 textAlign: justify ? 'justify' : 'left',
-                transform: `translateX(-${subPage * (vpSize.w + colGap)}px)`,
-                transition: 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
+                transform: `translateX(${dragX - subPage * (vpSize.w + colGap)}px)`,
+                transition: dragX !== 0 ? 'none' : 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
               <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
@@ -596,22 +639,16 @@ export function EbookReaderModal({
             <div className="flex items-center gap-2 flex-wrap">
               <OptionGroup<EbookViewMode>
                 value={viewMode}
-                onChange={v => {
-                  setViewMode(v);
-                  persistReaderPref({ viewMode: v });
-                }}
+                onChange={setViewMode}
                 options={[
-                  { value: 'paginated', label: '分页翻页' },
+                  { value: 'paginated', label: '分页翻阅' },
                   { value: 'scroll', label: '连续滚动' },
                 ]}
               />
               {viewMode === 'paginated' && !verticalMode && (
                 <OptionGroup<EbookCols>
                   value={colsMode}
-                  onChange={v => {
-                    setColsMode(v);
-                    persistReaderPref({ colsMode: v });
-                  }}
+                  onChange={setColsMode}
                   options={[
                     { value: 'single', label: '单栏' },
                     { value: 'double', label: '双栏' },
@@ -621,11 +658,7 @@ export function EbookReaderModal({
               <Button
                 size="sm"
                 variant={verticalMode ? 'accent' : 'outline'}
-                onClick={() => {
-                  const next = !verticalMode;
-                  setVerticalMode(next);
-                  persistReaderPref({ verticalMode: next });
-                }}
+                onClick={() => setVerticalMode(v => !v)}
               >
                 {verticalMode ? '竖排 ON' : '横排'}
               </Button>
@@ -650,7 +683,7 @@ export function EbookReaderModal({
           style={{ background: pal.barBg, borderColor: pal.border }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
-            <span className="ef-mono text-[11px] font-bold tracking-[0.08em]">APPEARANCE // 排版与主题（单书记忆）</span>
+            <span className="ef-mono text-[11px] font-bold tracking-[0.08em]">APPEARANCE // 排版与主题</span>
             <button
               type="button"
               onClick={() => setStyleOpen(false)}
@@ -668,10 +701,7 @@ export function EbookReaderModal({
                 <button
                   key={t}
                   type="button"
-                  onClick={() => {
-                    setEbookTheme(t);
-                    persistReaderPref({ ebookTheme: t });
-                  }}
+                  onClick={() => setEbookTheme(t)}
                   className="py-2 text-[11.5px] font-bold border cursor-pointer"
                   style={{
                     background: THEME_STYLE[t].bg,
@@ -690,10 +720,7 @@ export function EbookReaderModal({
             <span className="ef-mono text-[10.5px] opacity-70">FONT // 字体族</span>
             <OptionGroup<EbookFont>
               value={fontFamily}
-              onChange={v => {
-                setFontFamily(v);
-                persistReaderPref({ fontFamily: v });
-              }}
+              onChange={setFontFamily}
               options={[
                 { value: 'sans', label: '无衬线黑体' },
                 { value: 'serif', label: '宋体明朝' },
@@ -705,26 +732,10 @@ export function EbookReaderModal({
           <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
             <span>字号 ({fontSize}PX)</span>
             <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.max(13, fontSize - 1);
-                  setFontSize(n);
-                  persistReaderPref({ fontSize: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.max(13, n - 1))}>
                 A-
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.min(30, fontSize + 1);
-                  setFontSize(n);
-                  persistReaderPref({ fontSize: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setFontSize(n => Math.min(30, n + 1))}>
                 A+
               </Button>
             </div>
@@ -733,26 +744,10 @@ export function EbookReaderModal({
           <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
             <span>行距 ({lineHeight.toFixed(2)})</span>
             <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.max(1.35, Number((lineHeight - 0.1).toFixed(2)));
-                  setLineHeight(n);
-                  persistReaderPref({ lineHeight: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setLineHeight(n => Math.max(1.35, Number((n - 0.1).toFixed(2))))}>
                 -
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.min(2.5, Number((lineHeight + 0.1).toFixed(2)));
-                  setLineHeight(n);
-                  persistReaderPref({ lineHeight: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setLineHeight(n => Math.min(2.5, Number((n + 0.1).toFixed(2))))}>
                 +
               </Button>
             </div>
@@ -761,26 +756,10 @@ export function EbookReaderModal({
           <div className="flex items-center justify-between gap-2 ef-mono text-[11px]">
             <span>页边距 ({marginPx}PX)</span>
             <div className="flex items-center gap-1.5">
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.max(16, marginPx - 12);
-                  setMarginPx(n);
-                  persistReaderPref({ marginPx: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setMarginPx(n => Math.max(16, n - 12))}>
                 窄
               </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  const n = Math.min(120, marginPx + 12);
-                  setMarginPx(n);
-                  persistReaderPref({ marginPx: n });
-                }}
-              >
+              <Button size="sm" variant="outline" onClick={() => setMarginPx(n => Math.min(120, n + 12))}>
                 宽
               </Button>
             </div>
@@ -788,13 +767,7 @@ export function EbookReaderModal({
 
           <div className="flex items-center justify-between gap-2 text-[12px] font-bold">
             <span>两端对齐</span>
-            <Switch
-              checked={justify}
-              onCheckedChange={v => {
-                setJustify(v);
-                persistReaderPref({ justify: v });
-              }}
-            />
+            <Switch checked={justify} onCheckedChange={setJustify} />
           </div>
         </div>
       )}

@@ -313,7 +313,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         <KpiCard label="PLUGINS // 已装插件" value={sources.length} sub="独立目录持久化装载" />
         <KpiCard label="ONLINE // 健康可用" value={onlineCount} sub="最近一次测速通过" accentGreen />
         <KpiCard label="ACTIVE // 已启用" value={enabledCount} sub="参与聚合检索与追更" />
-        <KpiCard label="RESULTS // 检索命中" value={cloudItems.length} sub="支持在线阅读与 CBZ 归档" accentGreen />
+        <KpiCard label="DISABLED // 已禁用" value={Math.max(0, sources.length - enabledCount)} sub="已停用的云端扩展插件" accentGreen />
       </div>
 
       {/* Sub-view switcher & plugin action toolbar */}
@@ -621,6 +621,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                       mode: 'image',
                       sourceType: 'cloud',
                       title: cloudDetail.title,
+                      coverUrl: cloudDetail.cover_url || '',
                       format: 'CLOUD',
                       cloudSourceId: cloudDetail.source_id,
                       cloudRemoteId: cloudDetail.remote_id,
@@ -650,6 +651,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                         mode: 'image',
                         sourceType: 'cloud',
                         title: cloudDetail.title,
+                        coverUrl: cloudDetail.cover_url || '',
                         format: 'CLOUD',
                         cloudSourceId: cloudDetail.source_id,
                         cloudRemoteId: cloudDetail.remote_id,
