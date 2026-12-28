@@ -26,9 +26,20 @@ class ReaderHubHandler(BaseHTTPRequestHandler):
     def log_message(self, format: str, *args: object) -> None:
         return
 
+    def _unread_body(self) -> bool:
+        if self.headers.get("Transfer-Encoding"):
+            return True
+        raw_cl = self.headers.get("Content-Length")
+        try:
+            clen = int(raw_cl or "0")
+        except (TypeError, ValueError):
+            return True
+        return clen > 0 and not getattr(self, "_body_consumed", False)
+
     def _read_body(self) -> tuple[bytes, int]:
         raw_cl = self.headers.get("Content-Length")
         if not raw_cl:
+            self._body_consumed = True
             return b"", 0
         try:
             clen = int(raw_cl)
@@ -39,8 +50,11 @@ class ReaderHubHandler(BaseHTTPRequestHandler):
         if clen > _MAX_BODY_BYTES:
             return b"", 413
         if clen == 0:
+            self._body_consumed = True
             return b"", 0
-        return self.rfile.read(clen), 0
+        raw = self.rfile.read(clen)
+        self._body_consumed = True
+        return raw, 0
 
     def _send_bytes(
         self,
@@ -54,6 +68,9 @@ class ReaderHubHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(data)))
         self.send_header("X-Content-Type-Options", "nosniff")
+        if self._unread_body():
+            self.send_header("Connection", "close")
+            self.close_connection = True
         if extra_headers:
             for k, v in extra_headers.items():
                 self.send_header(k, v)
@@ -93,6 +110,7 @@ class ReaderHubHandler(BaseHTTPRequestHandler):
         self._send_bytes(200, target.read_bytes(), mime, {"Cache-Control": cache}, head_only=head_only)
 
     def _dispatch(self, method: str) -> None:
+        self._body_consumed = False
         try:
             if self.path.startswith("/api/") or self.path == "/api":
                 hdrs = {k.lower(): v for k, v in self.headers.items()}

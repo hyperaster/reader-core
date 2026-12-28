@@ -48,6 +48,42 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "skip_exam_scrape": True,
 }
 
+_INT_SETTING_SPECS: dict[str, tuple[int, int, int]] = {
+    # key: (default, min, max)
+    "scan_depth": (4, 1, 8),
+    "auto_scan_hours": (6, 0, 168),
+    "webtoon_gap_px": (12, 0, 20),
+    "thumb_cache_max_mb": (512, 32, 65536),
+    "extract_cache_max_mb": (1024, 32, 131072),
+    "cloud_poll_hours": (4, 0, 168),
+}
+
+
+def _sanitize_setting_value(key: str, value: Any) -> Any:
+    if key in _INT_SETTING_SPECS:
+        default, lo, hi = _INT_SETTING_SPECS[key]
+        try:
+            if isinstance(value, bool):
+                raise ValueError
+            n = int(value)
+        except (TypeError, ValueError):
+            return default
+        return max(lo, min(hi, n))
+    if key == "page_size":
+        try:
+            n = int(value)
+        except (TypeError, ValueError):
+            return 30
+        return n if n in (30, 50, 80, 100) else 30
+    if key == "browse_layout":
+        return value if value in ("pagination", "waterfall") else "pagination"
+    if key == "card_density":
+        return value if value in ("comfortable", "standard", "compact") else "standard"
+    if key == "transcode_quality":
+        return value if value in ("standard", "high", "lossless") else "standard"
+    return value
+
+
 _local = threading.local()
 _write_lock = threading.RLock()
 
@@ -362,8 +398,9 @@ def get_settings() -> dict[str, Any]:
             pass
     if not str(out.get("ntfy_host") or "").strip() and legacy_ntfy_url:
         out["ntfy_host"] = legacy_ntfy_url
-    if str(out.get("transcode_quality") or "").lower() not in ("standard", "high", "lossless"):
-        out["transcode_quality"] = "standard"
+    for k in list(out.keys()):
+        if k in _INT_SETTING_SPECS or k in ("page_size", "browse_layout", "card_density", "transcode_quality"):
+            out[k] = _sanitize_setting_value(k, out.get(k))
     return out
 
 
@@ -373,6 +410,7 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         for k, v in patch.items():
             if k not in DEFAULT_SETTINGS:
                 continue
+            v = _sanitize_setting_value(k, v)
             cur[k] = v
             conn.execute(
                 "INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",

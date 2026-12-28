@@ -384,7 +384,15 @@ def _upsert_book_and_chapters(
     now = int(time.time())
     conn = db.get_conn()
     existing = conn.execute("SELECT * FROM books WHERE root_path = ?", (root_path,)).fetchone()
-    cover_key = thumb_cache.make_key(f"book:{root_path}")
+    cover_fp = str(cover_path or "")
+    if cover_fp:
+        try:
+            cov_st = Path(cover_fp).stat()
+            cover_fp = f"{cover_fp}:{cov_st.st_mtime_ns}:{cov_st.st_size}"
+        except OSError:
+            pass
+    cover_key = thumb_cache.make_key(f"book:{root_path}:{cover_fp}:{float(dir_mtime):.3f}")
+    old_cover_key = str(existing["cover_hash"] or "") if existing else ""
 
     total_pages = (
         total_pages_override
@@ -502,6 +510,11 @@ def _upsert_book_and_chapters(
             book_id = int(cur.lastrowid)
             _sync_chapters_preserving_ids(wconn, book_id, chapters_data, now)
             action = "added"
+    if old_cover_key and old_cover_key != cover_key:
+        try:
+            (config.THUMBS_DIR / f"{old_cover_key}.webp").unlink(missing_ok=True)
+        except OSError:
+            pass
     return action
 
 
@@ -1192,7 +1205,14 @@ def _walk_library(
     category: str = "",
     collection: str = "",
 ) -> None:
-    if depth > max_depth or not root.exists() or not root.is_dir():
+    if depth > max_depth:
+        try:
+            if root.exists() and root.is_dir():
+                stats["depth_truncated"] = True
+        except OSError:
+            stats["depth_truncated"] = True
+        return
+    if not root.exists() or not root.is_dir():
         return
     if structure == "works":
         _walk_works_container(
@@ -1429,13 +1449,13 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
             }
         )
 
-    stats: dict[str, Any] = {"scanned": 0, "added": 0, "updated": 0, "removed": 0, "errors": []}
+    stats: dict[str, Any] = {"scanned": 0, "added": 0, "updated": 0, "removed": 0, "errors": [], "depth_truncated": False}
     try:
         settings = db.get_settings()
         roots = resolve_library_roots(settings)
         max_depth = max(1, min(8, int(settings.get("scan_depth") or 4)))
         seen: set[str] = set()
-        active_roots: list[Path] = []
+        active_roots: list[tuple[Path, bool]] = []
         offline_roots: list[Path] = []
 
         for rcfg in roots:
@@ -1444,7 +1464,8 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 stats["errors"].append(f"书库目录不存在: {lib_root}")
                 offline_roots.append(lib_root)
                 continue
-            active_roots.append(lib_root)
+            err_before = len(stats["errors"])
+            trunc_before = bool(stats.get("depth_truncated"))
             _walk_library(
                 lib_root,
                 0,
@@ -1456,8 +1477,11 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 kind_hint=rcfg["kind_hint"],
                 structure=rcfg["structure"],
             )
+            root_complete = (len(stats["errors"]) == err_before) and (bool(stats.get("depth_truncated")) == trunc_before)
+            active_roots.append((lib_root, root_complete))
 
         if active_roots:
+            complete_roots = [ar for ar, ok in active_roots if ok]
             def _within_active_root(book_path: str) -> bool:
                 try:
                     bp = Path(book_path).resolve()
@@ -1469,7 +1493,7 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                             return False
                     except ValueError:
                         continue
-                for ar in active_roots:
+                for ar in complete_roots:
                     try:
                         if os.path.commonpath([str(bp), str(ar)]) == str(ar):
                             return True
@@ -1490,6 +1514,8 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                     for bid in to_delete:
                         wconn.execute("DELETE FROM books WHERE id = ?", (bid,))
                 stats["removed"] = len(to_delete)
+            if any(not ok for _, ok in active_roots):
+                stats["errors"].append("部分书库扫描不完整（存在访问错误或超出扫描深度），已跳过对应根目录的缺失条目清理")
 
             valid_hashes = {
                 str(r["cover_hash"])

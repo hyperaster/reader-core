@@ -1,12 +1,13 @@
 import base64
 import json
 import re
+import sqlite3
 import time
 from pathlib import Path
 from typing import Any
 from urllib.parse import parse_qs, unquote, urlparse
 
-from .. import APP_NAME, APP_VERSION, auth, config, db
+from .. import APP_NAME, APP_VERSION, auth, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
 from ..metadata import scraper as meta_scraper
@@ -213,12 +214,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
     path = parsed.path.rstrip("/") or "/"
     qs = parse_qs(parsed.query, keep_blank_values=True)
     is_https = req_headers.get("x-forwarded-proto", "").lower() == "https"
-    client_ip = (
-        req_headers.get("x-forwarded-for", "").split(",")[0].strip()
-        or req_headers.get("x-real-ip", "").strip()
-        or req_headers.get("x-remote-addr", "").strip()
-        or "unknown"
-    )
+    # Prefer the socket peer address injected by the HTTP handler; never let a caller spoof XFF to reset rate limits.
+    client_ip = req_headers.get("x-remote-addr", "").strip() or "unknown"
 
     try:
         # 1. Public Health & Auth endpoints
@@ -260,12 +257,11 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             uname = str(data.get("username") or "").strip()
             pw = str(data.get("password") or "")
             rl_key = f"{client_ip}|{uname.lower()}"
-            allowed, retry_sec = auth.check_login_rate_limit(rl_key)
+            allowed, retry_sec = auth.begin_login_attempt(rl_key)
             if not allowed:
                 return err_resp(f"登录失败次数过多，请 {retry_sec} 秒后再试", 429)
             raw_u = auth.get_user_by_username(uname)
             if not raw_u or not auth.verify_password(pw, raw_u["password_hash"]):
-                auth.record_login_failure(rl_key)
                 return err_resp("账号或密码错误", 401)
             auth.clear_login_failures(rl_key)
             user = auth.get_user_by_id(int(raw_u["id"]))
@@ -501,7 +497,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             author_f = _q1(qs, "author").strip()
             lang_f = (_q1(qs, "lang") or _q1(qs, "language")).strip().upper()
             sort = _q1(qs, "sort", "updated_desc").strip().lower()
-            page = max(1, int(_q1(qs, "page", "1") or 1))
+            page = max(1, min(100000, int(_q1(qs, "page", "1") or 1)))
             page_size = max(1, min(100, int(_q1(qs, "page_size", "30") or 30)))
 
             where_sql, params = _build_books_where(
@@ -717,7 +713,10 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                             target_path = Path(crow["file_path"]) if crow else Path(brow["root_path"])
                             target_fmt = str(crow["format"]) if crow else fmt
                             if target_fmt == "epub":
-                                raw_cov = ebook_engine.read_epub_cover(target_path)
+                                try:
+                                    raw_cov = ebook_engine.read_epub_cover(target_path)
+                                except Exception:
+                                    raw_cov = None
                             elif target_fmt == "pdf":
                                 try:
                                     raw_cov, _ = ebook_engine.render_pdf_page(target_path, 0, dpi=96, webp=False)
@@ -750,6 +749,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if m and method == "POST":
             book_id = int(m.group(1))
             data = _parse_json(body)
+            if not db.get_conn().execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone():
+                return err_resp("图书不存在", 404)
             now = int(time.time())
             with db.write_tx() as wconn:
                 cur = wconn.execute(
@@ -870,10 +871,20 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
             bpath, fmt, display_title, vol_ch_id = _resolve_ebook_target(book_id, vol_ch_id)
             if fmt == "epub":
-                info = ebook_engine.parse_epub(bpath)
+                try:
+                    info = ebook_engine.parse_epub(bpath)
+                except (FileNotFoundError, PermissionError):
+                    raise
+                except Exception as exc:
+                    return err_resp(f"EPUB 文件损坏或解析失败：{exc}", 422)
                 toc = [{"index": i, "title": c["title"]} for i, c in enumerate(info.get("chapters") or [])]
             elif fmt == "txt":
-                chs = ebook_engine.parse_txt_chapters(bpath)
+                try:
+                    chs = ebook_engine.parse_txt_chapters(bpath)
+                except (FileNotFoundError, PermissionError):
+                    raise
+                except Exception as exc:
+                    return err_resp(f"TXT 文件读取失败：{exc}", 422)
                 toc = [{"index": i, "title": c["title"]} for i, c in enumerate(chs)]
             else:
                 return err_resp("该格式不支持流式目录", 400)
@@ -886,10 +897,20 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
             bpath, fmt, _, vol_ch_id = _resolve_ebook_target(book_id, vol_ch_id)
             if fmt == "epub":
-                res = ebook_engine.render_epub_chapter(bpath, book_id, ch_idx, volume_chapter_id=vol_ch_id)
+                try:
+                    res = ebook_engine.render_epub_chapter(bpath, book_id, ch_idx, volume_chapter_id=vol_ch_id)
+                except (FileNotFoundError, PermissionError, IndexError):
+                    raise
+                except Exception as exc:
+                    return err_resp(f"EPUB 文件损坏或解析失败：{exc}", 422)
                 return json_resp({"ok": True, **res})
             if fmt == "txt":
-                chs = ebook_engine.parse_txt_chapters(bpath)
+                try:
+                    chs = ebook_engine.parse_txt_chapters(bpath)
+                except (FileNotFoundError, PermissionError):
+                    raise
+                except Exception as exc:
+                    return err_resp(f"TXT 文件读取失败：{exc}", 422)
                 if ch_idx < 0 or ch_idx >= len(chs):
                     return err_resp("章节越界", 404)
                 return json_resp(
@@ -909,7 +930,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             vol_ch_id = int(_q1(qs, "chapter_id", "0") or 0)
             q = _q1(qs, "q").strip()
             bpath, fmt, _, _ = _resolve_ebook_target(book_id, vol_ch_id)
-            hits = ebook_engine.search_ebook_text(bpath, fmt, q, max_hits=60)
+            try:
+                hits = ebook_engine.search_ebook_text(bpath, fmt, q, max_hits=60)
+            except (FileNotFoundError, PermissionError):
+                raise
+            except Exception as exc:
+                return err_resp(f"电子书解析失败：{exc}", 422)
             return json_resp({"ok": True, "hits": hits})
 
         m = re.fullmatch(r"/api/reader/epub-asset/(\d+)/(.+)", path)
@@ -920,7 +946,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             target_path, fmt, _, _ = _resolve_ebook_target(book_id, vol_ch_id)
             if fmt != "epub":
                 return err_resp("EPUB 不存在", 404)
-            raw, mime = ebook_engine.read_epub_asset(target_path, rel)
+            try:
+                raw, mime = ebook_engine.read_epub_asset(target_path, rel)
+            except (FileNotFoundError, PermissionError):
+                raise
+            except Exception as exc:
+                return err_resp(f"EPUB 文件损坏或解析失败：{exc}", 422)
             return bin_resp(raw, mime, cache_max_age=86400)
 
         if method == "POST" and path == "/api/reader/progress":
@@ -929,6 +960,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             book_id = int(data.get("book_id") or 0)
             if book_id <= 0:
                 return err_resp("缺少 book_id")
+            if not db.get_conn().execute("SELECT 1 FROM books WHERE id = ?", (book_id,)).fetchone():
+                return err_resp("图书不存在", 404)
             ch_id = int(data.get("chapter_id") or 0)
             ch_idx = int(data.get("chapter_index") or 0)
             ch_title = str(data.get("chapter_title") or "")[:120]
@@ -1011,6 +1044,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 return err_resp("书架名称不能为空且不超过 40 字")
             now = int(time.time())
             with db.write_tx() as conn:
+                dup = conn.execute(
+                    "SELECT 1 FROM shelves WHERE user_id = ? AND name = ?",
+                    (uid, name),
+                ).fetchone()
+                if dup:
+                    return err_resp("书架名称已存在", 409)
                 cur = conn.execute(
                     "INSERT INTO shelves (user_id, name, sort_order, created_at) VALUES (?, ?, 10, ?)",
                     (uid, name, now),
@@ -1026,6 +1065,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             if not name or len(name) > 40:
                 return err_resp("书架名称不能为空且不超过 40 字")
             with db.write_tx() as conn:
+                dup = conn.execute(
+                    "SELECT 1 FROM shelves WHERE user_id = ? AND name = ? AND id != ?",
+                    (uid, name, sid),
+                ).fetchone()
+                if dup:
+                    return err_resp("书架名称已存在", 409)
                 cur = conn.execute(
                     "UPDATE shelves SET name = ? WHERE id = ? AND user_id = ?",
                     (name, sid, uid),
@@ -1222,17 +1267,23 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             brow = conn.execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             if not brow:
                 return err_resp("图书不存在", 404)
-            title = str(data.get("title", brow["title"])).strip() or brow["title"]
-            author = str(data.get("author", brow["author"])).strip()
-            desc = str(data.get("description", brow["description"])).strip()
-            publisher = str(data.get("publisher", brow["publisher"])).strip()
-            isbn = str(data.get("isbn", brow["isbn"])).strip()
-            publish_date = str(data.get("publish_date", brow["publish_date"])).strip()
-            lang = str(data.get("lang", brow["lang"])).strip().upper()
-            rating_age = str(data.get("rating_age", brow["rating_age"])).strip()
+            def _book_field(key: str) -> str:
+                if key not in data:
+                    return str(brow[key] or "").strip()
+                val = data.get(key)
+                return "" if val is None else str(val).strip()
+
+            title = _book_field("title") or brow["title"]
+            author = _book_field("author")
+            desc = _book_field("description")
+            publisher = _book_field("publisher")
+            isbn = _book_field("isbn")
+            publish_date = _book_field("publish_date")
+            lang = _book_field("lang").upper()
+            rating_age = _book_field("rating_age").lower()
             if rating_age not in ("all", "r15", "r18"):
                 rating_age = "all"
-            category = str(data.get("category", brow["category"])).strip()
+            category = _book_field("category")
             tags = data.get("tags")
             if isinstance(tags, str):
                 tags_list = [t.strip() for t in re.split(r"[,，;/]", tags) if t.strip()]
@@ -1414,7 +1465,9 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         return err_resp(str(exc).strip("'"), 404)
     except PermissionError as exc:
         return err_resp(str(exc), 403)
-    except (ValueError, IndexError) as exc:
+    except sqlite3.IntegrityError:
+        return err_resp("数据冲突：记录已存在", 409)
+    except (ValueError, IndexError, TypeError, OverflowError) as exc:
         return err_resp(str(exc), 400)
     except FileNotFoundError as exc:
         return err_resp(str(exc), 404)

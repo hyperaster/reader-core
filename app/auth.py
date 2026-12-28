@@ -42,6 +42,25 @@ def check_login_rate_limit(key: str) -> tuple[bool, int]:
         return True, 0
 
 
+def begin_login_attempt(key: str) -> tuple[bool, int]:
+    """Atomically reserve a login attempt slot; failed attempts remain counted until login succeeds."""
+    now = time.monotonic()
+    with _rate_lock:
+        arr = [t for t in _login_failures.get(key, []) if now - t < _LOGIN_WINDOW_SEC]
+        if len(arr) >= _LOGIN_MAX_FAILS:
+            _login_failures[key] = arr
+            retry_after = max(1, int(_LOGIN_WINDOW_SEC - (now - arr[0])))
+            return False, retry_after
+        arr.append(now)
+        _login_failures[key] = arr
+        if len(_login_failures) > 2048:
+            # Evict oldest buckets instead of clearing every counter (which would reset active lockouts).
+            ordered = sorted(_login_failures.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            for old_key, _ in ordered[: len(_login_failures) - 2048]:
+                _login_failures.pop(old_key, None)
+        return True, 0
+
+
 def record_login_failure(key: str) -> None:
     now = time.monotonic()
     with _rate_lock:
@@ -49,7 +68,9 @@ def record_login_failure(key: str) -> None:
         arr.append(now)
         _login_failures[key] = arr
         if len(_login_failures) > 2048:
-            _login_failures.clear()
+            ordered = sorted(_login_failures.items(), key=lambda kv: kv[1][-1] if kv[1] else 0.0)
+            for old_key, _ in ordered[: len(_login_failures) - 2048]:
+                _login_failures.pop(old_key, None)
 
 
 def clear_login_failures(key: str) -> None:
