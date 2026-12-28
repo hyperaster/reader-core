@@ -161,6 +161,9 @@ export function EbookReaderModal({
   const pageContentRef = useRef<HTMLDivElement>(null);
   const progBarRef = useRef<HTMLDivElement>(null);
   const saveTimerRef = useRef<number | null>(null);
+  const pendingProgressRef = useRef<Record<string, unknown> | null>(null);
+  const onProgressSavedRef = useRef(onProgressSaved);
+  onProgressSavedRef.current = onProgressSaved;
   const wheelLockUntilRef = useRef<number>(0);
   const pendingJumpRef = useRef<PendingJump | null>(null);
   const lastChapterKeyRef = useRef<string>('');
@@ -194,6 +197,10 @@ export function EbookReaderModal({
   const currentChapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
   chapterKeyRef.current = currentChapterKey;
   loadedChapterKeyRef.current = loadedChapterKey;
+
+  useEffect(() => {
+    setSearchHits([]);
+  }, [activeVolId]);
 
   const colGap = isDouble ? 48 : 36;
   const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : Math.max(240, vpSize.w);
@@ -604,34 +611,81 @@ export function EbookReaderModal({
     }
   }, [viewMode, verticalMode, subPage, subTotalPages]);
 
+  const flushPendingProgress = useCallback(() => {
+    const payload = pendingProgressRef.current;
+    if (!payload) return;
+    pendingProgressRef.current = null;
+    if (saveTimerRef.current) {
+      window.clearTimeout(saveTimerRef.current);
+      saveTimerRef.current = null;
+    }
+    void api
+      .saveProgress(payload)
+      .then(() => onProgressSavedRef.current?.())
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    if (active) return;
+    flushPendingProgress();
+  }, [active, flushPendingProgress]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingProgress();
+    };
+  }, [flushPendingProgress]);
+
   const persistProgress = useCallback(
     (pct: number) => {
       if (!active || !session?.bookId) return;
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
       const isLastCh = chapterIdx >= Math.max(0, toc.length - 1) && !hasNextVolume;
       const isDone = isLastCh && pct >= 92;
+      const paginatedMulti = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
+      const payload: Record<string, unknown> = {
+        book_id: session.bookId,
+        chapter_id: activeVolId || 0,
+        chapter_index: chapterIdx,
+        chapter_title: hasVolumes && volumeTitle ? `${volumeTitle} · ${chapterTitle}` : chapterTitle,
+        page_index: paginatedMulti ? subPage : chapterIdx,
+        total_pages: Math.max(1, paginatedMulti ? subTotalPages : toc.length),
+        scroll_pct: Math.round(pct),
+        status: isDone ? 'completed' : 'reading',
+      };
+      pendingProgressRef.current = payload;
       saveTimerRef.current = window.setTimeout(() => {
+        const next = pendingProgressRef.current;
+        pendingProgressRef.current = null;
+        saveTimerRef.current = null;
+        if (!next) return;
         void api
-          .saveProgress({
-            book_id: session.bookId,
-            chapter_id: activeVolId || 0,
-            chapter_index: chapterIdx,
-            chapter_title: hasVolumes && volumeTitle ? `${volumeTitle} · ${chapterTitle}` : chapterTitle,
-            page_index: subPage,
-            total_pages: Math.max(1, toc.length),
-            scroll_pct: Math.round(pct),
-            status: isDone ? 'completed' : 'reading',
-          })
-          .then(() => onProgressSaved?.())
+          .saveProgress(next)
+          .then(() => onProgressSavedRef.current?.())
           .catch(() => {});
       }, 650);
     },
-    [active, session?.bookId, activeVolId, chapterIdx, chapterTitle, volumeTitle, hasVolumes, hasNextVolume, subPage, toc.length, onProgressSaved],
+    [
+      active,
+      session?.bookId,
+      activeVolId,
+      chapterIdx,
+      chapterTitle,
+      volumeTitle,
+      hasVolumes,
+      hasNextVolume,
+      subPage,
+      subTotalPages,
+      toc.length,
+      viewMode,
+      verticalMode,
+    ],
   );
 
   useEffect(() => {
-    if (active && !loading) persistProgress(scrollPct);
-  }, [active, loading, scrollPct, persistProgress]);
+    if (!active || loading || loadedChapterKey !== currentChapterKey || toc.length === 0) return;
+    persistProgress(scrollPct);
+  }, [active, loading, loadedChapterKey, currentChapterKey, scrollPct, persistProgress, toc.length]);
 
   const goPrev = useCallback(() => {
     if (viewMode === 'paginated' && !verticalMode && subPage > 0) {

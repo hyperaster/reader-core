@@ -66,7 +66,7 @@ function CloudCoverCard({
           </div>
         )}
         <span className="absolute top-[6px] left-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[rgba(24,26,31,0.88)] text-[#f3c704] border border-[rgba(243,199,4,0.5)]">
-          {(item.source_name || item.source_id).toUpperCase()}
+          {(item.source_name || item.source_id || 'CLOUD').toUpperCase()}
         </span>
       </div>
       <div className="p-2.5 flex flex-col gap-1">
@@ -115,6 +115,8 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const browseSeqRef = useRef(0);
+  const filtersSeqRef = useRef(0);
+  const cloudDetailSeqRef = useRef(0);
 
   const loadAll = useCallback(async () => {
     try {
@@ -147,14 +149,16 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         const extra: Record<string, string> = {};
         if (opts.category) extra.category = opts.category;
         if (opts.sort) extra.sort = opts.sort;
-        const tab: 'popular' | 'latest' | 'search' = opts.q.trim()
-          ? 'search'
-          : opts.mode === 'category'
-            ? 'latest'
-            : opts.rank;
+        const tab: 'popular' | 'latest' | 'search' = opts.q.trim() ? 'search' : opts.rank;
         const res = await api.sourceBrowse(src.id, tab, opts.page, opts.q.trim(), extra);
         if (seq !== browseSeqRef.current) return;
-        setCloudItems(res.items || []);
+        setCloudItems(
+          (res.items || []).map(it => ({
+            ...it,
+            source_id: it.source_id || src.id,
+            source_name: it.source_name || src.name,
+          })),
+        );
       } catch (e) {
         if (seq !== browseSeqRef.current) return;
         toast(e instanceof Error ? e.message : String(e));
@@ -171,7 +175,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     async (src: SourceItem) => {
       setActiveSource(src);
       setBrowseMode('category');
-      setRankType('popular');
+      setRankType('latest');
       setSelectedCategory('');
       setSelectedSort('');
       setSearchQ('');
@@ -182,9 +186,11 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       setSortOptions([]);
 
       // Fetch plugin filter metadata in parallel with initial category browse listing
+      const filterSeq = ++filtersSeqRef.current;
       void api
         .sourceFilters(src.id)
         .then(fRes => {
+          if (filterSeq !== filtersSeqRef.current) return;
           setCategoryOptions(Array.isArray(fRes.categories) ? fRes.categories : []);
           setSortOptions(Array.isArray(fRes.sorts) ? fRes.sorts : []);
         })
@@ -192,7 +198,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
       await fetchPluginResults(src, {
         mode: 'category',
-        rank: 'popular',
+        rank: 'latest',
         category: '',
         sort: '',
         q: '',
@@ -225,7 +231,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
   const resetBrowseFilters = () => {
     if (!activeSource) return;
     setBrowseMode('category');
-    setRankType('popular');
+    setRankType('latest');
     setSelectedCategory('');
     setSelectedSort('');
     setSearchQ('');
@@ -233,7 +239,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     setBrowsePage(1);
     void fetchPluginResults(activeSource, {
       mode: 'category',
-      rank: 'popular',
+      rank: 'latest',
       category: '',
       sort: '',
       q: '',
@@ -347,6 +353,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
   };
 
   const openCloudDetail = async (item: CloudBookItem) => {
+    const seq = ++cloudDetailSeqRef.current;
     setCloudTarget(item);
     setCloudDetail(item);
     setCloudChapters([]);
@@ -356,12 +363,14 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         api.sourceDetail(item.source_id, item.remote_id),
         api.sourceChapters(item.source_id, item.remote_id),
       ]);
+      if (seq !== cloudDetailSeqRef.current) return;
       setCloudDetail({ ...item, ...dRes.detail });
       setCloudChapters(cRes.chapters);
     } catch (e) {
+      if (seq !== cloudDetailSeqRef.current) return;
       toast(e instanceof Error ? e.message : String(e));
     } finally {
-      setLoadingCloudDetail(false);
+      if (seq === cloudDetailSeqRef.current) setLoadingCloudDetail(false);
     }
   };
 
@@ -607,6 +616,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                     variant={browseMode === 'category' ? 'accent' : 'outline'}
                     onClick={() => {
                       setBrowseMode('category');
+                      setRankType('latest');
                       setActiveQuery('');
                       setSearchQ('');
                       setBrowsePage(1);
@@ -731,67 +741,67 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 当前条件下未返回条目，请尝试调整关键词或重置筛选
               </div>
             ) : (
-              <>
-                <div
-                  key={browseMode}
-                  className={`ef-anim-fade mg-poster-grid transition-opacity duration-150 ${browsing ? 'opacity-60' : 'opacity-100'}`}
-                >
-                  {cloudItems.map((it, idx) => (
-                    <CloudCoverCard
-                      key={`${it.source_id}-${it.remote_id}-${idx}`}
-                      item={it}
-                      onClick={() => void openCloudDetail(it)}
-                    />
-                  ))}
-                </div>
+              <div
+                key={`${browseMode}:${browsePage}`}
+                className={`ef-anim-fade mg-poster-grid transition-opacity duration-150 ${browsing ? 'opacity-60' : 'opacity-100'}`}
+              >
+                {cloudItems.map((it, idx) => (
+                  <CloudCoverCard
+                    key={`${it.source_id}-${it.remote_id}-${idx}`}
+                    item={it}
+                    onClick={() => void openCloudDetail(it)}
+                  />
+                ))}
+              </div>
+            )}
 
-                {/* Page Navigation */}
-                <div className="flex items-center justify-center gap-2 pt-2">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={browsePage <= 1 || browsing}
-                    onClick={() => {
-                      const nextP = Math.max(1, browsePage - 1);
-                      setBrowsePage(nextP);
-                      void fetchPluginResults(activeSource, {
-                        mode: browseMode,
-                        rank: rankType,
-                        category: selectedCategory,
-                        sort: selectedSort,
-                        q: activeQuery,
-                        page: nextP,
-                      });
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                  >
-                    ← 上一页
-                  </Button>
-                  <span className="ef-mono text-[11.5px] font-bold px-3 py-1 bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text)]">
-                    PAGE {browsePage}
-                  </span>
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={browsing || cloudItems.length === 0}
-                    onClick={() => {
-                      const nextP = browsePage + 1;
-                      setBrowsePage(nextP);
-                      void fetchPluginResults(activeSource, {
-                        mode: browseMode,
-                        rank: rankType,
-                        category: selectedCategory,
-                        sort: selectedSort,
-                        q: activeQuery,
-                        page: nextP,
-                      });
-                      window.scrollTo({ top: 0, behavior: 'smooth' });
-                    }}
-                  >
-                    下一页 →
-                  </Button>
-                </div>
-              </>
+            {/* Page Navigation (kept visible on empty later pages so users can navigate back) */}
+            {!browsing && (cloudItems.length > 0 || browsePage > 1) && (
+              <div className="flex items-center justify-center gap-2 pt-2">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={browsePage <= 1 || browsing}
+                  onClick={() => {
+                    const nextP = Math.max(1, browsePage - 1);
+                    setBrowsePage(nextP);
+                    void fetchPluginResults(activeSource, {
+                      mode: browseMode,
+                      rank: rankType,
+                      category: selectedCategory,
+                      sort: selectedSort,
+                      q: activeQuery,
+                      page: nextP,
+                    });
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                >
+                  ← 上一页
+                </Button>
+                <span className="ef-mono text-[11.5px] font-bold px-3 py-1 bg-[var(--surface-2)] border border-[var(--border-strong)] text-[var(--text)]">
+                  PAGE {browsePage}
+                </span>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={browsing || cloudItems.length === 0}
+                  onClick={() => {
+                    const nextP = browsePage + 1;
+                    setBrowsePage(nextP);
+                    void fetchPluginResults(activeSource, {
+                      mode: browseMode,
+                      rank: rankType,
+                      category: selectedCategory,
+                      sort: selectedSort,
+                      q: activeQuery,
+                      page: nextP,
+                    });
+                    window.scrollTo({ top: 0, behavior: 'smooth' });
+                  }}
+                >
+                  下一页 →
+                </Button>
+              </div>
             )}
           </div>
         </Panel>

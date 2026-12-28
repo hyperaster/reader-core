@@ -68,6 +68,7 @@ export function BookDetailPage({
   const lastScrollTopRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+  const loadSeqRef = useRef(0);
 
   const setCompactState = useCallback((next: boolean) => {
     compactRef.current = next;
@@ -76,9 +77,11 @@ export function BookDetailPage({
 
   const load = useCallback(
     async (id: number) => {
+      const seq = ++loadSeqRef.current;
       setLoading(true);
       try {
         const res = await api.bookDetail(id);
+        if (seq !== loadSeqRef.current) return;
         setBook(res.book);
         setChapters(res.chapters);
         setCoverErr(false);
@@ -94,10 +97,11 @@ export function BookDetailPage({
         setEditDesc(res.book.description || '');
         onBookLoaded?.(res.book.title);
       } catch (e) {
+        if (seq !== loadSeqRef.current) return;
         toast(e instanceof Error ? e.message : String(e));
         onCloseRef.current();
       } finally {
-        setLoading(false);
+        if (seq === loadSeqRef.current) setLoading(false);
       }
     },
     [toast, onBookLoaded],
@@ -112,14 +116,18 @@ export function BookDetailPage({
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
       void load(bookId);
     } else {
+      loadSeqRef.current += 1;
       setBook(null);
       setChapters([]);
     }
+    return () => {
+      loadSeqRef.current += 1;
+    };
   }, [bookId, load, setCompactState]);
 
   // Escape key closes inline editor first, or returns to library
   useEffect(() => {
-    if (!bookId || hasOverlayAbove) return;
+    if (!bookId || hasOverlayAbove || collectOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
       if (editing) setEditing(false);
@@ -127,7 +135,7 @@ export function BookDetailPage({
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [bookId, hasOverlayAbove, editing]);
+  }, [bookId, hasOverlayAbove, editing, collectOpen]);
 
   const handleBodyScroll = () => {
     if (compactRafRef.current) return;
@@ -521,6 +529,10 @@ export function BookDetailPage({
                   value={editLang}
                   onChange={setEditLang}
                   options={[
+                    ...(editLang === '' || ['ZH', 'JA', 'EN'].includes(editLang)
+                      ? []
+                      : [{ value: editLang, label: `${editLang} (当前值)` }]),
+                    ...(editLang === '' ? [{ value: '', label: '未设置 / 其他' }] : []),
                     { value: 'ZH', label: '中文 (ZH)' },
                     { value: 'JA', label: '日文 (JA)' },
                     { value: 'EN', label: '英文 (EN)' },

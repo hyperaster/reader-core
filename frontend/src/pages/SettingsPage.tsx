@@ -69,6 +69,26 @@ const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = 
   { key: 'scrape_openlibrary', title: 'OPENLIBRARY / ANILIST', desc: '国际英文图书及漫画数据库简介、标签与成人分级来源。' },
 ];
 
+const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
+  net: ['proxy_enabled', 'proxy_url', 'cloud_poll_hours'],
+  library: [
+    'library_roots',
+    'library_root',
+    'scan_depth',
+    'auto_scan_hours',
+    'thumb_cache_max_mb',
+    'extract_cache_max_mb',
+    'auto_scrape',
+    'scrape_douban',
+    'scrape_bangumi',
+    'scrape_dlsite',
+    'scrape_openbd',
+    'scrape_openlibrary',
+    'skip_exam_scrape',
+  ],
+  ntfy: ['ntfy_enabled', 'ntfy_host', 'ntfy_base', 'ntfy_topic', 'ntfy_token'],
+};
+
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
@@ -114,6 +134,8 @@ export function SettingsPage({
   }, []);
 
   const pollRef = useRef<number | null>(null);
+  const dirtyPanelRef = useRef<Record<string, boolean>>(dirtyPanel);
+  dirtyPanelRef.current = dirtyPanel;
   const hasDirty = Object.values(dirtyPanel).some(Boolean);
 
   useEffect(() => {
@@ -140,7 +162,18 @@ export function SettingsPage({
           : s.library_root
             ? [{ path: s.library_root, kind_hint: 'auto', structure: 'auto' }]
             : [];
-      setForm({ ...s, library_roots: roots });
+      setForm(prev => {
+        const merged: Partial<AppSettings> = { ...s, library_roots: roots };
+        for (const [panelKey, isDirty] of Object.entries(dirtyPanelRef.current)) {
+          if (!isDirty) continue;
+          for (const key of ADMIN_PANEL_KEYS[panelKey] || []) {
+            if (key in prev) {
+              (merged as unknown as Record<string, unknown>)[key] = (prev as unknown as Record<string, unknown>)[key];
+            }
+          }
+        }
+        return merged;
+      });
       if (res.cache) setCacheStats(res.cache);
       if (res.scan) setScanStatus(res.scan);
       if (res.scrape) setScrapeStatus(res.scrape);
@@ -181,9 +214,9 @@ export function SettingsPage({
   }, [isAdmin, anyJobRunning, load, onLibraryChanged]);
 
   const updatePersonalPref = async (patch: Partial<AppSettings>) => {
-    setForm(prev => ({ ...prev, ...patch }));
     try {
       const res = await api.updatePrefs(patch as Record<string, unknown>);
+      setForm(prev => ({ ...prev, ...patch, ...(res.settings || {}) }));
       onSettingsUpdated(res.settings);
       toast('偏好设置已保存');
     } catch (e) {
@@ -226,7 +259,19 @@ export function SettingsPage({
           : s.library_root
             ? [{ path: s.library_root, kind_hint: 'auto', structure: 'auto' }]
             : [];
-      setForm({ ...s, library_roots: roots });
+      setForm(prev => {
+        const next: Partial<AppSettings> = { ...prev };
+        for (const key of keys) {
+          if (key in s) {
+            (next as unknown as Record<string, unknown>)[key] = (s as unknown as Record<string, unknown>)[key];
+          }
+        }
+        if (keys.includes('library_roots')) {
+          next.library_roots = roots;
+          next.library_root = roots[0]?.path || s.library_root;
+        }
+        return next;
+      });
       setDirtyPanel(prev => ({ ...prev, [panelKey]: false }));
       onSettingsUpdated(s);
       toast('配置已保存');

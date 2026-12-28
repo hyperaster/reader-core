@@ -47,7 +47,13 @@ function loadSavedFilters(): FilterState {
     const raw = sessionStorage.getItem(FILTER_STORAGE_KEY);
     if (!raw) return DEFAULT_FILTERS;
     const parsed = JSON.parse(raw) as Partial<FilterState>;
-    return { ...DEFAULT_FILTERS, ...parsed };
+    const merged = { ...DEFAULT_FILTERS, ...parsed };
+    if (merged.kind !== '' && merged.kind !== 'manga' && merged.kind !== 'ebook') merged.kind = '';
+    if (merged.readStatus !== '' && merged.readStatus !== 'unread' && merged.readStatus !== 'reading' && merged.readStatus !== 'completed') {
+      merged.readStatus = '';
+    }
+    if (!SORT_OPTIONS.some(o => o.value === merged.sort)) merged.sort = DEFAULT_FILTERS.sort;
+    return merged;
   } catch {
     return DEFAULT_FILTERS;
   }
@@ -257,7 +263,70 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
     return () => {
       booksAbortRef.current?.abort();
     };
-  }, [loadBooks, refreshTick]);
+  }, [loadBooks]);
+
+  const lastRefreshTickRef = useRef(refreshTick);
+  useEffect(() => {
+    if (lastRefreshTickRef.current === refreshTick) return;
+    lastRefreshTickRef.current = refreshTick;
+    let cancelled = false;
+    const ac = new AbortController();
+    booksAbortRef.current?.abort();
+    booksAbortRef.current = ac;
+    const pages = Math.max(1, page);
+    void (async () => {
+      try {
+        const results = await Promise.all(
+          Array.from({ length: pages }, (_, i) =>
+            api.listBooks(
+              {
+                q: filters.q,
+                kind: filters.kind,
+                category: filters.category,
+                author: filters.author,
+                lang: filters.lang,
+                format: filters.fmt,
+                rating: filters.rating,
+                status: filters.readStatus,
+                sort: filters.sort,
+                page: i + 1,
+                page_size: pageSize,
+              },
+              ac.signal,
+            ),
+          ),
+        );
+        if (cancelled || ac.signal.aborted) return;
+        const merged: BookItem[] = [];
+        const seen = new Set<number>();
+        for (const res of results) {
+          for (const b of res.items || []) {
+            if (!seen.has(b.id)) {
+              seen.add(b.id);
+              merged.push(b);
+            }
+          }
+        }
+        const last = results[results.length - 1];
+        setBooks(merged);
+        setTotal(last.total);
+        setTotalPages(last.total_pages);
+        if (last.page && last.page !== page) setPage(last.page);
+      } catch (e) {
+        if ((e as Error)?.name === 'AbortError' || cancelled) return;
+        toast(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (!cancelled) {
+          setLoading(false);
+          setLoadingMore(false);
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+      ac.abort();
+    };
+  }, [refreshTick]);
 
   // Waterfall infinite scroll observer
   useEffect(() => {
@@ -320,6 +389,9 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
       })),
     [totalPages],
   );
+
+  const withCurrentOption = (options: { value: string; label: string }[], value: string, label: string) =>
+    value && !options.some(o => o.value === value) ? [{ value, label }, ...options] : options;
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
@@ -396,7 +468,11 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
               active={Boolean(filters.category)}
               options={[
                 { value: '', label: '全部类型' },
-                ...facets.categories.map(c => ({ value: c.name, label: `${c.name} (${c.count})` })),
+                ...withCurrentOption(
+                  facets.categories.map(c => ({ value: c.name, label: `${c.name} (${c.count})` })),
+                  filters.category,
+                  `${filters.category} (0)`,
+                ),
               ]}
             />
           )}
@@ -409,7 +485,11 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
               active={Boolean(filters.author)}
               options={[
                 { value: '', label: '全部作者' },
-                ...facets.authors.map(a => ({ value: a.name, label: `${a.name} (${a.count})` })),
+                ...withCurrentOption(
+                  facets.authors.map(a => ({ value: a.name, label: `${a.name} (${a.count})` })),
+                  filters.author,
+                  `${filters.author} (0)`,
+                ),
               ]}
             />
           )}
@@ -422,10 +502,14 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
               active={Boolean(filters.lang)}
               options={[
                 { value: '', label: '全部语言' },
-                ...facets.langs.map(l => ({
-                  value: l.name,
-                  label: `${LANG_LABELS[l.name] || l.name} (${l.count})`,
-                })),
+                ...withCurrentOption(
+                  facets.langs.map(l => ({
+                    value: l.name,
+                    label: `${LANG_LABELS[l.name] || l.name} (${l.count})`,
+                  })),
+                  filters.lang,
+                  `${LANG_LABELS[filters.lang] || filters.lang} (0)`,
+                ),
               ]}
             />
           )}
@@ -438,10 +522,14 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
               active={Boolean(filters.fmt)}
               options={[
                 { value: '', label: '全部格式' },
-                ...facets.formats.map(f => ({
-                  value: f.name,
-                  label: `${FMT_LABELS[f.name] || f.name.toUpperCase()} (${f.count})`,
-                })),
+                ...withCurrentOption(
+                  facets.formats.map(f => ({
+                    value: f.name,
+                    label: `${FMT_LABELS[f.name] || f.name.toUpperCase()} (${f.count})`,
+                  })),
+                  filters.fmt,
+                  `${FMT_LABELS[filters.fmt] || filters.fmt.toUpperCase()} (0)`,
+                ),
               ]}
             />
           )}
@@ -454,10 +542,14 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
               active={Boolean(filters.rating)}
               options={[
                 { value: '', label: '全部分级' },
-                ...facets.ratings.map(r => ({
-                  value: r.name,
-                  label: `${RATING_LABELS[r.name] || r.name.toUpperCase()} (${r.count})`,
-                })),
+                ...withCurrentOption(
+                  facets.ratings.map(r => ({
+                    value: r.name,
+                    label: `${RATING_LABELS[r.name] || r.name.toUpperCase()} (${r.count})`,
+                  })),
+                  filters.rating,
+                  `${RATING_LABELS[filters.rating] || filters.rating.toUpperCase()} (0)`,
+                ),
               ]}
             />
           )}
@@ -469,9 +561,15 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
             active={Boolean(filters.readStatus)}
             options={[
               { value: '', label: '全部状态' },
-              { value: 'unread', label: `未读 (${statusCountMap.unread ?? 0})` },
-              { value: 'reading', label: `在读 (${statusCountMap.reading ?? 0})` },
-              { value: 'completed', label: `已读完 (${statusCountMap.completed ?? 0})` },
+              ...withCurrentOption(
+                [
+                  { value: 'unread', label: `未读 (${statusCountMap.unread ?? 0})` },
+                  { value: 'reading', label: `在读 (${statusCountMap.reading ?? 0})` },
+                  { value: 'completed', label: `已读完 (${statusCountMap.completed ?? 0})` },
+                ],
+                filters.readStatus,
+                `${filters.readStatus} (0)`,
+              ),
             ]}
           />
 

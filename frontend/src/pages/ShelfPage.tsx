@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
   type AppSettings,
@@ -67,23 +67,53 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
   // Batch remove mode for built-in tabs (默认书架 / 在读 / 已读)
   const [batchMode, setBatchMode] = useState(false);
   const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const readingBooksRef = useRef<BookItem[]>([]);
+  const completedBooksRef = useRef<BookItem[]>([]);
+  readingBooksRef.current = readingBooks;
+  completedBooksRef.current = completedBooks;
 
   const load = useCallback(async () => {
     setLoading(true);
     try {
+      const fetchPages = async (status: 'reading' | 'completed', loadedLen: number) => {
+        const pages = Math.max(1, Math.ceil(loadedLen / PROGRESS_PAGE_SIZE));
+        const results = await Promise.all(
+          Array.from({ length: pages }, (_, i) =>
+            api.listBooks({ status, page: i + 1, page_size: PROGRESS_PAGE_SIZE }),
+          ),
+        );
+        const itemsOut: BookItem[] = [];
+        const seen = new Set<number>();
+        for (const res of results) {
+          for (const b of res.items || []) {
+            if (!seen.has(b.id)) {
+              seen.add(b.id);
+              itemsOut.push(b);
+            }
+          }
+        }
+        const first = results[0];
+        const last = results[results.length - 1];
+        return {
+          items: itemsOut,
+          total: first?.total ?? itemsOut.length,
+          totalPages: last?.total_pages ?? 1,
+          page: last?.page ?? 1,
+        };
+      };
       const [sRes, rRes, cRes] = await Promise.all([
         api.shelves(),
-        api.listBooks({ status: 'reading', page: 1, page_size: PROGRESS_PAGE_SIZE }),
-        api.listBooks({ status: 'completed', page: 1, page_size: PROGRESS_PAGE_SIZE }),
+        fetchPages('reading', readingBooksRef.current.length),
+        fetchPages('completed', completedBooksRef.current.length),
       ]);
       const defId = sRes.default_shelf_id || sRes.shelves[0]?.id || 0;
       setDefaultShelfId(defId);
       setShelves(sRes.shelves);
       setItems(sRes.items);
-      setReadingBooks(rRes.items || []);
-      setCompletedBooks(cRes.items || []);
-      setReadingTotal(rRes.total || (rRes.items || []).length);
-      setCompletedTotal(cRes.total || (cRes.items || []).length);
+      setReadingBooks(rRes.items);
+      setCompletedBooks(cRes.items);
+      setReadingTotal(rRes.total || rRes.items.length);
+      setCompletedTotal(cRes.total || cRes.items.length);
       setActiveTab(prev => {
         if (prev === 'default' || prev === 'reading' || prev === 'completed') return prev;
         return sRes.shelves.some(g => String(g.id) === prev && g.id !== defId) ? prev : 'default';
@@ -167,8 +197,8 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
 
   const localCnt = items.filter(i => i.item_type === 'local').length;
   const cloudCnt = items.filter(i => i.item_type === 'cloud').length;
-  const completedCnt = completedBooks.length;
-  const unreadCnt = items.filter(i => i.prog_status !== 'completed').length;
+  const completedCnt = completedTotal;
+  const readingCnt = readingTotal;
 
   const panelTitle = isBuiltin
     ? BUILTIN_TITLES[activeTab as 'default' | 'reading' | 'completed']
@@ -304,8 +334,8 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
 
   const pills: { id: ShelfTabId; name: string; count: number }[] = [
     { id: 'default', name: '默认书架', count: defaultItems.length },
-    { id: 'reading', name: '在读', count: readingBooks.length },
-    { id: 'completed', name: '已读', count: completedBooks.length },
+    { id: 'reading', name: '在读', count: readingTotal },
+    { id: 'completed', name: '已读', count: completedTotal },
     ...customShelves.map(g => ({
       id: String(g.id),
       name: g.name,
@@ -353,7 +383,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
           <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="已标记读完的馆藏作品" tone="default" />
         </div>
         <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('reading')}>
-          <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="书架内尚未读完的作品" tone="default" />
+          <KpiCard label="READING // 在读" value={readingCnt} sub="当前正在阅读中的作品" tone="default" />
         </div>
       </div>
 
