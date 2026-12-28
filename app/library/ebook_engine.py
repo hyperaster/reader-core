@@ -1,3 +1,4 @@
+import codecs
 import html
 import io
 import mimetypes
@@ -113,9 +114,12 @@ def _parse_date_str(raw: str) -> str:
 def _detect_txt_encoding(raw: bytes) -> str:
     if raw.startswith(b"\xef\xbb\xbf"):
         return "utf-8-sig"
+    sample = raw[:65536]
     for enc in ("utf-8", "gb18030", "big5", "shift_jis", "latin-1"):
         try:
-            raw[:65536].decode(enc)
+            # Use incremental decoding with final=False so a multi-byte sequence
+            # cut at the 64 KB sample boundary is buffered instead of raising.
+            codecs.getincrementaldecoder(enc)("strict").decode(sample, final=False)
             return enc
         except UnicodeDecodeError:
             continue
@@ -212,7 +216,8 @@ def _iter_content_blocks(root: Any) -> list[Any]:
 
 
 def _resolve_epub_href(base_dir: str, href: str) -> str:
-    clean = (href or "").split("#", 1)[0].split("?", 1)[0]
+    raw_clean = (href or "").split("#", 1)[0].split("?", 1)[0]
+    clean = unquote(raw_clean)
     joined = posixpath.normpath(posixpath.join(base_dir, clean)) if base_dir else posixpath.normpath(clean)
     return joined.lstrip("/")
 

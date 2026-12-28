@@ -1,4 +1,5 @@
-import { createContext, useCallback, useContext, useRef, useState, type ReactNode } from 'react';
+import { createContext, useCallback, useContext, useEffect, useRef, useState, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 
 interface ToastContextValue {
   toast: (msg: string, ms?: number) => void;
@@ -17,13 +18,21 @@ export function ToastProvider({
   children: ReactNode;
   position?: 'bottom-right' | 'top-center';
 }) {
-  const [message, setMessage] = useState<string | null>(null);
+  const [item, setItem] = useState<{ id: number; msg: string } | null>(null);
   const timerRef = useRef<number | null>(null);
+  const idRef = useRef(0);
+
+  useEffect(() => {
+    return () => {
+      if (timerRef.current) window.clearTimeout(timerRef.current);
+    };
+  }, []);
 
   const toast = useCallback((msg: string, ms = 2400) => {
-    setMessage(msg);
+    idRef.current += 1;
+    setItem({ id: idRef.current, msg });
     if (timerRef.current) window.clearTimeout(timerRef.current);
-    timerRef.current = window.setTimeout(() => setMessage(null), ms);
+    timerRef.current = window.setTimeout(() => setItem(null), ms);
   }, []);
 
   const posCls =
@@ -34,15 +43,17 @@ export function ToastProvider({
   return (
     <ToastContext.Provider value={{ toast }}>
       {children}
-      {message && (
-        <div
-          key={message}
-          role="status"
-          className={`ef-toast-box ef-anim-toast fixed z-[360] px-4 py-2.5 text-[13px] font-bold ${posCls}`}
-        >
-          {message}
-        </div>
-      )}
+      {item &&
+        createPortal(
+          <div
+            key={item.id}
+            role="status"
+            className={`ef-toast-box ef-anim-toast fixed z-[360] px-4 py-2.5 text-[13px] font-bold ${posCls}`}
+          >
+            {item.msg}
+          </div>,
+          document.body,
+        )}
     </ToastContext.Provider>
   );
 }

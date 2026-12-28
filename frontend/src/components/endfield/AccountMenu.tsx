@@ -70,7 +70,10 @@ export function AccountMenu({
     };
     const onScroll = () => setMenuOpen(false);
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setMenuOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setMenuOpen(false);
+      }
     };
     const lastWidth = window.innerWidth;
     const onResize = () => {
@@ -215,7 +218,7 @@ export function AccountMenu({
             role="menu"
             data-fp-keep="1"
             style={{ right: pos.right, top: pos.top }}
-            className="ef-anim-fade fixed z-[320] min-w-[168px] bg-[var(--surface)] border border-[var(--accent-ui)] shadow-[0_12px_32px_rgba(0,0,0,0.5)] flex flex-col"
+            className="ef-anim-pop fixed z-[320] min-w-[168px] bg-[var(--surface)] border border-[var(--accent-ui)] shadow-[0_12px_32px_rgba(0,0,0,0.5)] flex flex-col"
           >
             <div className="px-3 py-1.5 bg-[var(--surface-2)] border-b border-[var(--border)] ef-mono text-[10px] font-bold tracking-[0.08em] text-[var(--text-3)] truncate">
               ACCOUNT // {username}
@@ -224,7 +227,7 @@ export function AccountMenu({
               type="button"
               role="menuitem"
               onClick={openUsernameModal}
-              className="w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--text)] bg-transparent border-0 border-b border-[var(--border)] cursor-pointer hover:bg-[var(--surface-2)] hover:text-[var(--accent-ui)] transition-colors"
+              className="ef-pressable w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--text)] bg-transparent border-0 border-b border-[var(--border)] cursor-pointer hover:bg-[var(--surface-2)] hover:text-[var(--accent-ui)] transition-colors"
             >
               修改账号
             </button>
@@ -232,7 +235,7 @@ export function AccountMenu({
               type="button"
               role="menuitem"
               onClick={openPasswordModal}
-              className={`w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--text)] bg-transparent border-0 ${
+              className={`ef-pressable w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--text)] bg-transparent border-0 ${
                 onLogout ? 'border-b border-[var(--border)]' : ''
               } cursor-pointer hover:bg-[var(--surface-2)] hover:text-[var(--accent-ui)] transition-colors`}
             >
@@ -243,7 +246,7 @@ export function AccountMenu({
                 type="button"
                 role="menuitem"
                 onClick={() => void handleLogoutClick()}
-                className="w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--danger)] bg-transparent border-0 cursor-pointer hover:bg-[var(--danger-bg)] transition-colors"
+                className="ef-pressable w-full text-left px-3 py-2 text-[12.5px] font-bold text-[var(--danger)] bg-transparent border-0 cursor-pointer hover:bg-[var(--danger-bg)] transition-colors"
               >
                 退出账号
               </button>
@@ -260,6 +263,7 @@ export function AccountMenu({
         dismissOnBackdrop={false}
         footer={
           <>
+            <div className="flex-1" />
             <Button variant="outline" disabled={savingName} onClick={() => setActiveModal('none')}>
               取消
             </Button>
@@ -293,6 +297,7 @@ export function AccountMenu({
         dismissOnBackdrop={false}
         footer={
           <>
+            <div className="flex-1" />
             <Button variant="outline" disabled={savingPw} onClick={() => setActiveModal('none')}>
               取消
             </Button>

@@ -9,6 +9,7 @@ import {
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
 import { Button, Dropdown, Field, useToast } from '../endfield';
+import { CollectModal } from './CollectModal';
 
 interface BookDetailPageProps {
   bookId: number | null;
@@ -45,6 +46,7 @@ export function BookDetailPage({
   const [compact, setCompact] = useState(false);
   const [coverErr, setCoverErr] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
+  const [collectOpen, setCollectOpen] = useState(false);
 
   // Admin metadata edit form
   const [editTitle, setEditTitle] = useState('');
@@ -104,6 +106,7 @@ export function BookDetailPage({
   useEffect(() => {
     if (bookId) {
       setEditing(false);
+      setCollectOpen(false);
       setCompactState(false);
       lastScrollTopRef.current = 0;
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
@@ -246,23 +249,6 @@ export function BookDetailPage({
       toast(e instanceof Error ? e.message : String(e));
     } finally {
       setUpdatingStatus(false);
-    }
-  };
-
-  const toggleShelf = async () => {
-    if (!book) return;
-    try {
-      if (book.in_shelf && book.shelf_item_id) {
-        await api.removeShelfItem(book.shelf_item_id);
-        toast('已移出订阅书架');
-      } else {
-        await api.addShelfItem({ item_type: 'local', book_id: book.id });
-        toast('已加入默认书架');
-      }
-      await load(book.id);
-      onChanged();
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
     }
   };
 
@@ -490,9 +476,9 @@ export function BookDetailPage({
                       <Button
                         variant={book.in_shelf ? 'accent' : 'outline'}
                         size="sm"
-                        onClick={() => void toggleShelf()}
+                        onClick={() => setCollectOpen(true)}
                       >
-                        {book.in_shelf ? '★ 已在书架' : '+ 加入书架'}
+                        {book.in_shelf ? '书架管理' : '+ 加入书架'}
                       </Button>
                       <Dropdown
                         size="sm"
@@ -516,17 +502,21 @@ export function BookDetailPage({
           >
             <div className="grid grid-cols-1 md:grid-cols-4 gap-2.5">
               <Field label="作品标题" value={editTitle} onChange={e => setEditTitle(e.target.value)} required />
-              <Field label="作者名称" value={editAuthor} onChange={e => setEditAuthor(e.target.value)} />
+              <Field label="作者名称" optional value={editAuthor} onChange={e => setEditAuthor(e.target.value)} />
               <Field
                 label={book.kind === 'manga' ? '漫画类型' : '文书分类'}
+                optional
                 value={editCategory}
                 onChange={e => setEditCategory(e.target.value)}
               />
-              <Field label="出版发行" value={editPublisher} onChange={e => setEditPublisher(e.target.value)} />
-              <Field label="出版日期" value={editPublishDate} onChange={e => setEditPublishDate(e.target.value)} />
-              <Field label="标准书号" value={editIsbn} onChange={e => setEditIsbn(e.target.value)} />
+              <Field label="出版发行" optional value={editPublisher} onChange={e => setEditPublisher(e.target.value)} />
+              <Field label="出版日期" optional value={editPublishDate} onChange={e => setEditPublishDate(e.target.value)} />
+              <Field label="标准书号" optional value={editIsbn} onChange={e => setEditIsbn(e.target.value)} />
               <div className="flex flex-col gap-1.5 min-w-0">
-                <label className="text-[12.5px] font-bold text-[var(--text)]">语言标识</label>
+                <label className="text-[12.5px] font-bold text-[var(--text)] flex items-center gap-2 flex-wrap">
+                  <span>语言标识</span>
+                  <span className="px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-bold bg-[var(--surface-3)] text-[var(--text-3)] border border-[var(--border-strong)]">可选</span>
+                </label>
                 <Dropdown
                   value={editLang}
                   onChange={setEditLang}
@@ -538,7 +528,10 @@ export function BookDetailPage({
                 />
               </div>
               <div className="flex flex-col gap-1.5 min-w-0">
-                <label className="text-[12.5px] font-bold text-[var(--text)]">年龄分级</label>
+                <label className="text-[12.5px] font-bold text-[var(--text)] flex items-center gap-2 flex-wrap">
+                  <span>年龄分级</span>
+                  <span className="px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-bold bg-[var(--surface-3)] text-[var(--text-3)] border border-[var(--border-strong)]">可选</span>
+                </label>
                 <Dropdown
                   value={editRating}
                   onChange={v => setEditRating(v as 'all' | 'r15' | 'r18')}
@@ -550,9 +543,12 @@ export function BookDetailPage({
                 />
               </div>
             </div>
-            <Field label="作品标签" value={editTags} onChange={e => setEditTags(e.target.value)} hint="多个标签使用逗号分隔。" />
+            <Field label="作品标签" optional value={editTags} onChange={e => setEditTags(e.target.value)} hint="多个标签使用逗号分隔。" />
             <div className="flex flex-col gap-1.5">
-              <label className="text-[12.5px] font-bold text-[var(--text)]">作品简介</label>
+              <label className="text-[12.5px] font-bold text-[var(--text)] flex items-center gap-2 flex-wrap">
+                <span>作品简介</span>
+                <span className="px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-bold bg-[var(--surface-3)] text-[var(--text-3)] border border-[var(--border-strong)]">可选</span>
+              </label>
               <textarea
                 value={editDesc}
                 onChange={e => setEditDesc(e.target.value)}
@@ -561,10 +557,10 @@ export function BookDetailPage({
               />
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
-              <Button variant="outline" size="sm" onClick={() => setEditing(false)}>
+              <Button variant="outline" size="md" onClick={() => setEditing(false)}>
                 取消
               </Button>
-              <Button type="submit" variant="accent" size="sm" disabled={saving}>
+              <Button type="submit" variant="accent" size="md" disabled={saving}>
                 {saving ? '保存中...' : 'APPLY // 保存'}
               </Button>
             </div>
@@ -652,6 +648,15 @@ export function BookDetailPage({
           </div>
         ) : null}
       </div>
+
+      <CollectModal
+        book={collectOpen ? book : null}
+        onClose={() => setCollectOpen(false)}
+        onChanged={() => {
+          if (bookId) void load(bookId);
+          onChanged();
+        }}
+      />
     </div>,
     document.body,
   );

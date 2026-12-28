@@ -111,29 +111,6 @@
   display: block;
 }
 
-/* Telemetry bar (aligned with VOICE HUB SettingsPage) */
-.ef-telemetry {
-  padding: 10px 14px;
-  font-family: var(--mono);
-  font-size: 12px;
-  font-weight: 700;
-  background: var(--surface-2);
-  border: 1px solid var(--border-strong);
-  border-left: 3px solid var(--accent-ui);
-  color: var(--text);
-  word-break: break-word;
-}
-
-.ef-telemetry.ok {
-  border-left-color: var(--ok);
-  color: var(--ok);
-}
-
-.ef-telemetry.err {
-  border-left-color: var(--danger);
-  color: var(--danger);
-}
-
 /* Reflowable E-Book typography (Apple Books inspired, zero border-radius) */
 .ef-ebook-article {
   word-break: break-word;
@@ -320,4 +297,38 @@
     opacity: 0;
     pointer-events: none;
   }
+}
+
+/* Flat square Endfield range slider (zero border-radius) */
+input[type="range"].ef-range {
+  -webkit-appearance: none;
+  appearance: none;
+  height: 10px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 0;
+  outline: none;
+  cursor: pointer;
+}
+input[type="range"].ef-range::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 12px;
+  height: 12px;
+  background: #f3c704;
+  border: 1px solid #181a1f;
+  border-radius: 0;
+}
+input[type="range"].ef-range::-moz-range-track {
+  height: 10px;
+  background: var(--surface-3);
+  border: 1px solid var(--border-strong);
+  border-radius: 0;
+}
+input[type="range"].ef-range::-moz-range-thumb {
+  width: 12px;
+  height: 12px;
+  background: #f3c704;
+  border: 1px solid #181a1f;
+  border-radius: 0;
 }

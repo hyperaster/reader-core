@@ -117,6 +117,7 @@ export function EbookReaderModal({
   const [chapterIdx, setChapterIdx] = useState(0);
   const [chapterTitle, setChapterTitle] = useState('');
   const [htmlContent, setHtmlContent] = useState('');
+  const [loadedChapterKey, setLoadedChapterKey] = useState('');
   const [loading, setLoading] = useState(false);
 
   // Chrome & Mutually Exclusive Drawers / Settings Popover
@@ -163,6 +164,8 @@ export function EbookReaderModal({
   const wheelLockUntilRef = useRef<number>(0);
   const pendingJumpRef = useRef<PendingJump | null>(null);
   const lastChapterKeyRef = useRef<string>('');
+  const loadedChapterKeyRef = useRef('');
+  const chapterKeyRef = useRef('');
   const lastAnchorRef = useRef<{ pidx: number; scrollPct: number }>({ pidx: -1, scrollPct: 0 });
   const [dragX, setDragX] = useState(0);
 
@@ -188,6 +191,9 @@ export function EbookReaderModal({
   const isDouble = colsMode === 'double' && winWidth >= 960 && viewMode === 'paginated' && !verticalMode;
   const isRtlDefault = settings.default_reader_dir === 'rtl';
   const hasVolumes = Boolean(session?.volumes && session.volumes.length > 1);
+  const currentChapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
+  chapterKeyRef.current = currentChapterKey;
+  loadedChapterKeyRef.current = loadedChapterKey;
 
   const colGap = isDouble ? 48 : 36;
   const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : Math.max(240, vpSize.w);
@@ -247,6 +253,7 @@ export function EbookReaderModal({
     setDragX(0);
     setScrubVal(null);
     setCurrentVisiblePidx(-1);
+    setLoadedChapterKey('');
     lastChapterKeyRef.current = '';
     lastAnchorRef.current = { pidx: -1, scrollPct: session.initialScrollPct || 0 };
 
@@ -299,7 +306,9 @@ export function EbookReaderModal({
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
+    const key = `${session.bookId}:${activeVolId || 0}:${chapterIdx}`;
     setLoading(true);
+    setLoadedChapterKey('');
     setSubPage(0);
     setSubTotalPages(1);
     setDragX(0);
@@ -310,6 +319,7 @@ export function EbookReaderModal({
         if (cancelled) return;
         setChapterTitle(res.title || `章节 ${chapterIdx + 1}`);
         setHtmlContent(res.html || '');
+        setLoadedChapterKey(key);
       })
       .catch(e => {
         if (!cancelled) toast(e instanceof Error ? e.message : String(e));
@@ -406,9 +416,26 @@ export function EbookReaderModal({
     });
   }, []);
 
+  const scrollToTargetElement = useCallback(
+    (el: HTMLDivElement, targetEl: HTMLElement, smooth = true) => {
+      const behavior = (smooth ? 'smooth' : 'instant') as ScrollBehavior;
+      const sRect = el.getBoundingClientRect();
+      const tRect = targetEl.getBoundingClientRect();
+      if (verticalMode) {
+        const delta = tRect.right - sRect.right;
+        el.scrollTo({ left: el.scrollLeft + delta, behavior });
+      } else {
+        const delta = tRect.top - sRect.top;
+        el.scrollTo({ top: Math.max(0, el.scrollTop + delta), behavior });
+      }
+    },
+    [verticalMode],
+  );
+
   // Measure multi-column paginated layout using native scrollLeft (eliminates GPU texture blur!)
   const measurePaginated = useCallback(() => {
     if (viewMode !== 'paginated' || verticalMode) return;
+    if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
     const frame = pageFrameRef.current;
     const content = pageContentRef.current;
     if (!frame || !content) return;
@@ -421,6 +448,7 @@ export function EbookReaderModal({
         const f = pageFrameRef.current;
         const c = pageContentRef.current;
         if (!f || !c) return;
+        if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
         const curW = Math.max(240, Math.floor(f.clientWidth));
         const curGap = isDouble ? 48 : 36;
         const stride = curW + curGap;
@@ -473,7 +501,8 @@ export function EbookReaderModal({
 
   useLayoutEffect(() => {
     if (!active || loading) return;
-    const chapterKey = `${session?.bookId || 0}:${activeVolId}:${chapterIdx}`;
+    const chapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
+    if (loadedChapterKey !== chapterKey) return;
     const isChapterChanged = lastChapterKeyRef.current !== chapterKey;
     lastChapterKeyRef.current = chapterKey;
 
@@ -497,12 +526,13 @@ export function EbookReaderModal({
     requestAnimationFrame(() => {
       const el = scrollerRef.current;
       if (!el) return;
+      if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
       const pending = pendingJumpRef.current;
       if (pending) {
         pendingJumpRef.current = null;
         const targetEl = locateTargetElement(pending);
         if (targetEl) {
-          targetEl.scrollIntoView({ behavior: 'instant' as ScrollBehavior, block: 'start', inline: 'start' });
+          scrollToTargetElement(el, targetEl, false);
           if (pending.flash) flashElement(targetEl);
         } else if (pending.scrollPct && pending.scrollPct > 0) {
           if (verticalMode) {
@@ -522,6 +552,7 @@ export function EbookReaderModal({
   }, [
     active,
     loading,
+    loadedChapterKey,
     session?.bookId,
     activeVolId,
     chapterIdx,
@@ -538,6 +569,7 @@ export function EbookReaderModal({
     winWidth,
     measurePaginated,
     locateTargetElement,
+    scrollToTargetElement,
     flashElement,
     detectCurrentAnchor,
   ]);
@@ -607,7 +639,7 @@ export function EbookReaderModal({
       return;
     }
     if (chapterIdx > 0) {
-      pendingJumpRef.current = viewMode === 'paginated' && !verticalMode ? { scrollPct: 100 } : null;
+      pendingJumpRef.current = { scrollPct: 100 };
       setChapterIdx(c => c - 1);
       return;
     }
@@ -649,10 +681,14 @@ export function EbookReaderModal({
       if (isTextInput) return;
 
       if (e.key === 'Escape') {
+        e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
         else if (styleOpen) setStyleOpen(false);
         else onClose();
-      } else if (e.key === 'ArrowRight') {
+        return;
+      }
+      if (activeEl?.getAttribute('role') === 'slider') return;
+      if (e.key === 'ArrowRight') {
         e.preventDefault();
         if (verticalMode) goPrev();
         else goNext();
@@ -788,7 +824,7 @@ export function EbookReaderModal({
         } else {
           const el = locateTargetElement(jump);
           if (el) {
-            el.scrollIntoView({ behavior: 'smooth', block: 'start', inline: 'start' });
+            if (scrollerRef.current) scrollToTargetElement(scrollerRef.current, el, true);
             if (jump.flash) flashElement(el);
           } else if (typeof jump.scrollPct === 'number' && scrollerRef.current) {
             const sc = scrollerRef.current;
@@ -805,11 +841,11 @@ export function EbookReaderModal({
       if (needVolSwitch && targetVolId) setActiveVolId(targetVolId);
       setChapterIdx(targetChIdx);
     },
-    [activeVolId, chapterIdx, viewMode, verticalMode, measurePaginated, locateTargetElement, flashElement],
+    [activeVolId, chapterIdx, viewMode, verticalMode, measurePaginated, locateTargetElement, scrollToTargetElement, flashElement],
   );
 
-  const runSearch = async (e: React.FormEvent) => {
-    e.preventDefault();
+  const runSearch = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!session?.bookId || !searchQ.trim()) return;
     setSearching(true);
     try {
@@ -951,7 +987,8 @@ export function EbookReaderModal({
   const calcProgIndex = (clientX: number) => {
     const rect = progBarRef.current?.getBoundingClientRect();
     if (!rect || !rect.width) return 0;
-    const ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    let ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
+    if (isRtlDefault || verticalMode) ratio = 1 - ratio;
     if (viewMode === 'paginated' && !verticalMode && subTotalPages > 1) {
       return Math.round(ratio * (subTotalPages - 1));
     }
@@ -972,20 +1009,16 @@ export function EbookReaderModal({
   const pal = THEME_STYLE[paperTheme];
   const isPaginatedMulti = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
   const displayVal = scrubVal !== null ? scrubVal : isPaginatedMulti ? subPage : chapterIdx;
-  const maxVal = isPaginatedMulti ? Math.max(1, subTotalPages - 1) : Math.max(1, toc.length - 1);
-  const progPct = isPaginatedMulti
-    ? subTotalPages <= 1
-      ? 100
-      : ((displayVal + 1) / subTotalPages) * 100
-    : toc.length <= 1
-      ? 100
-      : ((displayVal + 1) / toc.length) * 100;
+  const progTotal = isPaginatedMulti ? Math.max(1, subTotalPages) : Math.max(1, toc.length);
+  const progPct =
+    progTotal <= 1 ? 100 : Math.min(100, Math.max(0, (displayVal / (progTotal - 1)) * 100));
+  const rtlBar = isRtlDefault || verticalMode;
 
   return createPortal(
     <div
       role="dialog"
       aria-modal="true"
-      className={`ef-anim-fade fixed inset-0 z-[200] w-screen h-[100dvh] flex flex-col overflow-hidden ${
+      className={`ef-anim-fade fixed inset-0 z-[300] w-screen h-[100dvh] flex flex-col overflow-hidden transition-colors duration-200 ${
         pal.isDark ? 'ef-ebook-dark' : ''
       }`}
       style={{
@@ -1001,8 +1034,8 @@ export function EbookReaderModal({
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-bar-top shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 h-[54px] border-b border-t-[3px] border-t-[#f3c704] z-20"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="ef-anim-bar-top shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 h-[54px] border-b border-t-[3px] border-t-[#f3c704] z-20 transition-colors duration-200"
+          style={{ background: pal.barBg, borderBottomColor: pal.border }}
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[#f3c704] text-[#181a1f] shrink-0">
@@ -1047,7 +1080,7 @@ export function EbookReaderModal({
               variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'}
               onClick={() => toggleDrawer('bookmarks')}
             >
-              书签{bookmarks.length > 0 ? ` (${bookmarks.length})` : ''}
+              书签
             </Button>
             <Button
               size="sm"
@@ -1075,6 +1108,10 @@ export function EbookReaderModal({
           onTouchStart={onPaginatedTouchStart}
           onTouchMove={onPaginatedTouchMove}
           onTouchEnd={onPaginatedTouchEnd}
+          onTouchCancel={() => {
+            touchRef.current.active = false;
+            setDragX(0);
+          }}
           className="flex-1 min-h-0 w-full flex flex-col justify-center overflow-hidden relative"
           style={{ padding: `18px ${Math.min(marginPx, Math.floor(winWidth * 0.22))}px 14px` }}
         >
@@ -1096,6 +1133,7 @@ export function EbookReaderModal({
                 lineHeight,
                 textAlign: justify ? 'justify' : 'left',
                 transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
+                transition: dragX !== 0 ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
               <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
@@ -1146,8 +1184,8 @@ export function EbookReaderModal({
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-bar-bottom shrink-0 px-3 sm:px-5 py-2.5 border-t flex flex-col gap-2 z-20"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="ef-anim-bar-bottom shrink-0 px-3 sm:px-5 py-2.5 border-t flex flex-col gap-2 z-20 transition-colors duration-200"
+          style={{ background: pal.barBg, borderTopColor: pal.border }}
         >
           <div className="flex items-center gap-3">
             <span className="ef-mono text-[11px] font-bold opacity-80 shrink-0 min-w-[78px] tabular-nums">
@@ -1157,6 +1195,12 @@ export function EbookReaderModal({
             </span>
             <div
               ref={progBarRef}
+              role="slider"
+              tabIndex={0}
+              aria-label="阅读进度"
+              aria-valuemin={1}
+              aria-valuemax={progTotal}
+              aria-valuenow={Math.min(progTotal, displayVal + 1)}
               onPointerDown={e => {
                 e.currentTarget.setPointerCapture(e.pointerId);
                 setScrubVal(calcProgIndex(e.clientX));
@@ -1171,18 +1215,34 @@ export function EbookReaderModal({
                 setScrubVal(null);
                 applyProgIndex(target);
               }}
-              className="flex-1 h-[22px] flex items-center cursor-pointer touch-none select-none"
+              onPointerCancel={() => setScrubVal(null)}
+              onLostPointerCapture={() => setScrubVal(null)}
+              onKeyDown={e => {
+                const totalIdx = Math.max(0, progTotal - 1);
+                let next: number | null = null;
+                if (e.key === 'ArrowRight') next = displayVal + (rtlBar ? -1 : 1);
+                else if (e.key === 'ArrowLeft') next = displayVal + (rtlBar ? 1 : -1);
+                else if (e.key === 'Home') next = 0;
+                else if (e.key === 'End') next = totalIdx;
+                if (next === null) return;
+                e.preventDefault();
+                e.stopPropagation();
+                const clamped = Math.max(0, Math.min(totalIdx, next));
+                if (clamped !== displayVal) applyProgIndex(clamped);
+              }}
+              className="flex-1 h-[10px] border cursor-pointer touch-none overflow-hidden relative"
+              style={{
+                background: pal.isDark ? '#0e1014' : 'rgba(20,22,26,0.12)',
+                borderColor: pal.border,
+              }}
             >
-              <div className="w-full h-[6px] relative" style={{ background: pal.border }}>
-                <div
-                  className="h-full bg-[#f3c704]"
-                  style={{ width: `${Math.min(100, Math.max(0, progPct))}%` }}
-                />
-                <div
-                  className="absolute top-1/2 -translate-y-1/2 -translate-x-1/2 w-[12px] h-[14px] bg-[#f3c704] border border-[#181a1f]"
-                  style={{ left: `${Math.min(100, Math.max(0, (displayVal / maxVal) * 100))}%` }}
-                />
-              </div>
+              <div
+                className="h-full bg-[#f3c704] pointer-events-none"
+                style={{
+                  width: `${progPct}%`,
+                  marginLeft: rtlBar ? 'auto' : 0,
+                }}
+              />
             </div>
             <span className="ef-mono text-[11px] font-bold opacity-80 shrink-0 min-w-[44px] text-right tabular-nums">
               {Math.round(scrollPct)}%
@@ -1216,7 +1276,7 @@ export function EbookReaderModal({
       {styleOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-pop absolute top-[62px] right-3 sm:right-4 z-30 w-[370px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border p-4 flex flex-col gap-3.5 shadow-2xl"
+          className="ef-anim-pop absolute top-[62px] right-3 sm:right-4 z-30 w-[370px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border p-4 flex flex-col gap-3.5 shadow-2xl transition-colors duration-200"
           style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
@@ -1275,7 +1335,7 @@ export function EbookReaderModal({
                   key={t}
                   type="button"
                   onClick={() => setPaperTheme(t)}
-                  className="ef-pressable py-1.5 text-[11.5px] font-bold border cursor-pointer"
+                  className="ef-pressable py-1.5 text-[11.5px] font-bold border cursor-pointer transition-colors duration-150"
                   style={{
                     background: THEME_STYLE[t].bg,
                     color: THEME_STYLE[t].fg,
@@ -1320,7 +1380,7 @@ export function EbookReaderModal({
 
           {/* 5. 字体大小 / 行间距 / 段间距 */}
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-bold opacity-80">字体大小 ({fontSize}px)</span>
+            <span className="text-[11.5px] font-bold opacity-80">字体大小 ({fontSize}PX)</span>
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"
@@ -1343,7 +1403,7 @@ export function EbookReaderModal({
                   captureReadingAnchor();
                   setFontSize(Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, Number(e.target.value))));
                 }}
-                className="flex-1 accent-[#f3c704]"
+                className="ef-range flex-1"
               />
               <Button
                 size="sm"
@@ -1383,7 +1443,7 @@ export function EbookReaderModal({
                   captureReadingAnchor();
                   setLineHeight(Number(e.target.value));
                 }}
-                className="flex-1 accent-[#f3c704]"
+                className="ef-range flex-1"
               />
               <Button
                 size="sm"
@@ -1400,7 +1460,7 @@ export function EbookReaderModal({
           </div>
 
           <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-bold opacity-80">段间距 ({paraGap.toFixed(1)}em)</span>
+            <span className="text-[11.5px] font-bold opacity-80">段间距 ({paraGap.toFixed(1)}EM)</span>
             <div className="flex items-center gap-1.5">
               <Button
                 size="sm"
@@ -1423,7 +1483,7 @@ export function EbookReaderModal({
                   captureReadingAnchor();
                   setParaGap(Number(e.target.value));
                 }}
-                className="flex-1 accent-[#f3c704]"
+                className="ef-range flex-1"
               />
               <Button
                 size="sm"
@@ -1482,7 +1542,7 @@ export function EbookReaderModal({
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[330px] max-w-[88vw] border-l flex flex-col shadow-2xl"
+          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[330px] max-w-[88vw] border-l flex flex-col shadow-2xl transition-colors duration-200"
           style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
@@ -1524,7 +1584,7 @@ export function EbookReaderModal({
                   </Button>
                 </div>
               )}
-              <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+              <div key={`toc-${tocSubTab}`} className="ef-anim-fade flex-1 overflow-y-auto p-2 flex flex-col gap-1">
                 {tocSubTab === 'volumes' && hasVolumes && session.volumes ? (
                   session.volumes.map((v, vIdx) => (
                     <button
@@ -1573,10 +1633,9 @@ export function EbookReaderModal({
 
           {/* Bookmarks Drawer (SearchBar wrapped in flex-row so height stays locked at 36px) */}
           {drawerTab === 'bookmarks' && (
-            <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
+            <div key="bookmarks" className="ef-anim-fade flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
               <div className="flex shrink-0 w-full">
                 <SearchBar
-                  prefix="FIND >"
                   value={bookmarkFilterQ}
                   onChange={setBookmarkFilterQ}
                   placeholder="筛选书签段落或章节..."
@@ -1634,18 +1693,16 @@ export function EbookReaderModal({
 
           {/* In-book Full Text Search (exact paragraph jump #11) */}
           {drawerTab === 'search' && (
-            <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
-              <form onSubmit={runSearch} className="flex shrink-0 gap-1.5 items-center">
+            <div key="search" className="ef-anim-fade flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
+              <div className="flex shrink-0 w-full">
                 <SearchBar
-                  prefix="FIND >"
                   value={searchQ}
                   onChange={setSearchQ}
+                  onEnter={() => void runSearch()}
                   placeholder="输入关键词检索正文..."
                 />
-                <Button type="submit" size="sm" variant="accent" disabled={searching} className="!h-[36px]">
-                  {searching ? '...' : '搜索'}
-                </Button>
-              </form>
+                {searching && <span className="ef-mono text-[10.5px] opacity-65 shrink-0">检索中</span>}
+              </div>
               {searchHits.map((h, i) => (
                 <button
                   key={`${h.chapter_index}-${h.paragraph_index}-${i}`}

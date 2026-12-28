@@ -102,6 +102,10 @@
     border-radius: 0;
   }
 
+  html {
+    scrollbar-gutter: stable;
+  }
+
   html, body {
     margin: 0;
     padding: 0;
@@ -228,6 +232,7 @@
 .ef-anim-drawer { animation: efDrawerIn 0.2s cubic-bezier(0.22, 1, 0.36, 1); }
 .ef-anim-bar-top { animation: efBarSlideDown 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
 .ef-anim-bar-bottom { animation: efBarSlideUp 0.18s cubic-bezier(0.22, 1, 0.36, 1); }
+.ef-anim-pulse { animation: efPulse 1.4s ease-in-out infinite; }
 
 /* Background 40px Technical Grid */
 .ef-bg-grid {
@@ -487,7 +492,8 @@
   font-weight: 700;
 }
 .ef-tag.ok { border-color: color-mix(in srgb, var(--ok) 45%, transparent); background: var(--ok-bg); color: var(--ok); }
-.ef-tag.err { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-bg); color: var(--danger); }
+.ef-tag.err,
+.ef-tag.danger { border-color: color-mix(in srgb, var(--danger) 45%, transparent); background: var(--danger-bg); color: var(--danger); }
 .ef-tag.warn { border-color: color-mix(in srgb, var(--warn) 45%, transparent); background: var(--warn-bg); color: var(--warn); }
 .ef-tag.accent { border-color: var(--accent-tag-border); background: var(--accent-tag-bg); color: var(--accent-tag-fg); }
 

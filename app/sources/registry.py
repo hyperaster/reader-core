@@ -10,7 +10,6 @@ from .. import config, db
 from ..core import http_client
 from .base import SourceAdapter
 from .plugin_loader import PluginSourceAdapter, read_plugin_manifest
-from .yaml_engine import YamlSourceAdapter, validate_yaml_source
 
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 _SECRET_KEY_RE = re.compile(r"(password|passwd|token|secret|cookie|api_?key)", re.IGNORECASE)
@@ -46,7 +45,7 @@ def _hydrate_source(row: Any, include_secrets: bool = True) -> dict[str, Any]:
 
 def list_sources(include_secrets: bool = True) -> list[dict[str, Any]]:
     rows = db.get_conn().execute(
-        "SELECT * FROM sources WHERE adapter_type IN ('yaml', 'plugin') ORDER BY created_at DESC"
+        "SELECT * FROM sources WHERE adapter_type = 'plugin' ORDER BY created_at DESC"
     ).fetchall()
     return [_hydrate_source(r, include_secrets=include_secrets) for r in rows]
 
@@ -65,8 +64,6 @@ def build_adapter(source_id: str) -> SourceAdapter:
     atype = str(row.get("adapter_type") or "plugin").lower()
     if atype == "plugin":
         return PluginSourceAdapter(row)
-    if atype == "yaml":
-        return YamlSourceAdapter(row)
     raise ValueError(f"不支持的书源类型: {atype}")
 
 
@@ -121,35 +118,30 @@ def attach_signed_covers(source_id: str, items: list[dict[str, Any]], base_url: 
 def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, Any]:
     existing = get_source_row(str(payload.get("id") or "").strip().lower()) if is_update else None
     atype = str(payload.get("adapter_type") or (existing["adapter_type"] if existing else "plugin")).strip().lower()
-    if atype not in ("yaml", "plugin"):
-        raise ValueError("仅支持 plugin 扩展插件包与 yaml 规则源")
+    if atype != "plugin":
+        raise ValueError("仅支持 plugin 扩展插件包")
 
-    yaml_content = str(payload.get("yaml_content") if "yaml_content" in payload else (existing["yaml_content"] if existing else ""))
-    parsed_yaml: dict[str, Any] = {}
-    if atype == "yaml":
-        parsed_yaml = validate_yaml_source(yaml_content)
-
-    sid = str(payload.get("id") or parsed_yaml.get("id") or "").strip().lower()
+    sid = str(payload.get("id") or "").strip().lower()
     if not sid:
         base_slug = re.sub(r"[^a-z0-9_-]+", "-", str(payload.get("name") or "src").lower()).strip("-") or "src"
         sid = f"{base_slug}-{int(time.time()) % 10000}"
     if not _ID_RE.match(sid):
         raise ValueError("书源 ID 需为 2~49 位小写字母、数字、下划线或连字符")
 
-    name = str(payload.get("name") if payload.get("name") is not None else (existing["name"] if existing else parsed_yaml.get("name") or sid)).strip()
+    name = str(payload.get("name") if payload.get("name") is not None else (existing["name"] if existing else sid)).strip()
     base_url = str(
         payload.get("base_url")
         if payload.get("base_url") is not None
-        else (existing["base_url"] if existing else parsed_yaml.get("base_url") or "")
+        else (existing["base_url"] if existing else "")
     ).strip()
     if base_url:
         http_client.validate_http_url(base_url, allow_private=False, skip_dns=True)
 
-    lang = str(payload.get("lang") if payload.get("lang") is not None else (existing["lang"] if existing else parsed_yaml.get("lang") or "zh")).strip()
-    nsfw = 1 if bool(payload.get("nsfw", existing["nsfw"] if existing else parsed_yaml.get("nsfw", False))) else 0
+    lang = str(payload.get("lang") if payload.get("lang") is not None else (existing["lang"] if existing else "zh")).strip()
+    nsfw = 1 if bool(payload.get("nsfw", existing["nsfw"] if existing else False)) else 0
     enabled = 1 if bool(payload.get("enabled", existing["enabled"] if existing else True)) else 0
     use_proxy = 1 if bool(payload.get("use_proxy", existing["use_proxy"] if existing else False)) else 0
-    version = str(payload.get("version") if payload.get("version") is not None else (existing["version"] if existing else parsed_yaml.get("version") or "0.1.0")).strip()
+    version = str(payload.get("version") if payload.get("version") is not None else (existing["version"] if existing else "0.1.0")).strip()
 
     # Merge config cleanly so updating enabled/proxy or reinstalling plugin zip preserves saved credentials!
     old_cfg: dict[str, Any] = {}
@@ -175,9 +167,9 @@ def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, A
             """
             INSERT INTO sources (
                 id, name, adapter_type, enabled, base_url, lang, nsfw,
-                yaml_content, config_json, use_proxy, repo_url, version,
+                config_json, use_proxy, repo_url, version,
                 last_status, last_error, last_latency_ms, last_checked_at, created_at, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'unknown', '', 0, 0, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, 'unknown', '', 0, 0, ?, ?)
             ON CONFLICT(id) DO UPDATE SET
                 name=excluded.name,
                 adapter_type=excluded.adapter_type,
@@ -185,7 +177,6 @@ def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, A
                 base_url=excluded.base_url,
                 lang=excluded.lang,
                 nsfw=excluded.nsfw,
-                yaml_content=excluded.yaml_content,
                 config_json=excluded.config_json,
                 use_proxy=excluded.use_proxy,
                 version=excluded.version,
@@ -199,7 +190,6 @@ def save_source(payload: dict[str, Any], is_update: bool = False) -> dict[str, A
                 base_url,
                 lang,
                 nsfw,
-                yaml_content,
                 json.dumps(merged_cfg, ensure_ascii=False),
                 use_proxy,
                 version,
@@ -284,32 +274,6 @@ def test_all_sources() -> list[dict[str, Any]]:
             except Exception as exc:
                 out.append({"id": sid, "ok": False, "message": str(exc), "latency_ms": 0})
     return out
-
-
-def aggregate_search(query: str, source_ids: list[str] | None = None, page: int = 1) -> dict[str, Any]:
-    enabled = [s for s in list_sources(include_secrets=False) if s["enabled"]]
-    if source_ids:
-        wanted = set(source_ids)
-        enabled = [s for s in enabled if s["id"] in wanted]
-    if not enabled:
-        return {"items": [], "errors": []}
-
-    results: list[dict[str, Any]] = []
-    errors: list[dict[str, str]] = []
-
-    def _run(sid: str) -> list[dict[str, Any]]:
-        ad = build_adapter(sid)
-        return attach_signed_covers(sid, ad.search(query=query, page=page))
-
-    with concurrent.futures.ThreadPoolExecutor(max_workers=min(8, len(enabled))) as ex:
-        futs = {ex.submit(_run, s["id"]): s for s in enabled}
-        for fut in concurrent.futures.as_completed(futs):
-            src = futs[fut]
-            try:
-                results.extend(fut.result())
-            except Exception as exc:
-                errors.append({"source_id": src["id"], "source_name": src["name"], "error": str(exc)})
-    return {"items": results, "errors": errors}
 
 
 def _sniff_image_mime(raw: bytes, fallback: str = "image/jpeg") -> str:

@@ -57,22 +57,36 @@ export function DialogProvider({ children }: { children: ReactNode }) {
   const pendingRef = useRef<Pending | null>(null);
   pendingRef.current = pending;
 
+  const cancelPending = useCallback(() => {
+    const prev = pendingRef.current;
+    if (!prev) return;
+    pendingRef.current = null;
+    if (prev.kind === 'confirm') prev.resolve(false);
+    else prev.resolve(null);
+  }, []);
+
   const confirm = useCallback(
     (opts: ConfirmOptions) =>
       new Promise<boolean>(resolve => {
-        setPending({ kind: 'confirm', opts, resolve });
+        cancelPending();
+        const next: Pending = { kind: 'confirm', opts, resolve };
+        pendingRef.current = next;
+        setPending(next);
       }),
-    [],
+    [cancelPending],
   );
 
   const prompt = useCallback(
     (opts: PromptOptions) =>
       new Promise<string | null>(resolve => {
+        cancelPending();
         setValue(opts.initial ?? '');
         setError('');
-        setPending({ kind: 'prompt', opts, resolve });
+        const next: Pending = { kind: 'prompt', opts, resolve };
+        pendingRef.current = next;
+        setPending(next);
       }),
-    [],
+    [cancelPending],
   );
 
   const api = useMemo<DialogApi>(() => ({ confirm, prompt }), [confirm, prompt]);

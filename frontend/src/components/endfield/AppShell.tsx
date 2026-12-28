@@ -65,7 +65,7 @@ export function AppShell({
             type="button"
             onClick={() => onSelectTab(navItems[0]?.id || activeTab)}
             title={`返回 ${brandTitle} 首页`}
-            className="ef-brand group flex items-center gap-2.5 md:gap-3 min-w-0 bg-transparent border-0 p-0 text-left cursor-pointer text-[var(--text)]"
+            className="ef-brand ef-pressable group flex items-center gap-2.5 md:gap-3 min-w-0 bg-transparent border-0 p-0 text-left cursor-pointer text-[var(--text)]"
           >
             <img
               src={iconSrc}
@@ -190,7 +190,7 @@ export function AppShell({
                 key={item.id}
                 type="button"
                 onClick={() => onSelectTab(item.id)}
-                className={`flex flex-col items-center justify-center gap-0.5 h-[54px] border-0 cursor-pointer text-[12px] font-bold ${
+                className={`ef-pressable flex flex-col items-center justify-center gap-0.5 h-[54px] border-0 cursor-pointer text-[12px] font-bold ${
                   active
                     ? 'ef-active-accent bg-[var(--accent-ui)] text-[var(--accent-ui-ink)]'
                     : 'bg-transparent text-[var(--text-2)]'

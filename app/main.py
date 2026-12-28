@@ -21,6 +21,7 @@ _MAX_BODY_BYTES = 64 * 1024 * 1024
 
 class ReaderHubHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
+    timeout = 30
 
     def log_message(self, format: str, *args: object) -> None:
         return
@@ -134,6 +135,7 @@ class ReaderHubServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     block_on_close = False
+    timeout = 30
 
 
 def main() -> None:

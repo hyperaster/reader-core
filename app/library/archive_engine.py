@@ -155,6 +155,14 @@ def trim_extracted_cache() -> int:
     return removed
 
 
+def _assert_no_symlinks(root: Path) -> None:
+    for cur_root, dirs, files in os.walk(root, followlinks=False):
+        for name in [*dirs, *files]:
+            entry = Path(cur_root) / name
+            if entry.is_symlink():
+                raise PermissionError("归档包含非法符号链接")
+
+
 def ensure_extracted_cache(path: Path, fmt: str) -> Path:
     config.ensure_dirs()
     key = _archive_cache_key(path)
@@ -211,6 +219,7 @@ def ensure_extracted_cache(path: Path, fmt: str) -> Path:
                     ok = res.returncode == 0
             if not ok:
                 raise RuntimeError(f"无法解压归档文件: {path.name}")
+            _assert_no_symlinks(tmp_dir)
             (tmp_dir / ".done").write_text("1", encoding="utf-8")
             (tmp_dir / ".atime").write_text(str(time.time()), encoding="utf-8")
             shutil.rmtree(target, ignore_errors=True)
@@ -333,14 +342,30 @@ def read_page(path: Path, fmt: str, page_index: int) -> tuple[bytes, str]:
     if fmt in ("cb7", "7z", "cbr", "rar"):
         # Use Solid Smart Cache so subsequent page flips are <1ms from local disk!
         extracted_dir = ensure_extracted_cache(path, fmt)
+        extracted_root = extracted_dir.resolve()
+
+        def _safe_extracted_file(rel: str) -> Path | None:
+            raw_path = extracted_dir / rel
+            if raw_path.is_symlink():
+                return None
+            cand = raw_path.resolve()
+            try:
+                if os.path.commonpath([str(extracted_root), str(cand)]) != str(extracted_root):
+                    return None
+            except ValueError:
+                return None
+            if cand.exists() and cand.is_file() and not cand.is_symlink():
+                return cand
+            return None
+
         # Try exact relative match first, then fallback by scanning extracted images
-        cand = (extracted_dir / member).resolve()
-        if cand.exists() and cand.is_file() and os.path.commonpath([str(extracted_dir.resolve()), str(cand)]) == str(extracted_dir.resolve()):
+        cand = _safe_extracted_file(member)
+        if cand is not None:
             return cand.read_bytes(), mime
         extracted_pages = _list_dir_images(extracted_dir, recursive=True)
         if page_index < len(extracted_pages):
-            cand2 = (extracted_dir / extracted_pages[page_index]).resolve()
-            if cand2.exists() and cand2.is_file():
+            cand2 = _safe_extracted_file(extracted_pages[page_index])
+            if cand2 is not None:
                 return cand2.read_bytes(), mimetypes.guess_type(cand2.name)[0] or mime
         raise FileNotFoundError(f"归档内未找到页面: {member}")
 

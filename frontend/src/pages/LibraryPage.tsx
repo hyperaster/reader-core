@@ -14,7 +14,6 @@ interface LibraryPageProps {
   settings: Partial<AppSettings>;
   refreshTick: number;
   onSelectBook: (bookId: number) => void;
-  onShelfChanged: () => void;
 }
 
 interface FilterState {
@@ -82,7 +81,7 @@ const SORT_OPTIONS = [
   { value: 'date_asc', label: '出版日期：升序' },
 ];
 
-export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChanged }: LibraryPageProps) {
+export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPageProps) {
   const { toast } = useToast();
   const browseLayout = settings.browse_layout || 'pagination';
   const cardDensity = settings.card_density || 'standard';
@@ -289,12 +288,11 @@ export function LibraryPage({ settings, refreshTick, onSelectBook, onShelfChange
           setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, in_shelf: true, shelf_item_id: res.id } : b)));
           toast('已加入默认书架');
         }
-        onShelfChanged();
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e));
       }
     },
-    [toast, onShelfChanged],
+    [toast],
   );
 
   const hasActiveFilter = Boolean(

@@ -1,5 +1,6 @@
 import { useEffect, useRef, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
+import { useScrollLock } from '../../hooks/useScrollLock';
 import { CloseRedButton } from './CloseRedButton';
 
 /** Open modal stack: ESC only dismisses the top-most modal (e.g. a confirm dialog above a config form). */
@@ -39,6 +40,8 @@ export function Modal({
   const idRef = useRef<symbol>(Symbol('modal'));
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  useScrollLock(open);
 
   useEffect(() => {
     if (!open) return;

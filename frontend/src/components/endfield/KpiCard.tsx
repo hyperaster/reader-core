@@ -41,7 +41,7 @@ export function KpiCard({
         {label}
       </div>
       <div
-        className="ef-mono tabular-nums font-extrabold tracking-[-0.02em] text-[22px] sm:text-[24px] mt-1 leading-tight"
+        className="ef-mono tabular-nums font-extrabold tracking-[-0.02em] text-[22px] sm:text-[24px] mt-1 leading-tight transition-colors"
         style={{ color, ...valueStyle }}
       >
         {value}

@@ -1019,7 +1019,7 @@ def _run_scrape_missing(limit: int = 300) -> None:
             SELECT * FROM books
             WHERE source_type = 'local'
               AND manual_override = 0
-              AND (description = '' OR scraped_at = 0)
+              AND scraped_at = 0
             ORDER BY CASE WHEN kind = 'ebook' THEN 0 ELSE 1 END, id ASC
             LIMIT ?
             """,
@@ -1045,6 +1045,11 @@ def _run_scrape_missing(limit: int = 300) -> None:
                     with _scrape_lock:
                         _scrape_state["failed"] += 1
             except Exception as exc:
+                try:
+                    with db.write_tx() as wconn:
+                        wconn.execute("UPDATE books SET scraped_at = ? WHERE id = ?", (int(time.time()), int(b["id"])))
+                except Exception:
+                    pass
                 with _scrape_lock:
                     _scrape_state["failed"] += 1
                     _scrape_state["last_error"] = str(exc)[:200]

@@ -193,6 +193,7 @@ export function MangaReaderModal({
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, startTime: 0, lockedAxis: '', moved: false });
   const suppressNextClickRef = useRef(false);
+  const pendingLandingRef = useRef<'last' | number | null>(null);
 
   const isWebtoon = mode === 'webtoon' || mode === 'webtoon_gap';
   const isSpread = mode === 'spread';
@@ -262,6 +263,7 @@ export function MangaReaderModal({
     setWidePages({});
     setFailedPages({});
     setScrubPage(null);
+    pendingLandingRef.current = null;
 
     if (session.sourceType === 'local' && session.bookId) {
       void api
@@ -286,10 +288,31 @@ export function MangaReaderModal({
   useEffect(() => {
     if (!active || !session) return;
     let cancelled = false;
+    const pendingLanding = pendingLandingRef.current;
+    pendingLandingRef.current = null;
     setLoading(true);
     setPages([]);
     setWidePages({});
     setFailedPages({});
+
+    const applyLanding = (len: number) => {
+      const maxIdx = Math.max(0, len - 1);
+      if (pendingLanding === 'last') {
+        setPageIdx(maxIdx);
+        if (isWebtoon) {
+          requestAnimationFrame(() => {
+            requestAnimationFrame(() => {
+              const el = stageRef.current;
+              if (el) el.scrollTop = el.scrollHeight;
+            });
+          });
+        }
+      } else if (typeof pendingLanding === 'number') {
+        setPageIdx(Math.max(0, Math.min(pendingLanding, maxIdx)));
+      } else {
+        setPageIdx(prev => Math.max(0, Math.min(prev, maxIdx)));
+      }
+    };
 
     const run = async () => {
       try {
@@ -299,7 +322,7 @@ export function MangaReaderModal({
           const res = await api.chapterPages(ch.id);
           if (!cancelled) {
             setPages(res.pages);
-            setPageIdx(prev => Math.max(0, Math.min(prev, Math.max(0, res.pages.length - 1))));
+            applyLanding(res.pages.length);
           }
         } else if (session.cloudSourceId) {
           const ch = session.cloudChapters?.[chapterIdx];
@@ -307,11 +330,15 @@ export function MangaReaderModal({
           const res = await api.sourcePages(session.cloudSourceId, ch.remote_chapter_id);
           if (!cancelled) {
             setPages(res.pages.map(p => ({ index: p.index, url: p.url })));
-            setPageIdx(prev =>
-              chapterIdx === (session.chapterIndex || 0)
-                ? Math.min(prev, Math.max(0, res.pages.length - 1))
-                : 0,
-            );
+            if (pendingLanding !== null) {
+              applyLanding(res.pages.length);
+            } else {
+              setPageIdx(prev =>
+                chapterIdx === (session.chapterIndex || 0)
+                  ? Math.min(prev, Math.max(0, res.pages.length - 1))
+                  : 0,
+              );
+            }
           }
         }
       } catch (e) {
@@ -405,6 +432,7 @@ export function MangaReaderModal({
       } else if (chapterIdx + 1 < chapterCount) {
         setTurnAnim(visualDir || (isRtl ? 'prev' : 'next'));
         setTurnSeq(s => s + 1);
+        pendingLandingRef.current = 0;
         setChapterIdx(c => c + 1);
         setPageIdx(0);
         if (stageRef.current) stageRef.current.scrollTop = 0;
@@ -433,8 +461,8 @@ export function MangaReaderModal({
       } else if (chapterIdx > 0) {
         setTurnAnim(visualDir || (isRtl ? 'next' : 'prev'));
         setTurnSeq(s => s + 1);
+        pendingLandingRef.current = 'last';
         setChapterIdx(c => c - 1);
-        setPageIdx(0);
         if (stageRef.current) stageRef.current.scrollTop = 0;
       }
     },
@@ -517,6 +545,7 @@ export function MangaReaderModal({
       if (isTextInput) return;
 
       if (e.key === 'Escape') {
+        e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
         else if (optsOpen) setOptsOpen(false);
         else onClose();
@@ -525,13 +554,14 @@ export function MangaReaderModal({
       if (isWebtoon) {
         if (e.key === 'ArrowRight' && chapterIdx + 1 < chapterCount) {
           e.preventDefault();
+          pendingLandingRef.current = 0;
           setChapterIdx(c => c + 1);
           setPageIdx(0);
           if (stageRef.current) stageRef.current.scrollTop = 0;
         } else if (e.key === 'ArrowLeft' && chapterIdx > 0) {
           e.preventDefault();
+          pendingLandingRef.current = 'last';
           setChapterIdx(c => c - 1);
-          setPageIdx(0);
           if (stageRef.current) stageRef.current.scrollTop = 0;
         }
         return;
@@ -759,7 +789,7 @@ export function MangaReaderModal({
     const base: React.CSSProperties = {
       display: 'block',
       transform: extraTransform,
-      transformOrigin: scaleMode === 'original' && zoom !== 100 ? 'top center' : 'center center',
+      transformOrigin: scaleMode === 'original' && zoom !== 100 ? 'top left' : 'center center',
       transition: mouseDragging ? 'none' : 'transform 0.16s ease-out',
     };
     if (scaleMode === 'fit_width') {
@@ -863,14 +893,14 @@ export function MangaReaderModal({
       ref={rootRef}
       role="dialog"
       aria-modal="true"
-      className="ef-anim-fade fixed inset-0 z-[300] flex flex-col select-none"
+      className="ef-anim-fade fixed inset-0 z-[300] flex flex-col select-none transition-colors duration-200"
       style={{ background: pal.bg, color: pal.fg }}
     >
       {/* Top Floating Tactical Bar */}
       {chromeVisible && (
         <div
-          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b border-t-[3px] border-t-[#f3c704] px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 sm:gap-3"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b border-t-[3px] border-t-[#f3c704] px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 sm:gap-3 transition-colors duration-200"
+          style={{ background: pal.barBg, borderBottomColor: pal.border }}
         >
           <div className="min-w-0 flex items-center gap-2">
             <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[#f3c704] text-[#181a1f] shrink-0">
@@ -913,7 +943,7 @@ export function MangaReaderModal({
               variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'}
               onClick={() => toggleDrawer('bookmarks')}
             >
-              书签{bookmarks.length > 0 ? ` (${bookmarks.length})` : ''}
+              书签
             </Button>
             <Button
               size="sm"
@@ -957,7 +987,9 @@ export function MangaReaderModal({
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
         onClick={e => handleTapZone(e.clientX)}
-        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto touch-pan-y ${
+        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto ${
+          zoom > 100 || scaleMode === 'original' ? 'touch-auto' : 'touch-pan-y'
+        } ${
           mouseDragging ? 'cursor-grabbing' : zoom > 100 || scaleMode !== 'fit_screen' ? 'cursor-grab' : ''
         }`}
       >
@@ -1004,40 +1036,6 @@ export function MangaReaderModal({
                 )}
               </div>
             ))}
-            <div
-              onClick={e => e.stopPropagation()}
-              className="mt-8 mb-6 w-full p-5 border flex flex-col items-center gap-3 text-center"
-              style={{ background: pal.barBg, borderColor: pal.border }}
-            >
-              <div className="ef-mono text-[10.5px] opacity-65">CHAPTER COMPLETE // 已读完当前章节</div>
-              <div className="text-[14px] font-extrabold">{currentChapterTitle}</div>
-              <div className="flex items-center gap-3">
-                {chapterIdx > 0 && (
-                  <Button
-                    variant="outline"
-                    onClick={() => {
-                      setChapterIdx(c => c - 1);
-                      setPageIdx(0);
-                      if (stageRef.current) stageRef.current.scrollTop = 0;
-                    }}
-                  >
-                    ← 上一话
-                  </Button>
-                )}
-                {chapterIdx + 1 < chapterCount && (
-                  <Button
-                    variant="accent"
-                    onClick={() => {
-                      setChapterIdx(c => c + 1);
-                      setPageIdx(0);
-                      if (stageRef.current) stageRef.current.scrollTop = 0;
-                    }}
-                  >
-                    下一话 →
-                  </Button>
-                )}
-              </div>
-            </div>
           </div>
         ) : (
           <div className="min-h-full min-w-full flex p-2 sm:p-4 pt-14 pb-20">
@@ -1081,22 +1079,40 @@ export function MangaReaderModal({
                     }}
                   />
                 ))}
-              {spreadSecond && (
-                <img
-                  src={pageUrl(spreadSecond)}
-                  alt={`P${spreadSecond.index + 1}`}
-                  draggable={false}
-                  style={imgStyle}
-                  onError={() => setFailedPages(prev => ({ ...prev, [spreadSecond.index]: -1 }))}
-                  onLoad={e => {
-                    const im = e.currentTarget;
-                    const isWide = im.naturalWidth > im.naturalHeight * 1.15;
-                    setWidePages(prev =>
-                      prev[spreadSecond.index] === isWide ? prev : { ...prev, [spreadSecond.index]: isWide },
-                    );
-                  }}
-                />
-              )}
+              {spreadSecond &&
+                (failedPages[spreadSecond.index] === -1 ? (
+                  <div
+                    className="p-10 border flex flex-col items-center gap-2"
+                    style={{ background: pal.barBg, borderColor: pal.border }}
+                  >
+                    <span className="ef-mono text-[11px] opacity-70">P{spreadSecond.index + 1} 加载失败</span>
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      onClick={e => {
+                        e.stopPropagation();
+                        setFailedPages(prev => ({ ...prev, [spreadSecond.index]: Date.now() }));
+                      }}
+                    >
+                      ↻ 重新加载
+                    </Button>
+                  </div>
+                ) : (
+                  <img
+                    src={pageUrl(spreadSecond)}
+                    alt={`P${spreadSecond.index + 1}`}
+                    draggable={false}
+                    style={imgStyle}
+                    onError={() => setFailedPages(prev => ({ ...prev, [spreadSecond.index]: -1 }))}
+                    onLoad={e => {
+                      const im = e.currentTarget;
+                      const isWide = im.naturalWidth > im.naturalHeight * 1.15;
+                      setWidePages(prev =>
+                        prev[spreadSecond.index] === isWide ? prev : { ...prev, [spreadSecond.index]: isWide },
+                      );
+                    }}
+                  />
+                ))}
             </div>
           </div>
         )}
@@ -1106,8 +1122,8 @@ export function MangaReaderModal({
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-bar-bottom absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md border-t px-3 sm:px-5 py-2.5 flex flex-col gap-2"
-          style={{ background: pal.barBg, borderColor: pal.border }}
+          className="ef-anim-bar-bottom absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md border-t px-3 sm:px-5 py-2.5 flex flex-col gap-2 transition-colors duration-200"
+          style={{ background: pal.barBg, borderTopColor: pal.border }}
         >
           {pages.length > 1 && (
             <div className="flex items-center gap-3">
@@ -1275,8 +1291,8 @@ export function MangaReaderModal({
                     variant="outline"
                     disabled={chapterIdx <= 0}
                     onClick={() => {
+                      pendingLandingRef.current = 'last';
                       setChapterIdx(c => Math.max(0, c - 1));
-                      setPageIdx(0);
                     }}
                   >
                     ← 上话
@@ -1286,6 +1302,7 @@ export function MangaReaderModal({
                     variant="outline"
                     disabled={chapterIdx >= chapterCount - 1}
                     onClick={() => {
+                      pendingLandingRef.current = 0;
                       setChapterIdx(c => Math.min(chapterCount - 1, c + 1));
                       setPageIdx(0);
                     }}
@@ -1303,7 +1320,7 @@ export function MangaReaderModal({
       {optsOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-pop absolute top-[56px] right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5"
+          className="ef-anim-pop absolute top-[56px] right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5 transition-colors duration-200"
           style={{ background: pal.barBg, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
@@ -1368,7 +1385,7 @@ export function MangaReaderModal({
                   key={t}
                   type="button"
                   onClick={() => setPaperTheme(t)}
-                  className="py-1.5 text-[11.5px] font-bold border cursor-pointer"
+                  className="ef-pressable py-1.5 text-[11.5px] font-bold border cursor-pointer transition-colors duration-150"
                   style={{
                     background: THEME_MAP[t].bg,
                     color: THEME_MAP[t].fg,
@@ -1394,7 +1411,7 @@ export function MangaReaderModal({
 
           {mode === 'webtoon_gap' && (
             <div className="flex flex-col gap-1.5">
-              <span className="text-[11.5px] font-bold opacity-80">纵向留白间距 ({webtoonGapPx}px)</span>
+              <span className="text-[11.5px] font-bold opacity-80">纵向留白间距 ({webtoonGapPx}PX)</span>
               <div className="flex items-center gap-1.5">
                 <Button
                   size="sm"
@@ -1411,7 +1428,7 @@ export function MangaReaderModal({
                   step={1}
                   value={webtoonGapPx}
                   onChange={e => handleGapChange(e.target.value)}
-                  className="flex-1 accent-[#f3c704]"
+                  className="ef-range flex-1"
                 />
                 <Button
                   size="sm"
@@ -1444,7 +1461,7 @@ export function MangaReaderModal({
                   step={1}
                   value={webtoonPadding}
                   onChange={e => setWebtoonPadding(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
-                  className="flex-1 accent-[#f3c704]"
+                  className="ef-range flex-1"
                 />
                 <Button
                   size="sm"
@@ -1468,7 +1485,7 @@ export function MangaReaderModal({
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl"
+          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl transition-colors duration-200"
           style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
@@ -1478,7 +1495,7 @@ export function MangaReaderModal({
             <button
               type="button"
               onClick={() => setDrawerTab(null)}
-              className="border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
+              className="ef-pressable border-0 bg-transparent opacity-70 hover:opacity-100 cursor-pointer text-[13px]"
               style={{ color: pal.fg }}
             >
               ✕
@@ -1503,19 +1520,20 @@ export function MangaReaderModal({
                   页码 ({pages.length})
                 </Button>
               </div>
-              <div className="flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+              <div key={`toc-${tocSubTab}`} className="ef-anim-fade flex-1 overflow-y-auto p-2 flex flex-col gap-1">
                 {tocSubTab === 'chapters' ? (
                   (session.sourceType === 'local' ? session.chapters || [] : session.cloudChapters || []).map((ch, idx) => (
                     <button
                       key={idx}
                       type="button"
                       onClick={() => {
+                        pendingLandingRef.current = idx !== chapterIdx ? 0 : null;
                         setChapterIdx(idx);
                         setPageIdx(0);
                         setDrawerTab(null);
                         if (stageRef.current) stageRef.current.scrollTop = 0;
                       }}
-                      className={`shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
+                      className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
                         idx === chapterIdx
                           ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
                           : 'bg-transparent border-transparent hover:border-[#f3c704]'
@@ -1535,7 +1553,7 @@ export function MangaReaderModal({
                           jumpToPage(p.index);
                           setDrawerTab(null);
                         }}
-                        className={`py-2 ef-mono text-[11.5px] font-bold border cursor-pointer ${
+                        className={`ef-pressable py-2 ef-mono text-[11.5px] font-bold border cursor-pointer ${
                           p.index === pageIdx
                             ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
                             : 'bg-transparent hover:border-[#f3c704]'
@@ -1552,10 +1570,9 @@ export function MangaReaderModal({
           )}
 
           {drawerTab === 'bookmarks' && (
-            <div className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
+            <div key="bookmarks" className="ef-anim-fade flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
               <div className="flex shrink-0 w-full">
                 <SearchBar
-                  prefix="FIND >"
                   value={bookmarkFilterQ}
                   onChange={setBookmarkFilterQ}
                   placeholder="筛选书签页码或章节..."
@@ -1577,6 +1594,8 @@ export function MangaReaderModal({
                     <button
                       type="button"
                       onClick={() => {
+                        pendingLandingRef.current =
+                          bm.chapter_index !== chapterIdx ? bm.page_index || 0 : null;
                         setChapterIdx(bm.chapter_index);
                         setPageIdx(bm.page_index || 0);
                         setDrawerTab(null);

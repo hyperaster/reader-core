@@ -38,7 +38,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ntfy_topic": "",
     "ntfy_token": "",
     "cloud_poll_hours": 4,
-    "show_r18_default": True,
     # Metadata scraper toggles
     "auto_scrape": False,
     "scrape_douban": True,
@@ -202,14 +201,6 @@ def init_db() -> None:
             );
             CREATE INDEX IF NOT EXISTS idx_progress_user_updated ON user_progress(user_id, updated_at DESC);
 
-            CREATE TABLE IF NOT EXISTS user_book_prefs (
-                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-                book_id INTEGER NOT NULL REFERENCES books(id) ON DELETE CASCADE,
-                prefs_json TEXT NOT NULL DEFAULT '{}',
-                updated_at INTEGER NOT NULL,
-                PRIMARY KEY (user_id, book_id)
-            );
-
             CREATE TABLE IF NOT EXISTS user_bookmarks (
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
@@ -258,12 +249,11 @@ def init_db() -> None:
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
-                adapter_type TEXT NOT NULL DEFAULT 'yaml',
+                adapter_type TEXT NOT NULL DEFAULT 'plugin',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 base_url TEXT NOT NULL DEFAULT '',
                 lang TEXT NOT NULL DEFAULT 'zh',
                 nsfw INTEGER NOT NULL DEFAULT 0,
-                yaml_content TEXT NOT NULL DEFAULT '',
                 config_json TEXT NOT NULL DEFAULT '{}',
                 use_proxy INTEGER NOT NULL DEFAULT 0,
                 repo_url TEXT NOT NULL DEFAULT '',
@@ -309,8 +299,10 @@ def init_db() -> None:
         if "paragraph_index" not in bm_cols:
             conn.execute("ALTER TABLE user_bookmarks ADD COLUMN paragraph_index INTEGER NOT NULL DEFAULT -1")
 
-        # Remove legacy removed bridge sources (suwayomi / opds) cleanly if present
-        conn.execute("DELETE FROM sources WHERE adapter_type IN ('suwayomi', 'opds')")
+        # Remove legacy removed YAML/bridge sources and dead per-book prefs/settings cleanly if present
+        conn.execute("DELETE FROM sources WHERE adapter_type IN ('yaml', 'suwayomi', 'opds')")
+        conn.execute("DROP TABLE IF EXISTS user_book_prefs")
+        conn.execute("DELETE FROM settings WHERE key = 'show_r18_default'")
 
         # Migrate legacy ntfy_url -> ntfy_host if present and ntfy_host not set
         legacy_ntfy = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_url'").fetchone()

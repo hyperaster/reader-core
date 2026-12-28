@@ -472,7 +472,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 {sources.map(src => (
                   <div
                     key={src.id}
-                    className="bg-[var(--surface-2)] border border-[var(--border-strong)] p-3.5 flex flex-col gap-2.5"
+                    className="ef-pressable bg-[var(--surface-2)] border border-[var(--border-strong)] p-3.5 flex flex-col gap-2.5 transition-all hover:-translate-y-0.5 hover:border-[var(--accent-ui)]"
                   >
                     <div className="flex items-start justify-between gap-2">
                       <div className="min-w-0">
@@ -552,6 +552,8 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         </>
       ) : (
         <Panel
+          key={activeSource.id}
+          className="ef-anim-fade"
           idx="SRC"
           title={`BROWSE // ${activeSource.name}`}
           headRight={
@@ -731,7 +733,8 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
             ) : (
               <>
                 <div
-                  className={`mg-poster-grid transition-opacity duration-150 ${browsing ? 'opacity-60' : 'opacity-100'}`}
+                  key={browseMode}
+                  className={`ef-anim-fade mg-poster-grid transition-opacity duration-150 ${browsing ? 'opacity-60' : 'opacity-100'}`}
                 >
                   {cloudItems.map((it, idx) => (
                     <CloudCoverCard

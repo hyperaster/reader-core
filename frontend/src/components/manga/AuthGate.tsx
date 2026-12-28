@@ -51,7 +51,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
   return (
     <div className="min-h-screen w-full bg-[var(--bg)] text-[var(--text)] relative grid place-items-center p-4">
       <div className="ef-bg-grid" aria-hidden="true" />
-      <div className="relative z-[1] w-full max-w-[430px] bg-[var(--surface)] border border-[var(--border-strong)] border-t-4 border-t-[var(--accent-ui)] shadow-[var(--card-shadow)]">
+      <div className="ef-anim-modal relative z-[1] w-full max-w-[430px] bg-[var(--surface)] border border-[var(--border-strong)] border-t-4 border-t-[var(--accent-ui)] shadow-[var(--card-shadow)]">
         <div className="px-5 py-4 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] flex items-center gap-3.5">
           <img src={iconSrc} alt="READER HUB" className="w-[46px] h-[46px] border border-white/20 shrink-0" />
           <div className="min-w-0">

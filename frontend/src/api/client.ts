@@ -136,13 +136,12 @@ export interface SourceConfigField {
 export interface SourceItem {
   id: string;
   name: string;
-  adapter_type: 'yaml' | 'plugin';
+  adapter_type: 'plugin';
   enabled: boolean;
   base_url: string;
   lang: string;
   nsfw: boolean;
   description?: string;
-  yaml_content: string;
   config: Record<string, string>;
   config_schema?: SourceConfigField[];
   use_proxy: boolean;
@@ -267,7 +266,6 @@ export interface AppSettings {
   ntfy_topic: string;
   ntfy_token: string;
   cloud_poll_hours: number;
-  show_r18_default: boolean;
   auto_scrape: boolean;
   scrape_douban: boolean;
   scrape_bangumi: boolean;
@@ -393,13 +391,7 @@ export const api = {
     }),
   scrapeStatus: () => req<{ ok: boolean } & ScrapeStatus>('/api/admin/scrape/status'),
 
-  // Reader & Per-Book Memory & Bookmarks
-  getBookPrefs: (bookId: number) => req<{ ok: boolean; prefs: Record<string, unknown> }>(`/api/reader/book-prefs/${bookId}`),
-  saveBookPrefs: (bookId: number, patch: Record<string, unknown>) =>
-    req<{ ok: boolean; prefs: Record<string, unknown> }>(`/api/reader/book-prefs/${bookId}`, {
-      method: 'PUT',
-      body: JSON.stringify(patch),
-    }),
+  // Reader Bookmarks
   listBookmarks: (bookId: number) => req<{ ok: boolean; items: BookmarkItem[] }>(`/api/reader/bookmarks/${bookId}`),
   addBookmark: (bookId: number, payload: Record<string, unknown>) =>
     req<{ ok: boolean; item: BookmarkItem }>(`/api/reader/bookmarks/${bookId}`, {
@@ -495,13 +487,6 @@ export const api = {
     });
     return req<{ ok: boolean; items: CloudBookItem[] }>(
       `/api/sources/${encodeURIComponent(id)}/${tab}?${sp.toString()}`,
-    );
-  },
-  aggregateSearch: (q: string, sourceIds?: string[]) => {
-    const sp = new URLSearchParams({ q });
-    if (sourceIds && sourceIds.length) sp.set('source_ids', sourceIds.join(','));
-    return req<{ ok: boolean; items: CloudBookItem[]; errors: { source_id: string; source_name: string; error: string }[] }>(
-      `/api/sources/search?${sp.toString()}`,
     );
   },
   sourceDetail: (id: string, remoteId: string) =>

@@ -63,10 +63,10 @@ const EBOOK_MODE_OPTIONS = [
 
 const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
   { key: 'scrape_douban', title: '豆瓣读书', desc: '中文出版图书与轻小说的简介、作者、出版社及评分来源。' },
-  { key: 'scrape_bangumi', title: 'Bangumi 番组计划', desc: '日漫与轻小说条目元数据及 NSFW 年龄分级标识来源。' },
-  { key: 'scrape_dlsite', title: 'DLsite 作品库', desc: 'RJ/BJ/VJ 编号同人漫画、轻书与全年龄/R-15/R-18 分级来源。' },
-  { key: 'scrape_openbd', title: 'OpenBD 日本书目', desc: '日本 9784 ISBN 图书官方 ONIX 书目简介与分级来源。' },
-  { key: 'scrape_openlibrary', title: 'OpenLibrary / AniList', desc: '国际英文图书及漫画数据库简介、标签与成人分级来源。' },
+  { key: 'scrape_bangumi', title: 'BANGUMI 番组计划', desc: '日漫与轻小说条目元数据及 NSFW 年龄分级标识来源。' },
+  { key: 'scrape_dlsite', title: 'DLSITE 作品库', desc: 'RJ/BJ/VJ 编号同人漫画、轻书与全年龄/R-15/R-18 分级来源。' },
+  { key: 'scrape_openbd', title: 'OPENBD 日本书目', desc: '日本 9784 ISBN 图书官方 ONIX 书目简介与分级来源。' },
+  { key: 'scrape_openlibrary', title: 'OPENLIBRARY / ANILIST', desc: '国际英文图书及漫画数据库简介、标签与成人分级来源。' },
 ];
 
 export function SettingsPage({

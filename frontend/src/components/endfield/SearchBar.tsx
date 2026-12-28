@@ -59,7 +59,7 @@ export function SearchBar({
             if (onClear) onClear();
             else onChange('');
           }}
-          className="border-0 bg-transparent text-[var(--text-3)] hover:text-[var(--text)] text-[12px] font-bold px-1 h-full inline-flex items-center cursor-pointer shrink-0"
+          className="ef-pressable border-0 bg-transparent text-[var(--text-3)] hover:text-[var(--text)] text-[12px] font-bold px-1 h-full inline-flex items-center cursor-pointer shrink-0"
         >
           ✕
         </button>

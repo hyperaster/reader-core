@@ -44,23 +44,25 @@ export function Dropdown({
     const btn = btnRef.current;
     if (!btn) return;
     const rect = btn.getBoundingClientRect();
-    const minWidth = Math.min(Math.max(rect.width, 168), window.innerWidth - 20);
-    const estW = Math.min(menuRef.current?.offsetWidth || minWidth, window.innerWidth - 20);
+    const vw = document.documentElement.clientWidth || window.innerWidth;
+    const vh = document.documentElement.clientHeight || window.innerHeight;
+    const minWidth = Math.min(Math.max(rect.width, 168), vw - 20);
+    const estW = Math.min(menuRef.current?.offsetWidth || minWidth, vw - 20);
     const estH = Math.min(menuRef.current?.offsetHeight || 240, 240);
-    const left = Math.max(10, Math.min(rect.left, window.innerWidth - estW - 10));
-    const spaceBelow = window.innerHeight - rect.bottom - 10;
+    const left = Math.max(10, Math.min(rect.left, vw - estW - 10));
+    const spaceBelow = vh - rect.bottom - 10;
     const openUp = spaceBelow < Math.min(estH, 180) && rect.top > spaceBelow;
     const maxHeight = Math.max(120, Math.min(240, openUp ? rect.top - 18 : spaceBelow));
     const top = openUp
       ? Math.max(10, rect.top - Math.min(estH, maxHeight) - 4)
-      : Math.min(window.innerHeight - 60, rect.bottom + 4);
+      : Math.min(vh - 60, rect.bottom + 4);
     setPos({ left: Math.round(left), top: Math.round(top), minWidth: Math.round(minWidth), maxHeight: Math.round(maxHeight) });
   }, []);
 
   useLayoutEffect(() => {
     if (!open) return;
     updatePos();
-    requestAnimationFrame(() => {
+    const raf = requestAnimationFrame(() => {
       updatePos();
       const menu = menuRef.current;
       const activeEl = menu?.querySelector<HTMLElement>('[data-active="true"]');
@@ -68,6 +70,7 @@ export function Dropdown({
         menu.scrollTop = Math.max(0, activeEl.offsetTop - (menu.clientHeight - activeEl.offsetHeight) / 2);
       }
     });
+    return () => cancelAnimationFrame(raf);
   }, [open, updatePos]);
 
   useEffect(() => {
@@ -83,7 +86,10 @@ export function Dropdown({
       setOpen(false);
     };
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') setOpen(false);
+      if (e.key === 'Escape') {
+        e.stopPropagation();
+        setOpen(false);
+      }
     };
     const lastWidth = window.innerWidth;
     const onResize = () => {
@@ -121,7 +127,7 @@ export function Dropdown({
           e.stopPropagation();
           setOpen(prev => !prev);
         }}
-        className={`w-full flex items-center justify-between gap-2 border font-bold text-left cursor-pointer transition-colors min-w-0 ${btnPad} ${btnTone}`}
+        className={`ef-pressable w-full flex items-center justify-between gap-2 border font-bold text-left cursor-pointer transition-colors min-w-0 ${btnPad} ${btnTone}`}
       >
         <span className="flex-1 min-w-0 truncate">{selected?.label ?? placeholder}</span>
         <span
@@ -149,7 +155,7 @@ export function Dropdown({
               maxHeight: pos.maxHeight,
               maxWidth: 'min(320px, calc(100vw - 20px))',
             }}
-            className="ef-anim-fade fixed z-[320] overflow-y-auto overscroll-contain bg-[var(--surface)] border border-[var(--accent-ui)] shadow-[0_12px_32px_rgba(0,0,0,0.5)] flex flex-col"
+            className="ef-anim-pop fixed z-[320] overflow-y-auto overscroll-contain bg-[var(--surface)] border border-[var(--accent-ui)] shadow-[0_12px_32px_rgba(0,0,0,0.5)] flex flex-col"
           >
             {options.map(opt => {
               const isActive = opt.value === value;
@@ -165,7 +171,7 @@ export function Dropdown({
                     setOpen(false);
                     if (opt.value !== value) onChange(opt.value);
                   }}
-                  className={`w-full border-0 border-b border-[var(--border)] last:border-b-0 px-3 py-2 text-[12.5px] cursor-pointer shrink-0 transition-colors ${
+                  className={`ef-pressable w-full border-0 border-b border-[var(--border)] last:border-b-0 px-3 py-2 text-[12.5px] cursor-pointer shrink-0 transition-colors ${
                     alignCenter ? 'text-center ef-mono' : 'text-left'
                   } ${
                     isActive

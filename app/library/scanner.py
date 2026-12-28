@@ -1435,14 +1435,16 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
         roots = resolve_library_roots(settings)
         max_depth = max(1, min(8, int(settings.get("scan_depth") or 4)))
         seen: set[str] = set()
-        any_root_exists = False
+        active_roots: list[Path] = []
+        offline_roots: list[Path] = []
 
         for rcfg in roots:
             lib_root = Path(rcfg["path"]).resolve()
             if not lib_root.exists():
                 stats["errors"].append(f"书库目录不存在: {lib_root}")
+                offline_roots.append(lib_root)
                 continue
-            any_root_exists = True
+            active_roots.append(lib_root)
             _walk_library(
                 lib_root,
                 0,
@@ -1455,11 +1457,34 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 structure=rcfg["structure"],
             )
 
-        if any_root_exists:
+        if active_roots:
+            def _within_active_root(book_path: str) -> bool:
+                try:
+                    bp = Path(book_path).resolve()
+                except OSError:
+                    return False
+                for off in offline_roots:
+                    try:
+                        if os.path.commonpath([str(bp), str(off)]) == str(off):
+                            return False
+                    except ValueError:
+                        continue
+                for ar in active_roots:
+                    try:
+                        if os.path.commonpath([str(bp), str(ar)]) == str(ar):
+                            return True
+                    except ValueError:
+                        continue
+                return False
+
             rows = db.get_conn().execute(
                 "SELECT id, root_path, cover_hash FROM books WHERE source_type = 'local'"
             ).fetchall()
-            to_delete = [int(r["id"]) for r in rows if r["root_path"] not in seen]
+            to_delete = [
+                int(r["id"])
+                for r in rows
+                if r["root_path"] not in seen and _within_active_root(str(r["root_path"]))
+            ]
             if to_delete:
                 with db.write_tx() as wconn:
                     for bid in to_delete:
@@ -1517,7 +1542,7 @@ def scan_single_path(path: Path) -> None:
         for rcfg in roots:
             root_str = str(Path(rcfg["path"]).resolve())
             if rp == root_str or rp.startswith(root_str + os.sep):
-                lib_name = rcfg["name"]
+                lib_name = Path(root_str).name
                 break
         seen: set[str] = set()
         if path.is_file():

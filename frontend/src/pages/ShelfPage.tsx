@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   api,
+  type AppSettings,
   type BookItem,
   type ReaderSession,
   type ShelfGroup,
@@ -9,9 +10,27 @@ import {
 import { Button, Field, HeroBanner, KpiCard, Modal, Panel, useDialog, useToast } from '../components/endfield';
 
 interface ShelfPageProps {
+  settings: Partial<AppSettings>;
   refreshTick: number;
   onSelectLocalBook: (bookId: number) => void;
   onOpenReader: (session: ReaderSession) => void;
+}
+
+const PROGRESS_PAGE_SIZE = 100;
+
+function ShelfCover({ url, alt, badge }: { url: string; alt: string; badge: string }) {
+  const [err, setErr] = useState(false);
+  useEffect(() => {
+    setErr(false);
+  }, [url]);
+  if (!url || err) {
+    return (
+      <div className="w-full h-full grid place-items-center ef-mono text-[11px] text-[var(--text-3)]">
+        {badge}
+      </div>
+    );
+  }
+  return <img src={url} alt={alt} loading="lazy" onError={() => setErr(true)} />;
 }
 
 type ShelfTabId = 'default' | 'reading' | 'completed' | string;
@@ -22,15 +41,19 @@ const BUILTIN_TITLES: Record<'default' | 'reading' | 'completed', string> = {
   completed: 'COMPLETED // 已读书籍',
 };
 
-export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
+export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
   const { toast } = useToast();
   const { confirm } = useDialog();
+  const cardDensity = settings.card_density || 'standard';
 
   const [defaultShelfId, setDefaultShelfId] = useState<number>(0);
   const [shelves, setShelves] = useState<ShelfGroup[]>([]);
   const [items, setItems] = useState<ShelfItem[]>([]);
   const [readingBooks, setReadingBooks] = useState<BookItem[]>([]);
   const [completedBooks, setCompletedBooks] = useState<BookItem[]>([]);
+  const [readingTotal, setReadingTotal] = useState(0);
+  const [completedTotal, setCompletedTotal] = useState(0);
+  const [loadingMoreProgress, setLoadingMoreProgress] = useState(false);
   const [activeTab, setActiveTab] = useState<ShelfTabId>('default');
   const [loading, setLoading] = useState(false);
 
@@ -50,8 +73,8 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
     try {
       const [sRes, rRes, cRes] = await Promise.all([
         api.shelves(),
-        api.listBooks({ status: 'reading', page: 1, page_size: 100 }),
-        api.listBooks({ status: 'completed', page: 1, page_size: 100 }),
+        api.listBooks({ status: 'reading', page: 1, page_size: PROGRESS_PAGE_SIZE }),
+        api.listBooks({ status: 'completed', page: 1, page_size: PROGRESS_PAGE_SIZE }),
       ]);
       const defId = sRes.default_shelf_id || sRes.shelves[0]?.id || 0;
       setDefaultShelfId(defId);
@@ -59,6 +82,8 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
       setItems(sRes.items);
       setReadingBooks(rRes.items || []);
       setCompletedBooks(cRes.items || []);
+      setReadingTotal(rRes.total || (rRes.items || []).length);
+      setCompletedTotal(cRes.total || (cRes.items || []).length);
       setActiveTab(prev => {
         if (prev === 'default' || prev === 'reading' || prev === 'completed') return prev;
         return sRes.shelves.some(g => String(g.id) === prev && g.id !== defId) ? prev : 'default';
@@ -73,6 +98,38 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
   useEffect(() => {
     void load();
   }, [load, refreshTick]);
+
+  const loadMoreProgress = async () => {
+    if (loadingMoreProgress) return;
+    if (activeTab !== 'reading' && activeTab !== 'completed') return;
+    const tab = activeTab;
+    const cur = tab === 'reading' ? readingBooks : completedBooks;
+    const total = tab === 'reading' ? readingTotal : completedTotal;
+    if (cur.length >= total) return;
+    setLoadingMoreProgress(true);
+    try {
+      const nextPage = Math.floor(cur.length / PROGRESS_PAGE_SIZE) + 1;
+      const res = await api.listBooks({ status: tab, page: nextPage, page_size: PROGRESS_PAGE_SIZE });
+      const append = res.items || [];
+      if (tab === 'reading') {
+        setReadingBooks(prev => {
+          const seen = new Set(prev.map(b => b.id));
+          return prev.concat(append.filter(b => !seen.has(b.id)));
+        });
+        setReadingTotal(res.total || total);
+      } else {
+        setCompletedBooks(prev => {
+          const seen = new Set(prev.map(b => b.id));
+          return prev.concat(append.filter(b => !seen.has(b.id)));
+        });
+        setCompletedTotal(res.total || total);
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setLoadingMoreProgress(false);
+    }
+  };
 
   const switchTab = (next: ShelfTabId) => {
     setActiveTab(next);
@@ -286,16 +343,16 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
       />
 
       <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
-        <div className="cursor-pointer" onClick={() => switchTab('default')}>
+        <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('default')}>
           <KpiCard label="LOCAL // 本地收藏" value={localCnt} sub={`共 ${shelves.length} 个书架分组`} tone="default" />
         </div>
-        <div className="cursor-pointer" onClick={() => switchTab('default')}>
+        <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('default')}>
           <KpiCard label="CLOUD // 云端收藏" value={cloudCnt} sub="支持追更的云端订阅" tone="default" />
         </div>
-        <div className="cursor-pointer" onClick={() => switchTab('completed')}>
+        <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('completed')}>
           <KpiCard label="COMPLETED // 已读" value={completedCnt} sub="已标记读完的馆藏作品" tone="default" />
         </div>
-        <div className="cursor-pointer" onClick={() => switchTab('reading')}>
+        <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('reading')}>
           <KpiCard label="UNREAD // 未读" value={unreadCnt} sub="书架内尚未读完的作品" tone="default" />
         </div>
       </div>
@@ -381,7 +438,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
                 disabled={selectedIds.size === 0}
                 onClick={() => void handleBatchConfirm()}
               >
-                删除所选
+                移出所选
               </Button>
               <Button
                 variant="outline"
@@ -404,9 +461,10 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
                 {loading ? '正在加载作品列表...' : activeTab === 'reading' ? '暂无在读书籍。' : '暂无已读书籍。'}
               </div>
             ) : (
+              <>
               <div
                 key={activeTab}
-                className={`ef-anim-fade mg-poster-grid transition-opacity duration-150 ${
+                className={`ef-anim-fade mg-poster-grid density-${cardDensity} transition-opacity duration-150 ${
                   loading ? 'opacity-60 pointer-events-none' : 'opacity-100'
                 }`}
               >
@@ -432,13 +490,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
                         }}
                         className="mg-book-cover"
                       >
-                        {b.cover_url ? (
-                          <img src={b.cover_url} alt={b.title} loading="lazy" />
-                        ) : (
-                          <div className="w-full h-full grid place-items-center ef-mono text-[11px] text-[var(--text-3)]">
-                            {fmtBadge}
-                          </div>
-                        )}
+                        <ShelfCover url={b.cover_url || ''} alt={b.title} badge={fmtBadge} />
                         <span className="absolute top-[6px] left-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[rgba(24,26,31,0.88)] text-[#f3c704] border border-[rgba(243,199,4,0.45)]">
                           {fmtBadge}
                         </span>
@@ -474,6 +526,23 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
                   );
                 })}
               </div>
+              {visibleProgressBooks.length < (activeTab === 'reading' ? readingTotal : completedTotal) && (
+                <div className="pt-3 flex justify-center">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={loadingMoreProgress}
+                    onClick={() => void loadMoreProgress()}
+                  >
+                    {loadingMoreProgress
+                      ? '正在加载...'
+                      : `加载更多 (${visibleProgressBooks.length} / ${
+                          activeTab === 'reading' ? readingTotal : completedTotal
+                        })`}
+                  </Button>
+                </div>
+              )}
+              </>
             )
           ) : visibleShelfItems.length === 0 ? (
             <div className="p-10 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
@@ -482,7 +551,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
           ) : (
             <div
               key={activeTab}
-              className={`ef-anim-fade mg-poster-grid transition-opacity duration-150 ${
+              className={`ef-anim-fade mg-poster-grid density-${cardDensity} transition-opacity duration-150 ${
                 loading ? 'opacity-60 pointer-events-none' : 'opacity-100'
               }`}
             >
@@ -524,13 +593,7 @@ export function ShelfPage({ refreshTick, onSelectLocalBook, onOpenReader }: Shel
                       }}
                       className="mg-book-cover"
                     >
-                      {it.cover_url ? (
-                        <img src={it.cover_url} alt={it.title} loading="lazy" />
-                      ) : (
-                        <div className="w-full h-full grid place-items-center ef-mono text-[11px] text-[var(--text-3)]">
-                          {fmtBadge}
-                        </div>
-                      )}
+                      <ShelfCover url={it.cover_url || ''} alt={it.title} badge={fmtBadge} />
                       <span className="absolute top-[6px] left-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[rgba(24,26,31,0.88)] text-[#f3c704] border border-[rgba(243,199,4,0.45)]">
                         {fmtBadge}
                       </span>

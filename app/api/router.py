@@ -149,7 +149,6 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
                 "transcode_format",
                 "transcode_quality",
                 "webp_transcode",
-                "show_r18_default",
             )
         }
     for k in _USER_PREF_KEYS:
@@ -738,38 +737,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                             thumb_cache.generate_placeholder_cover(key, brow["title"], _format_display_badge(brow["format"]))
             return bin_resp(dst.read_bytes(), "image/webp", cache_max_age=86400)
 
-        # 4. Reader APIs (Image Manga / PDF + Reflowable EPUB / TXT + Per-Book Prefs + Bookmarks)
-        m = re.fullmatch(r"/api/reader/book-prefs/(\d+)", path)
-        if m and method == "GET":
-            book_id = int(m.group(1))
-            row = db.get_conn().execute(
-                "SELECT prefs_json FROM user_book_prefs WHERE user_id = ? AND book_id = ?",
-                (uid, book_id),
-            ).fetchone()
-            prefs = json.loads(row["prefs_json"]) if row else {}
-            return json_resp({"ok": True, "prefs": prefs})
-
-        if m and method == "PUT":
-            book_id = int(m.group(1))
-            data = _parse_json(body)
-            row = db.get_conn().execute(
-                "SELECT prefs_json FROM user_book_prefs WHERE user_id = ? AND book_id = ?",
-                (uid, book_id),
-            ).fetchone()
-            cur = json.loads(row["prefs_json"]) if row else {}
-            cur.update(data)
-            now = int(time.time())
-            with db.write_tx() as wconn:
-                wconn.execute(
-                    """
-                    INSERT INTO user_book_prefs (user_id, book_id, prefs_json, updated_at)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(user_id, book_id) DO UPDATE SET prefs_json=excluded.prefs_json, updated_at=excluded.updated_at
-                    """,
-                    (uid, book_id, json.dumps(cur, ensure_ascii=False), now),
-                )
-            return json_resp({"ok": True, "prefs": cur})
-
+        # 4. Reader APIs (Image Manga / PDF + Reflowable EPUB / TXT + Bookmarks)
         m = re.fullmatch(r"/api/reader/bookmarks/(\d+)", path)
         if m and method == "GET":
             book_id = int(m.group(1))
@@ -1163,16 +1131,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if method == "GET" and path == "/api/sources":
             return json_resp({"ok": True, "items": registry.list_sources(include_secrets=is_admin)})
 
-        if method == "GET" and path == "/api/sources/search":
-            q = _q1(qs, "q").strip()
-            if not q:
-                return json_resp({"ok": True, "items": [], "errors": []})
-            sids_raw = _q1(qs, "source_ids").strip()
-            sids = [s.strip() for s in sids_raw.split(",") if s.strip()] if sids_raw else None
-            page = max(1, int(_q1(qs, "page", "1") or 1))
-            res = registry.aggregate_search(q, source_ids=sids, page=page)
-            return json_resp({"ok": True, **res})
-
         m = re.fullmatch(r"/api/sources/([^/]+)/(filters|popular|latest|search|detail|chapters|pages)", path)
         if m and method == "GET":
             sid, action = unquote(m.group(1)), m.group(2)
@@ -1416,19 +1374,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 return err_resp("缺少插件 zip_base64 内容")
             raw_zip = base64.b64decode(b64)
             meta = plugin_loader.install_plugin_zip(raw_zip)
-            item = registry.save_source(
-                {
-                    "id": meta["id"],
-                    "name": meta["name"],
-                    "adapter_type": "plugin",
-                    "base_url": meta["base_url"],
-                    "lang": meta["lang"],
-                    "nsfw": meta["nsfw"],
-                    "version": meta["version"],
-                    "use_proxy": meta.get("use_proxy", False),
-                    "enabled": True,
-                }
-            )
+            existing = registry.get_source_row(str(meta["id"]))
+            payload = {
+                "id": meta["id"],
+                "name": meta["name"],
+                "adapter_type": "plugin",
+                "base_url": meta["base_url"],
+                "lang": meta["lang"],
+                "nsfw": meta["nsfw"],
+                "version": meta["version"],
+                "use_proxy": bool(existing["use_proxy"]) if existing else bool(meta.get("use_proxy", False)),
+                "enabled": bool(existing["enabled"]) if existing else True,
+            }
+            item = registry.save_source(payload)
             return json_resp({"ok": True, "item": item})
 
         m = re.fullmatch(r"/api/admin/sources/([^/]+)", path)
