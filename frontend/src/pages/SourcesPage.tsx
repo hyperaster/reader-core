@@ -1,12 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   api,
+  type AggregateSourceResult,
   type CloudBookItem,
   type CloudChapterItem,
+  type CloudProgressItem,
   type ReaderSession,
   type SourceFilterOption,
   type SourceItem,
 } from '../api/client';
+import { useNavHistory } from '../hooks/useNavHistory';
 import {
   Button,
   Dropdown,
@@ -22,6 +25,7 @@ import {
 } from '../components/endfield';
 
 interface SourcesPageProps {
+  userId?: number;
   isAdmin: boolean;
   onOpenReader: (session: ReaderSession) => void;
   onShelfChanged: () => void;
@@ -77,13 +81,45 @@ function CloudCoverCard({
   );
 }
 
-export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPageProps) {
+function CloudDetailCover({ src, alt }: { src: string; alt: string }) {
+  const [imgErr, setImgErr] = useState(false);
+  useEffect(() => {
+    setImgErr(false);
+  }, [src]);
+
+  return (
+    <div className="w-[126px] shrink-0 aspect-[2/3] bg-[var(--surface-3)] border border-[var(--border-strong)] overflow-hidden self-center sm:self-start grid place-items-center">
+      {src && !imgErr ? (
+        <img
+          src={src}
+          alt={alt}
+          referrerPolicy="no-referrer"
+          className="w-full h-full object-cover"
+          onError={() => setImgErr(true)}
+        />
+      ) : (
+        <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">CLOUD</span>
+      )}
+    </div>
+  );
+}
+
+export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged }: SourcesPageProps) {
   const { toast } = useToast();
   const { confirm } = useDialog();
 
   const [sources, setSources] = useState<SourceItem[]>([]);
   const [testingAll, setTestingAll] = useState(false);
   const [reloading, setReloading] = useState(false);
+  const [shelfGroups, setShelfGroups] = useState<{ id: number; name: string }[]>([]);
+  const [defaultShelfId, setDefaultShelfId] = useState(0);
+
+  // Overview cross-source aggregate search state
+  const [aggQuery, setAggQuery] = useState('');
+  const [aggSubmittedQuery, setAggSubmittedQuery] = useState('');
+  const [aggResults, setAggResults] = useState<AggregateSourceResult[]>([]);
+  const [aggSearching, setAggSearching] = useState(false);
+  const aggSeqRef = useRef(0);
 
   // Active dedicated plugin browse view (null = plugin management list)
   const [activeSource, setActiveSource] = useState<SourceItem | null>(null);
@@ -112,6 +148,9 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
   const [cloudDetail, setCloudDetail] = useState<CloudBookItem | null>(null);
   const [cloudChapters, setCloudChapters] = useState<CloudChapterItem[]>([]);
   const [loadingCloudDetail, setLoadingCloudDetail] = useState(false);
+  const [cloudProgress, setCloudProgress] = useState<CloudProgressItem | null>(null);
+  const [targetShelfId, setTargetShelfId] = useState('');
+  const [addingToShelf, setAddingToShelf] = useState(false);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const browseSeqRef = useRef(0);
@@ -130,6 +169,20 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
   useEffect(() => {
     void loadAll();
   }, [loadAll]);
+
+  const loadShelfGroups = useCallback(async () => {
+    try {
+      const res = await api.shelves();
+      setDefaultShelfId(res.default_shelf_id || res.shelves[0]?.id || 0);
+      setShelfGroups(res.shelves.map(g => ({ id: g.id, name: g.name })));
+    } catch {
+      setShelfGroups([]);
+    }
+  }, []);
+
+  useEffect(() => {
+    void loadShelfGroups();
+  }, [loadShelfGroups, userId]);
 
   const fetchPluginResults = useCallback(
     async (
@@ -168,6 +221,43 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       }
     },
     [toast],
+  );
+
+  const runAggregateSearch = useCallback(
+    async (rawQuery?: string) => {
+      const q = (rawQuery ?? aggQuery).trim();
+      if (!q) {
+        aggSeqRef.current += 1;
+        setAggSearching(false);
+        setAggSubmittedQuery('');
+        setAggResults([]);
+        return;
+      }
+      const seq = ++aggSeqRef.current;
+      setAggSubmittedQuery(q);
+      setAggSearching(true);
+      try {
+        const res = await api.searchAllSources(q);
+        if (seq !== aggSeqRef.current) return;
+        setAggResults(
+          (res.results || []).map(group => ({
+            ...group,
+            items: (group.items || []).map(item => ({
+              ...item,
+              source_id: item.source_id || group.source_id,
+              source_name: item.source_name || group.source_name,
+            })),
+          })),
+        );
+      } catch (e) {
+        if (seq !== aggSeqRef.current) return;
+        setAggResults([]);
+        toast(e instanceof Error ? e.message : String(e));
+      } finally {
+        if (seq === aggSeqRef.current) setAggSearching(false);
+      }
+    },
+    [aggQuery, toast],
   );
 
   // Enter a plugin's dedicated browse view & default to category filter view
@@ -357,15 +447,22 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     setCloudTarget(item);
     setCloudDetail(item);
     setCloudChapters([]);
+    setCloudProgress(null);
+    setTargetShelfId(String(defaultShelfId || shelfGroups[0]?.id || 0));
+    setAddingToShelf(false);
     setLoadingCloudDetail(true);
     try {
-      const [dRes, cRes] = await Promise.all([
+      const [dRes, cRes, pRes] = await Promise.all([
         api.sourceDetail(item.source_id, item.remote_id),
         api.sourceChapters(item.source_id, item.remote_id),
+        api
+          .getCloudProgress({ source_id: item.source_id, remote_id: item.remote_id })
+          .catch(() => ({ items: [] as CloudProgressItem[] })),
       ]);
       if (seq !== cloudDetailSeqRef.current) return;
       setCloudDetail({ ...item, ...dRes.detail });
       setCloudChapters(cRes.chapters);
+      setCloudProgress(pRes.items?.[0] || null);
     } catch (e) {
       if (seq !== cloudDetailSeqRef.current) return;
       toast(e instanceof Error ? e.message : String(e));
@@ -374,11 +471,60 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
     }
   };
 
+  const closeCloudDetail = () => {
+    cloudDetailSeqRef.current += 1;
+    setCloudTarget(null);
+    setCloudDetail(null);
+    setCloudChapters([]);
+    setCloudProgress(null);
+    setLoadingCloudDetail(false);
+  };
+
+  const openCloudReader = (item: CloudBookItem, chapters: CloudChapterItem[], chapterIndex: number) => {
+    const chapter = chapters[chapterIndex];
+    if (!chapter) return;
+    const prev = cloudProgress;
+    const sameChapter =
+      prev &&
+      (prev.chapter_id === chapter.remote_chapter_id ||
+        prev.chapter_index === chapterIndex ||
+        prev.chapter_title === chapter.title);
+    const initialPage = sameChapter && chapterIndex === prev?.chapter_index ? prev.page_index || 0 : 0;
+    void api
+      .saveCloudProgress({
+        source_id: item.source_id,
+        remote_id: item.remote_id,
+        title: item.title,
+        cover_url: item.cover_url || '',
+        chapter_id: chapter.remote_chapter_id,
+        chapter_index: chapterIndex,
+        chapter_title: chapter.title,
+        page_index: initialPage,
+        total_pages: chapter.page_count || 0,
+      })
+      .catch(() => {});
+    onOpenReader({
+      mode: 'image',
+      sourceType: 'cloud',
+      title: item.title,
+      coverUrl: item.cover_url || '',
+      format: 'CLOUD',
+      cloudSourceId: item.source_id,
+      cloudRemoteId: item.remote_id,
+      cloudChapters: chapters,
+      chapterIndex,
+      initialPage,
+    });
+  };
+
   const addCloudToShelf = async () => {
-    if (!cloudDetail) return;
+    if (!cloudDetail || addingToShelf) return;
+    const destinationShelfId = Number(targetShelfId) || defaultShelfId || shelfGroups[0]?.id || 0;
+    setAddingToShelf(true);
     try {
       await api.addShelfItem({
         item_type: 'cloud',
+        shelf_id: destinationShelfId || undefined,
         cloud_source_id: cloudDetail.source_id,
         cloud_remote_id: cloudDetail.remote_id,
         title: cloudDetail.title,
@@ -388,15 +534,63 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         latest_chapter: cloudChapters[cloudChapters.length - 1]?.title || '',
         known_chapter_count: cloudChapters.length,
       });
-      toast('已加入云端追更书架');
+      const targetName = shelfGroups.find(g => g.id === destinationShelfId)?.name;
+      toast(targetName ? `已加入书架「${targetName}」` : '已加入云端追更书架');
       onShelfChanged();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setAddingToShelf(false);
     }
   };
 
+  // Combine plugin browse view (layer 1) and cloud detail modal (layer 2) into the
+  // shared history stack so edge-swipe/browser Back closes them instead of leaving
+  // the Sources tab. Route hash stays #/sources so App.tsx tab sync remains intact.
+  useNavHistory(
+    [
+      {
+        id: 'sources-plugin-browse',
+        active: activeSource !== null,
+        onBack: () => setActiveSource(null),
+      },
+      {
+        id: 'sources-cloud-detail',
+        active: cloudTarget !== null,
+        onBack: closeCloudDetail,
+      },
+    ],
+    '#/sources',
+    hash => {
+      const clean = hash.replace(/^#\/?/, '').split('/')[0];
+      if (!clean || clean === 'sources') return;
+      setCloudTarget(null);
+      setActiveSource(null);
+    },
+  );
+
+  useEffect(() => {
+    setActiveSource(null);
+    closeCloudDetail();
+    setAggQuery('');
+    setAggSubmittedQuery('');
+    setAggResults([]);
+    setAggSearching(false);
+    // Reset page-local layers when switching accounts.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
+
   const enabledCount = sources.filter(s => s.enabled).length;
   const onlineCount = sources.filter(s => s.enabled && s.last_status === 'ok').length;
+  const hasSearchQuery = activeQuery.trim() !== '' || searchQ.trim() !== '';
+  const selectedShelfName = useMemo(
+    () =>
+      shelfGroups.find(g => String(g.id) === targetShelfId)?.name ||
+      shelfGroups.find(g => g.id === defaultShelfId)?.name ||
+      shelfGroups[0]?.name ||
+      '默认书架',
+    [defaultShelfId, shelfGroups, targetShelfId],
+  );
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
@@ -428,6 +622,116 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
 
       {!activeSource ? (
         <>
+          <div className="bg-[var(--surface)] border border-[var(--border)] p-3 flex flex-col gap-3">
+            <div className="flex flex-wrap items-center gap-2">
+              <SearchBar
+                value={aggQuery}
+                onChange={setAggQuery}
+                onClear={() => {
+                  setAggQuery('');
+                  aggSeqRef.current += 1;
+                  setAggSearching(false);
+                  setAggSubmittedQuery('');
+                  setAggResults([]);
+                }}
+                onEnter={() => void runAggregateSearch()}
+                placeholder="全源聚合搜索：同时检索所有已启用书源..."
+                prefix="ALL SRC >"
+              />
+              <Button
+                variant="accent"
+                disabled={aggSearching || !aggQuery.trim()}
+                onClick={() => void runAggregateSearch()}
+              >
+                {aggSearching ? '聚合搜索中...' : '全源搜索'}
+              </Button>
+            </div>
+            {aggSearching && aggResults.length === 0 && (
+              <div className="py-6 text-center ef-mono text-[12px] text-[var(--text-3)]">
+                正在向所有已启用书源并发请求「{aggSubmittedQuery}」...
+              </div>
+            )}
+            {!aggSearching && aggSubmittedQuery && aggResults.length === 0 && (
+              <div className="py-6 text-center text-[12.5px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
+                未在各书源中找到与「{aggSubmittedQuery}」匹配的作品
+              </div>
+            )}
+            {aggResults.length > 0 && (
+              <div className="flex flex-col gap-3">
+                <div className="flex items-center justify-between gap-2 flex-wrap">
+                  <span className="ef-mono text-[11.5px] font-bold text-[var(--text-2)]">
+                    AGGREGATE // 「{aggSubmittedQuery}」共命中{' '}
+                    {aggResults.reduce((sum, g) => sum + g.items.length, 0)} 部
+                  </span>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    onClick={() => {
+                      aggSeqRef.current += 1;
+                      setAggSubmittedQuery('');
+                      setAggResults([]);
+                      setAggSearching(false);
+                      setAggQuery('');
+                    }}
+                  >
+                    清除结果
+                  </Button>
+                </div>
+                {aggResults.map(group => (
+                  <div
+                    key={group.source_id}
+                    className="border border-[var(--border)] bg-[var(--surface-2)] p-3"
+                  >
+                    <div className="flex items-center justify-between gap-2 mb-2.5 flex-wrap">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[var(--accent-ui)] text-[var(--accent-ui-ink)]">
+                          {group.source_name || group.source_id}
+                        </span>
+                        <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
+                          {group.ok
+                            ? `${group.items.length} 部作品`
+                            : group.error || '书源请求失败'}
+                        </span>
+                      </div>
+                      <span
+                        className={`ef-mono text-[10px] font-bold ${
+                          group.ok ? 'text-[var(--ok)]' : 'text-[var(--danger)]'
+                        }`}
+                      >
+                        {group.ok ? 'OK' : 'FAILED'}
+                      </span>
+                    </div>
+                    {group.items.length === 0 ? (
+                      <div className="text-[12px] text-[var(--text-3)]">
+                        {group.ok ? '该来源暂无匹配结果' : group.error || '该来源搜索失败'}
+                      </div>
+                    ) : (
+                      <div className="mg-poster-grid density-compact">
+                        {group.items.map((it, idx) => (
+                          <CloudCoverCard
+                            key={`${it.source_id}-${it.remote_id}-${idx}`}
+                            item={{
+                              ...it,
+                              source_id: it.source_id || group.source_id,
+                              source_name: it.source_name || group.source_name,
+                            }}
+                            onClick={() =>
+                              void openCloudDetail({
+                                ...it,
+                                source_id: it.source_id || group.source_id,
+                                source_name: it.source_name || group.source_name,
+                              })
+                            }
+                          />
+                        ))}
+                      </div>
+                    )}
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+
           <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
             <KpiCard label="PLUGINS // 已装插件" value={sources.length} sub="独立目录持久化装载" tone="default" />
             <KpiCard
@@ -634,7 +938,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                   </Button>
                   <Button
                     size="md"
-                    variant={browseMode === 'ranking' ? 'accent' : 'outline'}
+                    variant={!hasSearchQuery && browseMode === 'ranking' ? 'accent' : 'outline'}
                     onClick={() => {
                       setBrowseMode('ranking');
                       setRankType('popular');
@@ -682,13 +986,20 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 <Dropdown
                   size="sm"
                   value={rankType}
+                  active={!hasSearchQuery && 'popular' === rankType}
                   onChange={val => {
                     const nextRank = val as 'popular' | 'latest';
                     setRankType(nextRank);
-                    setBrowseMode(nextRank === 'popular' ? 'ranking' : 'category');
+                    if (!hasSearchQuery) {
+                      setBrowseMode(nextRank === 'popular' ? 'ranking' : 'category');
+                    }
                     setBrowsePage(1);
                     void fetchPluginResults(activeSource, {
-                      mode: nextRank === 'popular' ? 'ranking' : 'category',
+                      mode: hasSearchQuery
+                        ? browseMode
+                        : nextRank === 'popular'
+                          ? 'ranking'
+                          : 'category',
                       rank: nextRank,
                       category: selectedCategory,
                       sort: selectedSort,
@@ -719,7 +1030,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                         page: 1,
                       });
                     }}
-                    options={[{ value: '', label: '默认时间范围' }, ...sortOptions]}
+                    options={[{ value: '', label: '默认排序' }, ...sortOptions]}
                   />
                 )}
 
@@ -755,9 +1066,15 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
               </div>
             )}
 
-            {/* Page Navigation (kept visible on empty later pages so users can navigate back) */}
-            {!browsing && (cloudItems.length > 0 || browsePage > 1) && (
-              <div className="flex items-center justify-center gap-2 pt-2">
+            {/* Page Navigation (always visible once browsing started to avoid layout jumps) */}
+            {activeSource && (
+              <div
+                className={`flex items-center justify-center gap-2 pt-2 transition-opacity duration-150 ${
+                  cloudItems.length > 0 || browsePage > 1 || browsing
+                    ? 'opacity-100'
+                    : 'opacity-0 pointer-events-none'
+                }`}
+              >
                 <Button
                   size="sm"
                   variant="outline"
@@ -784,7 +1101,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
                 <Button
                   size="sm"
                   variant="outline"
-                  disabled={browsing || cloudItems.length === 0}
+                  disabled={browsing}
                   onClick={() => {
                     const nextP = browsePage + 1;
                     setBrowsePage(nextP);
@@ -877,7 +1194,7 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
       {/* Cloud Manga Detail Modal */}
       <Modal
         open={cloudTarget !== null}
-        onClose={() => setCloudTarget(null)}
+        onClose={closeCloudDetail}
         kicker={`CLOUD SOURCE // ${(cloudTarget?.source_name || cloudTarget?.source_id || '').toUpperCase()}`}
         title={cloudDetail?.title || cloudTarget?.title || ''}
         size="lg"
@@ -887,80 +1204,116 @@ export function SourcesPage({ isAdmin, onOpenReader, onShelfChanged }: SourcesPa
         ) : (
           <div className="flex flex-col gap-4">
             <div className="flex flex-col sm:flex-row gap-4">
-              {(cloudDetail?.proxied_cover_url || cloudTarget?.proxied_cover_url) && (
-                <div className="w-[126px] shrink-0 aspect-[2/3] bg-[var(--surface-3)] border border-[var(--border-strong)] overflow-hidden self-center sm:self-start">
-                  <img
-                    src={cloudDetail?.proxied_cover_url || cloudTarget?.proxied_cover_url || ''}
-                    alt={cloudDetail?.title || ''}
-                    referrerPolicy="no-referrer"
-                    className="w-full h-full object-cover"
-                  />
-                </div>
-              )}
+              <CloudDetailCover
+                src={cloudDetail?.proxied_cover_url || cloudTarget?.proxied_cover_url || ''}
+                alt={cloudDetail?.title || cloudTarget?.title || ''}
+              />
               <div className="flex-1 min-w-0 flex flex-col gap-3">
                 {cloudDetail?.author && (
                   <div className="text-[12px] font-bold text-[var(--text-2)]">作者：{cloudDetail.author}</div>
+                )}
+                {cloudProgress && (
+                  <div className="bg-[var(--surface-2)] border border-[var(--border)] px-3 py-2">
+                    <div className="text-[11.5px] font-bold text-[var(--text-2)]">
+                      上次阅读：
+                      {cloudProgress.chapter_title ||
+                        `第 ${Math.max(1, (cloudProgress.chapter_index || 0) + 1)} 话`}
+                    </div>
+                    <div className="ef-mono text-[10.5px] text-[var(--text-3)] mt-1">
+                      PAGE {Math.max(1, (cloudProgress.page_index || 0) + 1)} /{' '}
+                      {Math.max(1, cloudProgress.total_pages || 1)}
+                    </div>
+                  </div>
                 )}
                 <p className="m-0 text-[13px] text-[var(--text-2)] leading-relaxed">
                   {cloudDetail?.description || '暂无简介信息'}
                 </p>
                 {cloudDetail && (
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <Button
-                      variant="accent"
-                      disabled={cloudChapters.length === 0}
-                      onClick={() => {
-                        onOpenReader({
-                          mode: 'image',
-                          sourceType: 'cloud',
-                          title: cloudDetail.title,
-                          coverUrl: cloudDetail.cover_url || '',
-                          format: 'CLOUD',
-                          cloudSourceId: cloudDetail.source_id,
-                          cloudRemoteId: cloudDetail.remote_id,
-                          cloudChapters,
-                          chapterIndex: 0,
-                        });
-                      }}
-                    >
-                      ▶ 在线阅读
-                    </Button>
-                    <Button variant="outline" onClick={() => void addCloudToShelf()}>
-                      + 加入云端追更
-                    </Button>
+                  <div className="flex flex-col gap-2.5">
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {cloudProgress && (
+                        <Button
+                          variant="accent"
+                          disabled={cloudChapters.length === 0}
+                          onClick={() =>
+                            openCloudReader(
+                              cloudDetail,
+                              cloudChapters,
+                              Math.max(
+                                0,
+                                Math.min(cloudChapters.length - 1, cloudProgress.chapter_index || 0),
+                              ),
+                            )
+                          }
+                        >
+                          继续阅读（第 {Math.max(1, (cloudProgress.chapter_index || 0) + 1)} 话）
+                        </Button>
+                      )}
+                      <Button
+                        variant={cloudProgress ? 'outline' : 'accent'}
+                        disabled={cloudChapters.length === 0}
+                        onClick={() => openCloudReader(cloudDetail, cloudChapters, 0)}
+                      >
+                        ▶ 在线阅读
+                      </Button>
+                    </div>
+                    <div className="flex items-center gap-2 flex-wrap">
+                      {shelfGroups.length > 0 && (
+                        <Dropdown
+                          size="sm"
+                          value={targetShelfId || String(defaultShelfId || shelfGroups[0]?.id || 0)}
+                          active={true}
+                          onChange={setTargetShelfId}
+                          options={shelfGroups.map(g => ({ value: String(g.id), label: g.name }))}
+                          className="w-auto min-w-[132px]"
+                        />
+                      )}
+                      <Button
+                        variant="outline"
+                        disabled={addingToShelf || shelfGroups.length === 0}
+                        onClick={() => void addCloudToShelf()}
+                      >
+                        {addingToShelf ? '添加中...' : `+ 加入「${selectedShelfName}」`}
+                      </Button>
+                    </div>
                   </div>
                 )}
               </div>
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto">
-              {cloudChapters.map((ch, idx) => (
-                <button
-                  key={`${ch.remote_chapter_id}-${idx}`}
-                  type="button"
-                  onClick={() => {
-                    if (!cloudDetail) return;
-                    onOpenReader({
-                      mode: 'image',
-                      sourceType: 'cloud',
-                      title: cloudDetail.title,
-                      coverUrl: cloudDetail.cover_url || '',
-                      format: 'CLOUD',
-                      cloudSourceId: cloudDetail.source_id,
-                      cloudRemoteId: cloudDetail.remote_id,
-                      cloudChapters,
-                      chapterIndex: idx,
-                    });
-                  }}
-                  className="ef-pressable flex items-center justify-between gap-2 px-3 py-2 bg-[var(--surface)] border border-[var(--border)] hover:border-[var(--accent-ui)] text-left text-[12.5px] font-bold text-[var(--text)] truncate cursor-pointer"
-                >
-                  <span className="truncate">
-                    <span className="ef-mono text-[11px] text-[var(--text-3)] mr-2">
-                      {String(idx + 1).padStart(2, '0')}
+              {cloudChapters.map((ch, idx) => {
+                const isLastRead =
+                  Boolean(cloudProgress) &&
+                  (cloudProgress?.chapter_index === idx ||
+                    cloudProgress?.chapter_id === ch.remote_chapter_id);
+                return (
+                  <button
+                    key={`${ch.remote_chapter_id}-${idx}`}
+                    type="button"
+                    onClick={() => {
+                      if (!cloudDetail) return;
+                      openCloudReader(cloudDetail, cloudChapters, idx);
+                    }}
+                    className={`ef-pressable flex items-center justify-between gap-2 px-3 py-2 border hover:border-[var(--accent-ui)] text-left text-[12.5px] font-bold text-[var(--text)] truncate cursor-pointer ${
+                      isLastRead
+                        ? 'bg-[var(--accent-ui)]/15 border-[var(--accent-ui)]'
+                        : 'bg-[var(--surface)] border-[var(--border)]'
+                    }`}
+                  >
+                    <span className="truncate">
+                      <span className="ef-mono text-[11px] text-[var(--text-3)] mr-2">
+                        {String(idx + 1).padStart(2, '0')}
+                      </span>
+                      {ch.title}
                     </span>
-                    {ch.title}
-                  </span>
-                </button>
-              ))}
+                    {isLastRead && (
+                      <span className="ef-mono text-[10px] font-extrabold text-[var(--accent-tag-fg)] shrink-0">
+                        续读
+                      </span>
+                    )}
+                  </button>
+                );
+              })}
             </div>
           </div>
         )}

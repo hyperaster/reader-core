@@ -3,13 +3,28 @@ import {
   api,
   type AppSettings,
   type BookItem,
+  type CloudChapterItem,
+  type CloudProgressItem,
   type ReaderSession,
   type ShelfGroup,
   type ShelfItem,
 } from '../api/client';
-import { Button, Field, HeroBanner, KpiCard, Modal, Panel, useDialog, useToast } from '../components/endfield';
+import {
+  Button,
+  Dropdown,
+  Field,
+  HeroBanner,
+  KpiCard,
+  Modal,
+  OptionGroup,
+  Panel,
+  SearchBar,
+  useDialog,
+  useToast,
+} from '../components/endfield';
 
 interface ShelfPageProps {
+  userId?: number;
   settings: Partial<AppSettings>;
   refreshTick: number;
   onSelectLocalBook: (bookId: number) => void;
@@ -41,7 +56,7 @@ const BUILTIN_TITLES: Record<'default' | 'reading' | 'completed', string> = {
   completed: 'COMPLETED // 已读书籍',
 };
 
-export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
+export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
   const { toast } = useToast();
   const { confirm } = useDialog();
   const cardDensity = settings.card_density || 'standard';
@@ -63,6 +78,17 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
   const [renameDraft, setRenameDraft] = useState('');
   const [renaming, setRenaming] = useState(false);
   const [checking, setChecking] = useState(false);
+  const [shelfSearch, setShelfSearch] = useState('');
+  const [sourceFilter, setSourceFilter] = useState<'all' | 'local' | 'cloud' | 'updated'>('all');
+
+  // Cloud shelf chapter picker & resume state
+  const [cloudModalItem, setCloudModalItem] = useState<ShelfItem | null>(null);
+  const [cloudModalChapters, setCloudModalChapters] = useState<CloudChapterItem[]>([]);
+  const [cloudModalProgress, setCloudModalProgress] = useState<CloudProgressItem | null>(null);
+  const [cloudModalLoading, setCloudModalLoading] = useState(false);
+  const [cloudModalError, setCloudModalError] = useState('');
+  const [markingCloudRead, setMarkingCloudRead] = useState(false);
+  const cloudModalSeqRef = useRef(0);
 
   // Batch remove mode for built-in tabs (默认书架 / 在读 / 已读)
   const [batchMode, setBatchMode] = useState(false);
@@ -129,6 +155,17 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
     void load();
   }, [load, refreshTick]);
 
+  useEffect(() => {
+    setActiveTab('default');
+    setBatchMode(false);
+    setSelectedIds(new Set());
+    setShelfSearch('');
+    setSourceFilter('all');
+    closeCloudModal();
+    // Reset page-local state whenever the active user changes.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [userId]);
+
   const loadMoreProgress = async () => {
     if (loadingMoreProgress) return;
     if (activeTab !== 'reading' && activeTab !== 'completed') return;
@@ -165,6 +202,8 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
     setActiveTab(next);
     setBatchMode(false);
     setSelectedIds(new Set());
+    setShelfSearch('');
+    setSourceFilter('all');
   };
 
   const customShelves = useMemo(
@@ -173,6 +212,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
   );
 
   const isBuiltin = activeTab === 'default' || activeTab === 'reading' || activeTab === 'completed';
+  const isProgressTab = activeTab === 'reading' || activeTab === 'completed';
   const activeCustom = useMemo(
     () => customShelves.find(g => String(g.id) === activeTab) || null,
     [customShelves, activeTab],
@@ -183,17 +223,59 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
     [items, defaultShelfId],
   );
 
-  const visibleShelfItems = useMemo(() => {
+  const baseShelfItems = useMemo(() => {
     if (activeTab === 'default') return defaultItems;
     if (activeCustom) return items.filter(i => i.shelf_id === activeCustom.id);
     return [];
   }, [activeTab, defaultItems, activeCustom, items]);
 
-  const visibleProgressBooks = useMemo(() => {
+  const baseProgressBooks = useMemo(() => {
     if (activeTab === 'reading') return readingBooks;
     if (activeTab === 'completed') return completedBooks;
     return [];
   }, [activeTab, readingBooks, completedBooks]);
+
+  const normalizedSearch = shelfSearch.trim().toLowerCase();
+  const matchesSourceFilter = useCallback(
+    (type: 'local' | 'cloud', unreadCount: number) => {
+      if (sourceFilter === 'all') return true;
+      if (sourceFilter === 'local') return type === 'local';
+      if (sourceFilter === 'cloud') return type === 'cloud';
+      return type === 'cloud' && unreadCount > 0;
+    },
+    [sourceFilter],
+  );
+
+  const visibleShelfItems = useMemo(
+    () =>
+      baseShelfItems.filter(it => {
+        if (!matchesSourceFilter(it.item_type, it.unread_count || 0)) return false;
+        if (!normalizedSearch) return true;
+        return (
+          it.title.toLowerCase().includes(normalizedSearch) ||
+          (it.author || '').toLowerCase().includes(normalizedSearch)
+        );
+      }),
+    [baseShelfItems, matchesSourceFilter, normalizedSearch],
+  );
+
+  const visibleProgressBooks = useMemo(
+    () =>
+      baseProgressBooks.filter(b => {
+        if (!matchesSourceFilter('local', 0)) return false;
+        if (!normalizedSearch) return true;
+        return (
+          b.title.toLowerCase().includes(normalizedSearch) ||
+          (b.author || '').toLowerCase().includes(normalizedSearch)
+        );
+      }),
+    [baseProgressBooks, matchesSourceFilter, normalizedSearch],
+  );
+
+  const activeShelfHasCloud = useMemo(
+    () => baseShelfItems.some(i => i.item_type === 'cloud' && i.track_updates),
+    [baseShelfItems],
+  );
 
   const localCnt = items.filter(i => i.item_type === 'local').length;
   const cloudCnt = items.filter(i => i.item_type === 'cloud').length;
@@ -274,23 +356,23 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
   const handleBatchConfirm = async () => {
     const ids = Array.from(selectedIds);
     if (!ids.length) return;
-    const isDefaultTab = activeTab === 'default';
+    const isProgressTabNow = activeTab === 'reading' || activeTab === 'completed';
     const ok = await confirm({
-      title: isDefaultTab ? '移出默认书架' : '移出所选记录',
-      message: isDefaultTab
-        ? `将从默认书架移出 ${ids.length} 部作品，不会删除本地磁盘文件。`
-        : `将移出 ${ids.length} 部作品并重置其阅读进度，操作不可恢复。`,
+      title: isProgressTabNow ? '移出所选记录' : '移出书架作品',
+      message: isProgressTabNow
+        ? `将移出 ${ids.length} 部作品并重置其阅读进度，操作不可恢复。`
+        : `将从当前书架移出 ${ids.length} 部作品，不会删除本地磁盘文件。`,
       confirmLabel: '确认移出',
       danger: true,
     });
     if (!ok) return;
     try {
-      if (isDefaultTab) {
-        await Promise.all(ids.map(id => api.removeShelfItem(id)));
-        toast(`已移出 ${ids.length} 部书架作品`);
-      } else {
+      if (isProgressTabNow) {
         await Promise.all(ids.map(bookId => api.updateBookStatus(bookId, 'unread')));
         toast(`已移除 ${ids.length} 条记录并重置阅读进度`);
+      } else {
+        await Promise.all(ids.map(id => api.removeShelfItem(id)));
+        toast(`已从当前书架移出 ${ids.length} 部作品`);
       }
       setBatchMode(false);
       setSelectedIds(new Set());
@@ -309,24 +391,136 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
     });
   };
 
+  const closeCloudModal = () => {
+    cloudModalSeqRef.current += 1;
+    setCloudModalItem(null);
+    setCloudModalChapters([]);
+    setCloudModalProgress(null);
+    setCloudModalError('');
+    setCloudModalLoading(false);
+  };
+
   const openCloudItem = async (it: ShelfItem) => {
+    const seq = ++cloudModalSeqRef.current;
+    setCloudModalItem(it);
+    setCloudModalChapters([]);
+    setCloudModalProgress(null);
+    setCloudModalError('');
+    setCloudModalLoading(true);
+
+    // Clear +N 新章 immediately when opening the cloud chapter picker.
+    setItems(prev => prev.map(row => (row.id === it.id ? { ...row, unread_count: 0 } : row)));
+    void api
+      .updateShelfItem(it.id, { mark_read: true })
+      .then(() => {
+        setItems(prev => prev.map(row => (row.id === it.id ? { ...row, unread_count: 0 } : row)));
+      })
+      .catch(e => {
+        toast(e instanceof Error ? e.message : String(e));
+        void load();
+      });
+
     try {
-      const cRes = await api.sourceChapters(it.cloud_source_id, it.cloud_remote_id);
+      const [cRes, progressRes] = await Promise.all([
+        api.sourceChapters(it.cloud_source_id, it.cloud_remote_id),
+        api
+          .getCloudProgress({ source_id: it.cloud_source_id, remote_id: it.cloud_remote_id })
+          .catch(() => ({ items: [] as CloudProgressItem[] })),
+      ]);
+      if (seq !== cloudModalSeqRef.current) return;
       if (cRes.chapters.length === 0) {
-        toast('未获取到该云端漫画章节');
+        setCloudModalChapters([]);
+        setCloudModalError('未获取到该云端漫画章节');
         return;
       }
-      onOpenReader({
-        mode: 'image',
-        sourceType: 'cloud',
+      setCloudModalChapters(cRes.chapters);
+      setCloudModalProgress(progressRes.items?.[0] || null);
+    } catch (e) {
+      if (seq !== cloudModalSeqRef.current) return;
+      const msg = e instanceof Error ? e.message : String(e);
+      setCloudModalError(msg);
+      toast(msg);
+    } finally {
+      if (seq === cloudModalSeqRef.current) setCloudModalLoading(false);
+    }
+  };
+
+  const openCloudChapter = (it: ShelfItem, chapters: CloudChapterItem[], chapterIndex: number) => {
+    const chapter = chapters[chapterIndex];
+    if (!chapter) return;
+    const prev = cloudModalProgress;
+    const sameChapter =
+      prev &&
+      (prev.chapter_id === chapter.remote_chapter_id ||
+        prev.chapter_index === chapterIndex ||
+        prev.chapter_title === chapter.title);
+    const initialPage = sameChapter && chapterIndex === prev?.chapter_index ? prev.page_index || 0 : 0;
+    closeCloudModal();
+    void api
+      .saveCloudProgress({
+        source_id: it.cloud_source_id,
+        remote_id: it.cloud_remote_id,
         title: it.title,
-        coverUrl: it.cover_url || '',
-        format: 'CLOUD',
-        cloudSourceId: it.cloud_source_id,
-        cloudRemoteId: it.cloud_remote_id,
-        cloudChapters: cRes.chapters,
-        chapterIndex: 0,
-      });
+        cover_url: it.cover_url || '',
+        chapter_id: chapter.remote_chapter_id,
+        chapter_index: chapterIndex,
+        chapter_title: chapter.title,
+        page_index: initialPage,
+        total_pages: chapter.page_count || 0,
+      })
+      .catch(() => {});
+    onOpenReader({
+      mode: 'image',
+      sourceType: 'cloud',
+      title: it.title,
+      coverUrl: it.cover_url || '',
+      format: 'CLOUD',
+      cloudSourceId: it.cloud_source_id,
+      cloudRemoteId: it.cloud_remote_id,
+      cloudChapters: chapters,
+      chapterIndex,
+      initialPage,
+    });
+  };
+
+  const markCloudRead = async (it: ShelfItem) => {
+    if (markingCloudRead) return;
+    setMarkingCloudRead(true);
+    try {
+      await api.updateShelfItem(it.id, { mark_read: true });
+      setItems(prev => prev.map(row => (row.id === it.id ? { ...row, unread_count: 0 } : row)));
+      toast('已清除该作品的未读章节标记');
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setMarkingCloudRead(false);
+    }
+  };
+
+  const removeSingleShelfItem = async (it: ShelfItem) => {
+    const ok = await confirm({
+      title: '移出书架',
+      message: `确认将「${it.title}」移出当前书架？不会删除本地磁盘文件或阅读进度。`,
+      confirmLabel: '确认移出',
+      danger: true,
+    });
+    if (!ok) return;
+    try {
+      await api.removeShelfItem(it.id);
+      toast('已移出书架');
+      await load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    }
+  };
+
+  const moveShelfItem = async (it: ShelfItem, shelfId: number) => {
+    if (shelfId === it.shelf_id) return;
+    const target = shelves.find(g => g.id === shelfId);
+    try {
+      await api.updateShelfItem(it.id, { shelf_id: shelfId });
+      toast(`已移至「${target?.name || '目标书架'}」`);
+      await load();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
@@ -344,9 +538,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
   ];
 
   const curBatchTotalIds =
-    activeTab === 'default'
-      ? defaultItems.map(i => i.id)
-      : visibleProgressBooks.map(b => b.id);
+    isProgressTab ? visibleProgressBooks.map(b => b.id) : visibleShelfItems.map(i => i.id);
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
@@ -401,17 +593,38 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
         ))}
       </div>
 
+      <div className="bg-[var(--surface)] border border-[var(--border)] p-3 flex flex-wrap items-center gap-2">
+        <SearchBar
+          value={shelfSearch}
+          onChange={setShelfSearch}
+          onClear={() => setShelfSearch('')}
+          placeholder="在当前书架中搜索书名或作者..."
+          prefix="SHELF >"
+        />
+        <OptionGroup<'all' | 'local' | 'cloud' | 'updated'>
+          size="md"
+          value={sourceFilter}
+          onChange={setSourceFilter}
+          options={[
+            { value: 'all', label: '全部' },
+            { value: 'local', label: '本地' },
+            { value: 'cloud', label: '云端' },
+            { value: 'updated', label: '有更新' },
+          ]}
+        />
+      </div>
+
       <Panel
         idx="SHF"
         title={panelTitle}
         headRight={
           <div className="flex items-center gap-2">
-            {activeTab === 'default' && cloudCnt > 0 && (
+            {!isProgressTab && activeShelfHasCloud && (
               <Button size="sm" variant="topbar" disabled={checking} onClick={() => void checkUpdates()}>
                 {checking ? '检查中...' : '↻ 检查更新'}
               </Button>
             )}
-            {isBuiltin && (
+            {!isProgressTab && (
               <Button
                 size="sm"
                 variant={batchMode ? 'danger' : 'topbar'}
@@ -446,7 +659,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
         }
         bodyClassName="p-0"
       >
-        {batchMode && isBuiltin && (
+        {batchMode && !isProgressTab && (
           <div className="ef-anim-page flex items-center justify-between gap-2.5 px-4 py-2.5 bg-[var(--surface-2)] border-b border-[var(--border)] flex-wrap">
             <span className="ef-mono text-[12px] font-extrabold text-[var(--accent-tag-fg)]">
               已选 {selectedIds.size} 项
@@ -505,19 +718,20 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                     <article
                       key={b.id}
                       className={`mg-book-card ${batchMode && selected ? '!border-[var(--accent-ui)] ring-1 ring-[var(--accent-ui)]' : ''}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => {
+                        if (batchMode) toggleSelectId(b.id);
+                        else onSelectLocalBook(b.id);
+                      }}
+                      onKeyDown={e => {
+                        if (e.key !== 'Enter' && e.key !== ' ') return;
+                        e.preventDefault();
+                        if (batchMode) toggleSelectId(b.id);
+                        else onSelectLocalBook(b.id);
+                      }}
                     >
                       <div
-                        role="button"
-                        tabIndex={0}
-                        onClick={() => {
-                          if (batchMode) toggleSelectId(b.id);
-                          else onSelectLocalBook(b.id);
-                        }}
-                        onKeyDown={e => {
-                          if (e.key !== 'Enter') return;
-                          if (batchMode) toggleSelectId(b.id);
-                          else onSelectLocalBook(b.id);
-                        }}
                         className="mg-book-cover"
                       >
                         <ShelfCover url={b.cover_url || ''} alt={b.title} badge={fmtBadge} />
@@ -525,7 +739,13 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                           {fmtBadge}
                         </span>
                         {batchMode && (
-                          <span
+                          <button
+                            type="button"
+                            aria-label={selected ? '取消选择' : '选择作品'}
+                            onClick={e => {
+                              e.stopPropagation();
+                              toggleSelectId(b.id);
+                            }}
                             className={`absolute top-[6px] right-[6px] w-[22px] h-[22px] grid place-items-center ef-mono text-[12px] font-extrabold border ${
                               selected
                                 ? 'bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
@@ -533,7 +753,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                             }`}
                           >
                             {selected ? '✓' : ''}
-                          </span>
+                          </button>
                         )}
                       </div>
                       <div className="p-2.5 flex flex-col gap-1.5 flex-1">
@@ -547,9 +767,16 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                           <span className="ef-mono text-[10px] font-bold text-[var(--text-3)]">
                             {activeTab === 'completed' ? 'DONE' : 'READING'}
                           </span>
-                          <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              if (!batchMode) onSelectLocalBook(b.id);
+                            }}
+                            className="ef-pressable border-0 bg-transparent p-0 ef-mono text-[10.5px] text-[var(--text-3)] cursor-pointer hover:text-[var(--text)]"
+                          >
                             {b.progress ? `${Math.round(b.progress.scroll_pct || 0)}%` : `${b.page_count}P`}
-                          </span>
+                          </button>
                         </div>
                       </div>
                     </article>
@@ -600,35 +827,40 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                   <article
                     key={it.id}
                     className={`mg-book-card ${batchMode && selected ? '!border-[var(--accent-ui)] ring-1 ring-[var(--accent-ui)]' : ''}`}
+                    role="button"
+                    tabIndex={0}
+                    onClick={() => {
+                      if (batchMode) {
+                        toggleSelectId(it.id);
+                        return;
+                      }
+                      if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
+                      else void openCloudItem(it);
+                    }}
+                    onKeyDown={e => {
+                      if (e.key !== 'Enter' && e.key !== ' ') return;
+                      e.preventDefault();
+                      if (batchMode) {
+                        toggleSelectId(it.id);
+                        return;
+                      }
+                      if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
+                      else void openCloudItem(it);
+                    }}
                   >
-                    <div
-                      role="button"
-                      tabIndex={0}
-                      onClick={() => {
-                        if (batchMode && activeTab === 'default') {
-                          toggleSelectId(it.id);
-                          return;
-                        }
-                        if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
-                        else void openCloudItem(it);
-                      }}
-                      onKeyDown={e => {
-                        if (e.key !== 'Enter') return;
-                        if (batchMode && activeTab === 'default') {
-                          toggleSelectId(it.id);
-                          return;
-                        }
-                        if (it.item_type === 'local' && it.book_id) onSelectLocalBook(it.book_id);
-                        else void openCloudItem(it);
-                      }}
-                      className="mg-book-cover"
-                    >
+                    <div className="mg-book-cover">
                       <ShelfCover url={it.cover_url || ''} alt={it.title} badge={fmtBadge} />
                       <span className="absolute top-[6px] left-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[rgba(24,26,31,0.88)] text-[#f3c704] border border-[rgba(243,199,4,0.45)]">
                         {fmtBadge}
                       </span>
-                      {batchMode && activeTab === 'default' ? (
-                        <span
+                      {batchMode ? (
+                        <button
+                          type="button"
+                          aria-label={selected ? '取消选择' : '选择作品'}
+                          onClick={e => {
+                            e.stopPropagation();
+                            toggleSelectId(it.id);
+                          }}
                           className={`absolute top-[6px] right-[6px] w-[22px] h-[22px] grid place-items-center ef-mono text-[12px] font-extrabold border ${
                             selected
                               ? 'bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
@@ -636,7 +868,7 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                           }`}
                         >
                           {selected ? '✓' : ''}
-                        </span>
+                        </button>
                       ) : it.unread_count > 0 ? (
                         <span className="absolute top-[6px] right-[6px] ef-mono text-[10px] font-extrabold px-1.5 py-0.5 bg-[#ff4769] text-white">
                           +{it.unread_count} 新章
@@ -652,21 +884,33 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
                       </div>
                       <div className="mt-auto pt-1.5 border-t border-[var(--border)] flex items-center justify-between gap-1.5">
                         <span className="ef-mono text-[10px] font-bold text-[var(--text-3)]">{statusText}</span>
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            try {
-                              await api.removeShelfItem(it.id);
-                              toast('已移出书架');
-                              await load();
-                            } catch (e) {
-                              toast(e instanceof Error ? e.message : String(e));
-                            }
-                          }}
-                          className="ef-pressable bg-transparent border-0 p-0 text-[11px] font-bold text-[var(--danger)] cursor-pointer hover:underline"
-                        >
-                          移出
-                        </button>
+                        <div className="flex items-center gap-1.5">
+                          {shelves.length > 1 && (
+                            <Dropdown
+                              size="sm"
+                              value={String(it.shelf_id)}
+                              active={activeCustom !== null}
+                              onChange={value => {
+                                const nextShelfId = Number(value);
+                                if (Number.isFinite(nextShelfId)) {
+                                  void moveShelfItem(it, nextShelfId);
+                                }
+                              }}
+                              options={shelves.map(g => ({ value: String(g.id), label: g.name }))}
+                              className="!w-auto [&>button]:!h-[28px] [&>button]:!px-2 [&>button]:!text-[10.5px]"
+                            />
+                          )}
+                          <button
+                            type="button"
+                            onClick={e => {
+                              e.stopPropagation();
+                              if (!batchMode) void removeSingleShelfItem(it);
+                            }}
+                            className="ef-pressable bg-transparent border-0 p-0 text-[11px] font-bold text-[var(--danger)] cursor-pointer hover:underline"
+                          >
+                            移出
+                          </button>
+                        </div>
                       </div>
                     </div>
                   </article>
@@ -703,6 +947,118 @@ export function ShelfPage({ settings, refreshTick, onSelectLocalBook, onOpenRead
             required
           />
         </form>
+      </Modal>
+
+      <Modal
+        open={Boolean(cloudModalItem)}
+        onClose={closeCloudModal}
+        kicker={`CLOUD SHELF // ${(cloudModalItem?.cloud_source_id || '').toUpperCase()}`}
+        title={cloudModalItem?.title || '云端章节'}
+        size="lg"
+        footer={
+          cloudModalItem ? (
+            <>
+              <Button
+                variant="outline"
+                disabled={markingCloudRead || !cloudModalItem.unread_count}
+                onClick={() => void markCloudRead(cloudModalItem)}
+              >
+                {markingCloudRead ? '标记中...' : '标记已读'}
+              </Button>
+              <div className="flex-1" />
+              <Button variant="outline" onClick={closeCloudModal}>
+                关闭
+              </Button>
+            </>
+          ) : undefined
+        }
+      >
+        {cloudModalItem && (
+          <div className="flex flex-col gap-4">
+            {cloudModalLoading ? (
+              <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
+                正在加载云端章节与续读进度...
+              </div>
+            ) : cloudModalError ? (
+              <div className="py-10 text-center text-[13px] text-[var(--danger)] border border-dashed border-[var(--danger)]">
+                {cloudModalError}
+              </div>
+            ) : (
+              <>
+                {cloudModalChapters.length > 0 && (
+                  <div className="flex items-center justify-between gap-3 flex-wrap bg-[var(--surface-2)] border border-[var(--border)] p-3">
+                    <div className="min-w-0">
+                      <div className="text-[12px] font-bold text-[var(--text-2)]">
+                        {cloudModalProgress
+                          ? `上次阅读：${cloudModalProgress.chapter_title || `第 ${cloudModalProgress.chapter_index + 1} 话`}`
+                          : '尚未记录云端阅读进度'}
+                      </div>
+                      {cloudModalProgress && (
+                        <div className="ef-mono text-[10.5px] text-[var(--text-3)] mt-1">
+                          PAGE {Math.max(1, (cloudModalProgress.page_index || 0) + 1)} /{' '}
+                          {Math.max(1, cloudModalProgress.total_pages || 1)}
+                        </div>
+                      )}
+                    </div>
+                    {cloudModalProgress && (
+                      <Button
+                        size="sm"
+                        variant="accent"
+                        onClick={() =>
+                          openCloudChapter(
+                            cloudModalItem,
+                            cloudModalChapters,
+                            Math.max(
+                              0,
+                              Math.min(
+                                cloudModalChapters.length - 1,
+                                cloudModalProgress.chapter_index || 0,
+                              ),
+                            ),
+                          )
+                        }
+                      >
+                        继续上次阅读（第 {(cloudModalProgress.chapter_index || 0) + 1} 话）
+                      </Button>
+                    )}
+                  </div>
+                )}
+                <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[360px] overflow-y-auto">
+                  {cloudModalChapters.map((ch, idx) => {
+                    const isLastRead =
+                      Boolean(cloudModalProgress) &&
+                      (cloudModalProgress?.chapter_index === idx ||
+                        cloudModalProgress?.chapter_id === ch.remote_chapter_id);
+                    return (
+                      <button
+                        key={`${ch.remote_chapter_id}-${idx}`}
+                        type="button"
+                        onClick={() => openCloudChapter(cloudModalItem, cloudModalChapters, idx)}
+                        className={`ef-pressable flex items-center justify-between gap-2 px-3 py-2 border text-left text-[12.5px] font-bold text-[var(--text)] truncate cursor-pointer ${
+                          isLastRead
+                            ? 'bg-[var(--accent-ui)]/15 border-[var(--accent-ui)]'
+                            : 'bg-[var(--surface)] border-[var(--border)] hover:border-[var(--accent-ui)]'
+                        }`}
+                      >
+                        <span className="truncate">
+                          <span className="ef-mono text-[11px] text-[var(--text-3)] mr-2">
+                            {String(idx + 1).padStart(2, '0')}
+                          </span>
+                          {ch.title}
+                        </span>
+                        {isLastRead && (
+                          <span className="ef-mono text-[10px] font-extrabold text-[var(--accent-tag-fg)] shrink-0">
+                            续读
+                          </span>
+                        )}
+                      </button>
+                    );
+                  })}
+                </div>
+              </>
+            )}
+          </div>
+        )}
       </Modal>
     </section>
   );

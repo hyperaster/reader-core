@@ -1,5 +1,5 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
-import { api, type AppSettings, type ReaderSession, type User } from './api/client';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { api, setOnAuthRequired, type AppSettings, type ReaderSession, type User } from './api/client';
 import {
   AccountMenu,
   AppShell,
@@ -27,10 +27,24 @@ const NAV_ITEMS: NavItem[] = [
 ];
 
 const VALID_TABS = new Set(NAV_ITEMS.map(n => n.id));
+const BOOK_HASH_RE = /^#?\/?book\/(\d+)(?:\/)?$/;
+
+function parseHashTab(hash: string): string | null {
+  const h = hash.replace(/^#\/?/, '').split('/')[0];
+  return VALID_TABS.has(h) ? h : null;
+}
+
+function parseHashBookId(hash: string): number | null {
+  const m = hash.match(BOOK_HASH_RE);
+  return m ? Number(m[1]) : null;
+}
 
 function parseInitialTab(): string {
-  const h = window.location.hash.replace(/^#\/?/, '').split('/')[0];
-  return VALID_TABS.has(h) ? h : 'library';
+  return parseHashTab(window.location.hash) || 'library';
+}
+
+function parseInitialBookId(): number | null {
+  return parseHashBookId(window.location.hash);
 }
 
 function ReaderHubApp() {
@@ -38,7 +52,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.2.4');
+  const [version, setVersion] = useState('0.2.5');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -61,17 +75,18 @@ function ReaderHubApp() {
   });
 
   const [activeTab, setActiveTab] = useState<string>(parseInitialTab);
-  const [selectedBookId, setSelectedBookId] = useState<number | null>(null);
+  const [selectedBookId, setSelectedBookId] = useState<number | null>(parseInitialBookId);
   const [selectedBookTitle, setSelectedBookTitle] = useState<string>('');
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
+  const readerDirtyRef = useRef(false);
 
   const bumpRefresh = useCallback(() => setRefreshTick(t => t + 1), []);
 
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.2.4');
+      setVersion(res.version || '0.2.5');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -93,6 +108,17 @@ function ReaderHubApp() {
     void fetchSession();
   }, [fetchSession]);
 
+  useEffect(() => {
+    setOnAuthRequired(() => {
+      setUser(null);
+      setSelectedBookId(null);
+      setSelectedBookTitle('');
+      setReaderSession(null);
+      readerDirtyRef.current = false;
+    });
+    return () => setOnAuthRequired(null);
+  }, []);
+
   // Dynamic browser document.title synced with active tab / open book / reader
   useEffect(() => {
     if (readerSession) {
@@ -111,14 +137,41 @@ function ReaderHubApp() {
     await api.logout();
     setUser(null);
     setSelectedBookId(null);
+    setSelectedBookTitle('');
     setReaderSession(null);
+    readerDirtyRef.current = false;
   }, []);
 
-  const routeHash = useMemo(() => `#/${activeTab}`, [activeTab]);
+  const handleReaderClose = useCallback(() => {
+    if (readerDirtyRef.current) {
+      readerDirtyRef.current = false;
+      bumpRefresh();
+    }
+    setReaderSession(null);
+  }, [bumpRefresh]);
+
+  const routeHash = useMemo(
+    () => (selectedBookId !== null ? `#/book/${selectedBookId}` : `#/${activeTab}`),
+    [activeTab, selectedBookId],
+  );
   const handleExternalHash = useCallback((hash: string) => {
-    const clean = hash.replace(/^#\/?/, '').split('/')[0];
-    if (VALID_TABS.has(clean)) setActiveTab(clean);
+    const bookId = parseHashBookId(hash);
+    if (bookId !== null) {
+      setSelectedBookTitle('');
+      setSelectedBookId(bookId);
+      return;
+    }
+    const clean = parseHashTab(hash);
+    if (clean) {
+      setSelectedBookId(null);
+      setSelectedBookTitle('');
+      setActiveTab(clean);
+    }
   }, []);
+
+  const readerKey = readerSession
+    ? `${readerSession.mode}-${readerSession.sourceType}-${readerSession.bookId || readerSession.cloudRemoteId || ''}-${readerSession.volumeChapterId || 0}-${readerSession.chapterIndex || 0}`
+    : 'none';
 
   useNavHistory(
     [
@@ -130,7 +183,7 @@ function ReaderHubApp() {
           setSelectedBookTitle('');
         },
       },
-      { id: 'reader', active: readerSession !== null, onBack: () => setReaderSession(null) },
+      { id: 'reader', active: readerSession !== null, onBack: handleReaderClose },
     ],
     routeHash,
     handleExternalHash,
@@ -199,8 +252,10 @@ function ReaderHubApp() {
       >
         {activeTab === 'library' && (
           <LibraryPage
+            userId={user.id}
             settings={settings}
             refreshTick={refreshTick}
+            hasOverlayAbove={selectedBookId !== null || readerSession !== null}
             onSelectBook={id => {
               setSelectedBookTitle('');
               setSelectedBookId(id);
@@ -209,6 +264,7 @@ function ReaderHubApp() {
         )}
         {activeTab === 'sources' && (
           <SourcesPage
+            userId={user.id}
             isAdmin={user.is_admin}
             onOpenReader={setReaderSession}
             onShelfChanged={bumpRefresh}
@@ -216,6 +272,7 @@ function ReaderHubApp() {
         )}
         {activeTab === 'shelf' && (
           <ShelfPage
+            userId={user.id}
             settings={settings}
             refreshTick={refreshTick}
             onSelectLocalBook={id => {
@@ -238,6 +295,7 @@ function ReaderHubApp() {
       <BookDetailPage
         bookId={selectedBookId}
         isAdmin={user.is_admin}
+        refreshTick={refreshTick}
         hasOverlayAbove={readerSession !== null}
         onClose={() => {
           setSelectedBookId(null);
@@ -248,21 +306,33 @@ function ReaderHubApp() {
         onBookLoaded={setSelectedBookTitle}
       />
 
-      <MangaReaderModal
-        session={readerSession}
-        settings={settings}
-        onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
-        onClose={() => setReaderSession(null)}
-        onProgressSaved={bumpRefresh}
-      />
+      {readerSession?.mode === 'image' && (
+        <MangaReaderModal
+          key={readerKey}
+          session={readerSession}
+          userId={user.id}
+          settings={settings}
+          onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
+          onClose={handleReaderClose}
+          onProgressSaved={() => {
+            readerDirtyRef.current = true;
+          }}
+        />
+      )}
 
-      <EbookReaderModal
-        session={readerSession}
-        settings={settings}
-        onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
-        onClose={() => setReaderSession(null)}
-        onProgressSaved={bumpRefresh}
-      />
+      {readerSession?.mode === 'ebook' && (
+        <EbookReaderModal
+          key={readerKey}
+          session={readerSession}
+          userId={user.id}
+          settings={settings}
+          onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
+          onClose={handleReaderClose}
+          onProgressSaved={() => {
+            readerDirtyRef.current = true;
+          }}
+        />
+      )}
     </>
   );
 }

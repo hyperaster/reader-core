@@ -2,10 +2,12 @@ import hashlib
 import mimetypes
 import os
 import re
+import secrets
 import shutil
 import subprocess
 import threading
 import time
+import weakref
 import xml.etree.ElementTree as ET
 import zipfile
 from pathlib import Path
@@ -13,13 +15,20 @@ from typing import Any
 
 from .. import config, db
 
+_extract_lru_lock = threading.Lock()
 _extract_locks_guard = threading.Lock()
-_extract_locks: dict[str, threading.Lock] = {}
+_extract_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
 _list_cache_lock = threading.Lock()
 _list_cache: dict[tuple[str, float, int], list[str]] = {}
 
 _NAT_RE = re.compile(r"(\d+)")
-_CHAP_NUM_RE = re.compile(r"(?:第\s*|ch(?:apter)?\.?\s*|ep\.?\s*|vol\.?\s*|v\.?\s*|#)?(\d+(?:\.\d+)?)", re.I)
+_CHAP_CN_RE = re.compile(r"第\s*(\d+(?:\.\d+)?)\s*[话話回章卷册集]", re.I)
+_CHAP_EN_RE = re.compile(
+    r"(?<![A-Za-z])(?:chapter|chap|ch|volume|vol|episode|ep|part)[\s._#-]*(\d+(?:\.\d+)?)",
+    re.I,
+)
+_BRACKET_YEAR_RE = re.compile(r"\[\s*(?:19|20)\d{2}\s*\]")
+_BARE_NUM_RE = re.compile(r"(\d+(?:\.\d+)?)")
 
 
 def natural_sort_key(text: str) -> list[Any]:
@@ -34,7 +43,24 @@ def natural_sort_key(text: str) -> list[Any]:
 
 
 def extract_chapter_number(title: str, fallback: float = 0.0) -> float:
-    m = _CHAP_NUM_RE.search(title or "")
+    text = title or ""
+    # Prefer explicit chapter/volume markers; search each in textual order so "Vol. 2 第3卷" uses Vol. 2.
+    candidates = [
+        (m.start(), m.group(1))
+        for m in (_CHAP_CN_RE.search(text), _CHAP_EN_RE.search(text))
+        if m is not None
+    ]
+    if candidates:
+        candidates.sort(key=lambda item: item[0])
+        raw = candidates[0][1]
+        if raw:
+            try:
+                return float(raw)
+            except ValueError:
+                pass
+    # Fall back to a bare number, but ignore bracketed 4-digit years like [2024].
+    cleaned = _BRACKET_YEAR_RE.sub(" ", text)
+    m = _BARE_NUM_RE.search(cleaned)
     if m:
         try:
             return float(m.group(1))
@@ -87,6 +113,8 @@ def _get_extract_lock(key: str) -> threading.Lock:
 def is_solid_archive(path: Path, fmt: str) -> bool:
     if fmt in ("dir", "zip", "cbz"):
         return False
+    if not path.is_file():
+        return False
     bin7z = _find_7z_bin()
     if fmt in ("7z", "cb7") and bin7z:
         try:
@@ -97,12 +125,14 @@ def is_solid_archive(path: Path, fmt: str) -> bool:
                 timeout=15,
                 check=False,
             )
+            if proc.returncode != 0:
+                return False
             txt = proc.stdout.decode("utf-8", errors="ignore")
             if "Solid = +" in txt:
                 return True
             if "Solid = -" in txt:
                 return False
-        except Exception:
+        except (OSError, RuntimeError, subprocess.SubprocessError):
             pass
         return True
     if fmt in ("rar", "cbr"):
@@ -110,49 +140,61 @@ def is_solid_archive(path: Path, fmt: str) -> bool:
             import rarfile  # type: ignore
 
             with rarfile.RarFile(str(path)) as rf:
-                return bool(rf.needs_password() or any(getattr(i, "is_solid", lambda: False)() for i in rf.infolist()[:5]))
+                return bool(
+                    rf.needs_password()
+                    or any(getattr(i, "is_solid", lambda: False)() for i in rf.infolist()[:5])
+                )
         except Exception:
+            # Corrupt/encrypted RAR: route through the conservative "solid" extraction path.
             return True
     return False
 
 
 def trim_extracted_cache() -> int:
-    max_mb = int(db.get_settings().get("extract_cache_max_mb") or 1024)
-    max_bytes = max(64, max_mb) * 1024 * 1024
-    if not config.EXTRACTED_CACHE_DIR.exists():
-        return 0
-    entries: list[tuple[float, int, Path]] = []
-    total = 0
-    for d in config.EXTRACTED_CACHE_DIR.iterdir():
-        if not d.is_dir():
-            continue
-        sz = 0
-        mt = d.stat().st_mtime
-        marker = d / ".atime"
-        if marker.exists():
+    with _extract_lru_lock:
+        max_mb = int(db.get_settings().get("extract_cache_max_mb") or 1024)
+        max_bytes = max(64, max_mb) * 1024 * 1024
+        if not config.EXTRACTED_CACHE_DIR.exists():
+            return 0
+        entries: list[tuple[float, int, Path]] = []
+        total = 0
+        now = time.time()
+        for d in config.EXTRACTED_CACHE_DIR.iterdir():
+            if not d.is_dir() or d.name.startswith(".tmp_"):
+                continue
             try:
-                mt = marker.stat().st_mtime
+                sz = 0
+                mt = d.stat().st_mtime
+                marker = d / ".atime"
+                if marker.exists():
+                    try:
+                        mt = marker.stat().st_mtime
+                    except OSError:
+                        pass
+                for root, _, files in os.walk(d):
+                    for fn in files:
+                        try:
+                            sz += os.path.getsize(os.path.join(root, fn))
+                        except OSError:
+                            pass
             except OSError:
-                pass
-        for root, _, files in os.walk(d):
-            for fn in files:
-                try:
-                    sz += os.path.getsize(os.path.join(root, fn))
-                except OSError:
-                    pass
-        entries.append((mt, sz, d))
-        total += sz
-    if total <= max_bytes:
-        return 0
-    entries.sort(key=lambda x: x[0])
-    removed = 0
-    for _, sz, d in entries:
+                continue
+            total += sz
+            # Recent activity window prevents trimming a directory that is actively being read.
+            if now - mt < 60:
+                continue
+            entries.append((mt, sz, d))
         if total <= max_bytes:
-            break
-        shutil.rmtree(d, ignore_errors=True)
-        total -= sz
-        removed += 1
-    return removed
+            return 0
+        entries.sort(key=lambda x: x[0])
+        removed = 0
+        for _, sz, d in entries:
+            if total <= max_bytes:
+                break
+            shutil.rmtree(d, ignore_errors=True)
+            total -= sz
+            removed += 1
+        return removed
 
 
 def _assert_no_symlinks(root: Path) -> None:
@@ -170,7 +212,10 @@ def ensure_extracted_cache(path: Path, fmt: str) -> Path:
     done_marker = target / ".done"
     if done_marker.exists():
         try:
-            (target / ".atime").write_text(str(time.time()), encoding="utf-8")
+            marker = target / ".atime"
+            now = time.time()
+            if not marker.exists() or now - marker.stat().st_mtime > 30:
+                marker.write_text(str(now), encoding="utf-8")
         except OSError:
             pass
         return target
@@ -178,8 +223,15 @@ def ensure_extracted_cache(path: Path, fmt: str) -> Path:
     lk = _get_extract_lock(key)
     with lk:
         if done_marker.exists():
+            try:
+                marker = target / ".atime"
+                now = time.time()
+                if not marker.exists() or now - marker.stat().st_mtime > 30:
+                    marker.write_text(str(now), encoding="utf-8")
+            except OSError:
+                pass
             return target
-        tmp_dir = config.EXTRACTED_CACHE_DIR / f".tmp_{key}_{os.getpid()}"
+        tmp_dir = config.EXTRACTED_CACHE_DIR / f".tmp_{key}_{secrets.token_hex(4)}"
         shutil.rmtree(tmp_dir, ignore_errors=True)
         tmp_dir.mkdir(parents=True, exist_ok=True)
         ok = False
@@ -250,14 +302,17 @@ def _list_dir_images(root: Path, recursive: bool = False) -> list[str]:
 def _list_7z_entries(path: Path) -> list[str]:
     bin7z = _find_7z_bin()
     if bin7z:
-        proc = subprocess.run(
-            [bin7z, "l", "-slt", str(path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(
+                [bin7z, "l", "-slt", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
             entries: list[str] = []
             for line in proc.stdout.decode("utf-8", errors="ignore").splitlines():
                 if line.startswith("Path = "):
@@ -268,14 +323,17 @@ def _list_7z_entries(path: Path) -> list[str]:
             return entries
     bsdtar = _find_bsdtar_bin()
     if bsdtar:
-        proc = subprocess.run(
-            [bsdtar, "-tf", str(path)],
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            timeout=30,
-            check=False,
-        )
-        if proc.returncode == 0:
+        try:
+            proc = subprocess.run(
+                [bsdtar, "-tf", str(path)],
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                timeout=30,
+                check=False,
+            )
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            proc = None
+        if proc is not None and proc.returncode == 0:
             entries = [
                 ln.strip().replace("\\", "/")
                 for ln in proc.stdout.decode("utf-8", errors="ignore").splitlines()
@@ -300,11 +358,17 @@ def list_pages(path: Path, fmt: str) -> list[str]:
     if fmt == "dir":
         pages = _list_dir_images(path, recursive=False)
     elif fmt in ("cbz", "zip"):
-        with zipfile.ZipFile(path, "r") as zf:
-            pages = [n for n in zf.namelist() if not n.endswith("/") and is_image_name(n)]
-            pages.sort(key=natural_sort_key)
+        try:
+            with zipfile.ZipFile(path, "r") as zf:
+                pages = [n for n in zf.namelist() if not n.endswith("/") and is_image_name(n)]
+                pages.sort(key=natural_sort_key)
+        except (zipfile.BadZipFile, OSError, RuntimeError):
+            pages = []
     elif fmt in ("cb7", "7z", "cbr", "rar"):
-        pages = _list_7z_entries(path)
+        try:
+            pages = _list_7z_entries(path)
+        except (OSError, RuntimeError, subprocess.SubprocessError):
+            pages = []
         if not pages and fmt in ("cbr", "rar"):
             try:
                 import rarfile  # type: ignore
@@ -341,7 +405,10 @@ def read_page(path: Path, fmt: str, page_index: int) -> tuple[bytes, str]:
 
     if fmt in ("cb7", "7z", "cbr", "rar"):
         # Use Solid Smart Cache so subsequent page flips are <1ms from local disk!
-        extracted_dir = ensure_extracted_cache(path, fmt)
+        try:
+            extracted_dir = ensure_extracted_cache(path, fmt)
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            raise RuntimeError(f"无法读取归档文件: {path.name}") from exc
         extracted_root = extracted_dir.resolve()
 
         def _safe_extracted_file(rel: str) -> Path | None:
@@ -358,14 +425,25 @@ def read_page(path: Path, fmt: str, page_index: int) -> tuple[bytes, str]:
                 return cand
             return None
 
+        def _touch_extracted_atime() -> None:
+            try:
+                marker = extracted_dir / ".atime"
+                now = time.time()
+                if not marker.exists() or now - marker.stat().st_mtime > 30:
+                    marker.write_text(str(now), encoding="utf-8")
+            except OSError:
+                pass
+
         # Try exact relative match first, then fallback by scanning extracted images
         cand = _safe_extracted_file(member)
         if cand is not None:
+            _touch_extracted_atime()
             return cand.read_bytes(), mime
         extracted_pages = _list_dir_images(extracted_dir, recursive=True)
         if page_index < len(extracted_pages):
             cand2 = _safe_extracted_file(extracted_pages[page_index])
             if cand2 is not None:
+                _touch_extracted_atime()
                 return cand2.read_bytes(), mimetypes.guess_type(cand2.name)[0] or mime
         raise FileNotFoundError(f"归档内未找到页面: {member}")
 

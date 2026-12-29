@@ -17,6 +17,7 @@ type EbookCols = 'single' | 'double';
 interface EbookReaderModalProps {
   session: ReaderSession | null;
   settings: Partial<AppSettings>;
+  userId?: number;
   onSettingsUpdated?: (next: Partial<AppSettings>) => void;
   onClose: () => void;
   onProgressSaved?: () => void;
@@ -40,11 +41,11 @@ const THEME_STYLE: Record<
 };
 
 const FONT_META: Record<EbookFont, { label: string; family: string; cssHref: string }> = {
-  syht: { label: '思源黑体', family: "'EF-SYHT', sans-serif", cssHref: '/fonts/syht/font.css' },
-  syst: { label: '思源宋体', family: "'EF-SYST', serif", cssHref: '/fonts/syst/font.css' },
-  lxgw: { label: '霞鹜文楷', family: "'EF-LXGW', serif", cssHref: '/fonts/lxgw/font.css' },
-  zqfs: { label: '朱雀仿宋', family: "'EF-ZQFS', serif", cssHref: '/fonts/zqfs/font.css' },
-  hcqy: { label: '寒蝉全圆', family: "'EF-HCQY', sans-serif", cssHref: '/fonts/hcqy/font.css' },
+  syht: { label: '思源黑体', family: "'EF-SYHT', 'Noto Sans SC', 'PingFang SC', 'Microsoft YaHei', sans-serif", cssHref: '/fonts/syht/font.css' },
+  syst: { label: '思源宋体', family: "'EF-SYST', 'Noto Serif SC', 'Songti SC', 'SimSun'", cssHref: '/fonts/syst/font.css' },
+  lxgw: { label: '霞鹜文楷', family: "'EF-LXGW', 'Kaiti SC', 'KaiTi', 'STKaiti'", cssHref: '/fonts/lxgw/font.css' },
+  zqfs: { label: '朱雀仿宋', family: "'EF-ZQFS', 'FangSong', 'STFangsong'", cssHref: '/fonts/zqfs/font.css' },
+  hcqy: { label: '寒蝉全圆', family: "'EF-HCQY', 'PingFang SC', 'Microsoft YaHei', sans-serif", cssHref: '/fonts/hcqy/font.css' },
 };
 
 const FONT_OPTIONS: { value: EbookFont; label: string }[] = [
@@ -73,12 +74,71 @@ function ensureEbookFontLoaded(font: EbookFont) {
   if (typeof document === 'undefined' || loadedFonts.has(font)) return;
   loadedFonts.add(font);
   const linkId = `ef-ebook-font-${font}`;
-  if (document.getElementById(linkId)) return;
-  const link = document.createElement('link');
-  link.id = linkId;
-  link.rel = 'stylesheet';
-  link.href = FONT_META[font].cssHref;
-  document.head.appendChild(link);
+  if (!document.getElementById(linkId)) {
+    const link = document.createElement('link');
+    link.id = linkId;
+    link.rel = 'stylesheet';
+    link.href = FONT_META[font].cssHref;
+    link.addEventListener('load', () => {
+      link.dataset.loaded = '1';
+    });
+    document.head.appendChild(link);
+  }
+}
+
+type EbookFontFamily = EbookFont;
+
+interface EbookPrefs {
+  colsMode: EbookCols;
+  verticalMode: boolean;
+  fontFamily: EbookFontFamily;
+  fontSize: number;
+  lineHeight: number;
+  paraGap: number;
+  marginPx: number;
+  justify: boolean;
+  paperTheme: PaperTheme;
+  viewMode: EbookViewMode;
+  scrollMode?: boolean;
+}
+
+function ebookPrefsKey(userId?: number) {
+  return `rdhub_ebook_prefs_u${userId || 0}_v1`;
+}
+
+function loadEbookPrefs(userId?: number): Partial<EbookPrefs> {
+  if (typeof window === 'undefined') return {};
+  try {
+    const raw = window.localStorage.getItem(ebookPrefsKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== 'object') return {};
+    const out: Partial<EbookPrefs> = {};
+    if (parsed.colsMode === 'single' || parsed.colsMode === 'double') out.colsMode = parsed.colsMode;
+    if (typeof parsed.verticalMode === 'boolean') out.verticalMode = parsed.verticalMode;
+    if (typeof parsed.fontFamily === 'string' && parsed.fontFamily in FONT_META) out.fontFamily = parsed.fontFamily as EbookFont;
+    if (typeof parsed.fontSize === 'number' && Number.isFinite(parsed.fontSize)) {
+      out.fontSize = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, parsed.fontSize));
+    }
+    if (typeof parsed.lineHeight === 'number' && Number.isFinite(parsed.lineHeight)) {
+      out.lineHeight = Math.max(LINE_HEIGHT_MIN, Math.min(LINE_HEIGHT_MAX, parsed.lineHeight));
+    }
+    if (typeof parsed.paraGap === 'number' && Number.isFinite(parsed.paraGap)) {
+      out.paraGap = Math.max(PARA_GAP_MIN, Math.min(PARA_GAP_MAX, parsed.paraGap));
+    }
+    if (typeof parsed.marginPx === 'number' && Number.isFinite(parsed.marginPx)) {
+      out.marginPx = Math.max(8, Math.min(160, parsed.marginPx));
+    }
+    if (typeof parsed.justify === 'boolean') out.justify = parsed.justify;
+    if (typeof parsed.paperTheme === 'string' && parsed.paperTheme in THEME_STYLE) {
+      out.paperTheme = parsed.paperTheme as PaperTheme;
+    }
+    if (parsed.viewMode === 'paginated' || parsed.viewMode === 'scroll') out.viewMode = parsed.viewMode;
+    if (typeof parsed.scrollMode === 'boolean') out.scrollMode = parsed.scrollMode;
+    return out;
+  } catch {
+    return {};
+  }
 }
 
 function resolveInitialEbookMode(settings: Partial<AppSettings>, session: ReaderSession): EbookViewMode {
@@ -103,6 +163,7 @@ function summarizeParagraph(raw: string): string {
 export function EbookReaderModal({
   session,
   settings,
+  userId = 0,
   onClose,
   onProgressSaved,
 }: EbookReaderModalProps) {
@@ -154,18 +215,31 @@ export function EbookReaderModal({
   const [searchHits, setSearchHits] = useState<
     { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[]
   >([]);
+  const [searchedQ, setSearchedQ] = useState('');
+  const [searchPulse, setSearchPulse] = useState(0);
+  const searchPulseRef = useRef(0);
+  searchPulseRef.current = searchPulse;
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const paginatedStageRef = useRef<HTMLDivElement>(null);
   const pageFrameRef = useRef<HTMLDivElement>(null);
   const pageContentRef = useRef<HTMLDivElement>(null);
+  const scrollContentRef = useRef<HTMLDivElement>(null);
   const progBarRef = useRef<HTMLDivElement>(null);
+  const tocActiveItemRef = useRef<HTMLButtonElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const pendingProgressRef = useRef<Record<string, unknown> | null>(null);
   const onProgressSavedRef = useRef(onProgressSaved);
   onProgressSavedRef.current = onProgressSaved;
   const wheelLockUntilRef = useRef<number>(0);
   const pendingJumpRef = useRef<PendingJump | null>(null);
+  const pendingVolLandingRef = useRef<'end' | null>(null);
+  const pendingLandingRef = useRef<'start' | 'end' | null>(null);
+  const scrollThrottleRafRef = useRef<number | null>(null);
+  const scrollThrottleTimerRef = useRef<number | null>(null);
+  const measureDebounceRef = useRef<number | null>(null);
+  const chapterCacheRef = useRef<Map<string, { title: string; html: string }>>(new Map());
+  const searchHighlightRef = useRef<{ pidx: number; query: string; chapterKey: string } | null>(null);
   const lastChapterKeyRef = useRef<string>('');
   const loadedChapterKeyRef = useRef('');
   const chapterKeyRef = useRef('');
@@ -192,7 +266,9 @@ export function EbookReaderModal({
   const suppressTapRef = useRef(false);
 
   const isDouble = colsMode === 'double' && winWidth >= 960 && viewMode === 'paginated' && !verticalMode;
-  const isRtlDefault = settings.default_reader_dir === 'rtl';
+  // Direction is strictly governed by layout: horizontal is always LTR,
+  // vertical (Japanese vertical-rl) is always RTL. Never inherit manga default_reader_dir.
+  const isRtlLayout = verticalMode === true;
   const hasVolumes = Boolean(session?.volumes && session.volumes.length > 1);
   const currentChapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
   chapterKeyRef.current = currentChapterKey;
@@ -200,6 +276,7 @@ export function EbookReaderModal({
 
   useEffect(() => {
     setSearchHits([]);
+    setSearchedQ('');
   }, [activeVolId]);
 
   const colGap = isDouble ? 48 : 36;
@@ -209,10 +286,38 @@ export function EbookReaderModal({
     ? `${Math.min(1380, Math.max(840, winWidth - Math.min(marginPx, 100) * 2))}px`
     : '820px';
 
-  // Ensure selected self-hosted font stylesheet is loaded
   useEffect(() => {
-    if (!active) return;
+    if (!active || typeof document === 'undefined') return;
+    const meta = FONT_META[fontFamily];
     ensureEbookFontLoaded(fontFamily);
+    const link = document.getElementById(`ef-ebook-font-${fontFamily}`);
+    let cancelled = false;
+    const remeasure = () => {
+      if (cancelled) return;
+      setSearchPulse(v => v + 1);
+    };
+    const onFontLoad = () => {
+      void document.fonts?.ready.then(remeasure).catch(() => {});
+    };
+    const onLoadingDone = () => remeasure();
+    if (link && (link as HTMLLinkElement).dataset.loaded === '1') {
+      void document.fonts?.ready.then(remeasure).catch(() => {});
+    } else if (link) {
+      link.addEventListener('load', onFontLoad);
+      link.addEventListener('error', onFontLoad);
+    } else {
+      void document.fonts?.load(`16px "${meta.family.split(',')[0].replace(/'/g, '')}"`).then(onFontLoad).catch(() => {});
+    }
+    if (document.fonts?.ready) {
+      void document.fonts.ready.then(remeasure).catch(() => {});
+    }
+    document.fonts?.addEventListener?.('loadingdone', onLoadingDone);
+    return () => {
+      cancelled = true;
+      link?.removeEventListener('load', onFontLoad);
+      link?.removeEventListener('error', onFontLoad);
+      document.fonts?.removeEventListener?.('loadingdone', onLoadingDone);
+    };
   }, [active, fontFamily]);
 
   const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
@@ -247,33 +352,42 @@ export function EbookReaderModal({
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
+    const prefs = loadEbookPrefs(userId);
     setActiveVolId(session.volumeChapterId || 0);
     setChapterIdx(session.chapterIndex || 0);
     pendingJumpRef.current = session.initialScrollPct ? { scrollPct: session.initialScrollPct } : null;
+    pendingVolLandingRef.current = null;
+    pendingLandingRef.current = null;
     setDrawerTab(null);
     setTocSubTab('chapters');
     setStyleOpen(false);
     setChromeVisible(true);
     setSearchHits([]);
+    setSearchedQ('');
     setSearchQ('');
     setBookmarkFilterQ('');
     setDragX(0);
     setScrubVal(null);
     setCurrentVisiblePidx(-1);
+    setScrollPct(session.initialScrollPct || 0);
     setLoadedChapterKey('');
     lastChapterKeyRef.current = '';
     lastAnchorRef.current = { pidx: -1, scrollPct: session.initialScrollPct || 0 };
 
-    setViewMode(resolveInitialEbookMode(settings, session));
-    setColsMode('single');
-    setVerticalMode(false);
-    setPaperTheme(document.documentElement.dataset.theme === 'light' ? 'ivory' : 'dark');
-    setFontFamily('syht');
-    setFontSize(18);
-    setLineHeight(1.8);
-    setParaGap(0.8);
-    setMarginPx(52);
-    setJustify(true);
+    const initialViewMode = prefs.viewMode || resolveInitialEbookMode(settings, session);
+    const initialVertical = prefs.verticalMode === true;
+    setViewMode(initialVertical ? 'scroll' : initialViewMode);
+    setColsMode(prefs.colsMode ?? 'single');
+    setVerticalMode(initialVertical);
+    setPaperTheme(
+      prefs.paperTheme ?? (document.documentElement.dataset.theme === 'light' ? 'ivory' : 'dark'),
+    );
+    setFontFamily(prefs.fontFamily ?? 'syht');
+    setFontSize(prefs.fontSize ?? 18);
+    setLineHeight(prefs.lineHeight ?? 1.8);
+    setParaGap(prefs.paraGap ?? 0.8);
+    setMarginPx(prefs.marginPx ?? 52);
+    setJustify(prefs.justify ?? true);
 
     void api
       .listBookmarks(session.bookId)
@@ -288,7 +402,43 @@ export function EbookReaderModal({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId, session?.volumeChapterId]);
+  }, [active, session?.bookId, session?.volumeChapterId, userId]);
+
+  // Persist layout & typography preferences per user
+  useEffect(() => {
+    if (!active || typeof window === 'undefined') return;
+    const prefs: EbookPrefs = {
+      colsMode,
+      verticalMode,
+      fontFamily,
+      fontSize,
+      lineHeight,
+      paraGap,
+      marginPx,
+      justify,
+      paperTheme,
+      viewMode,
+      scrollMode: viewMode === 'scroll',
+    };
+    try {
+      window.localStorage.setItem(ebookPrefsKey(userId), JSON.stringify(prefs));
+    } catch {
+      // ignore quota / privacy-mode errors
+    }
+  }, [
+    active,
+    userId,
+    colsMode,
+    verticalMode,
+    fontFamily,
+    fontSize,
+    lineHeight,
+    paraGap,
+    marginPx,
+    justify,
+    paperTheme,
+    viewMode,
+  ]);
 
   // Load TOC
   useEffect(() => {
@@ -298,8 +448,15 @@ export function EbookReaderModal({
       .ebookToc(session.bookId, activeVolId || undefined)
       .then(res => {
         if (cancelled) return;
-        setToc(res.toc || []);
+        const nextToc = res.toc || [];
+        setToc(nextToc);
         setVolumeTitle(res.title || session.title);
+        if (pendingVolLandingRef.current === 'end' && nextToc.length > 0) {
+          pendingVolLandingRef.current = null;
+          pendingJumpRef.current = { scrollPct: 100 };
+          pendingLandingRef.current = 'end';
+          setChapterIdx(nextToc.length - 1);
+        }
       })
       .catch(e => {
         if (!cancelled) toast(e instanceof Error ? e.message : String(e));
@@ -307,17 +464,60 @@ export function EbookReaderModal({
     return () => {
       cancelled = true;
     };
-  }, [active, session?.bookId, session?.title, activeVolId, toast]);
+  }, [active, session?.bookId, session?.title, activeVolId, toast, userId]);
+
+  const CACHE_LIMIT = 6;
+  const cacheChapter = useCallback(
+    (key: string, data: { title: string; html: string }) => {
+      const cache = chapterCacheRef.current;
+      if (cache.has(key)) cache.delete(key);
+      cache.set(key, data);
+      while (cache.size > CACHE_LIMIT) {
+        const oldest = cache.keys().next().value;
+        if (typeof oldest !== 'string') break;
+        cache.delete(oldest);
+      }
+    },
+    [],
+  );
+
+  const prefetchNextChapter = useCallback(
+    (bid: number, idx: number, vol: number) => {
+      const key = `${bid}:${vol}:${idx}`;
+      if (chapterCacheRef.current.has(key)) return;
+      void api
+        .ebookChapter(bid, idx, vol || undefined)
+        .then(res => {
+          cacheChapter(key, { title: res.title || `章节 ${idx + 1}`, html: res.html || '' });
+        })
+        .catch(() => {});
+    },
+    [cacheChapter],
+  );
 
   // Load chapter HTML
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
     const key = `${session.bookId}:${activeVolId || 0}:${chapterIdx}`;
+    const cached = chapterCacheRef.current.get(key);
+    if (cached) {
+      setChapterTitle(cached.title);
+      setHtmlContent(cached.html);
+      setLoadedChapterKey(key);
+      setLoading(false);
+      setSubPage(0);
+      setSubTotalPages(1);
+      setDragX(0);
+      setCurrentVisiblePidx(-1);
+      setScrollPct(0);
+      return;
+    }
     setLoading(true);
     setLoadedChapterKey('');
     setSubPage(0);
     setSubTotalPages(1);
+    setScrollPct(0);
     setDragX(0);
     setCurrentVisiblePidx(-1);
     api
@@ -338,6 +538,24 @@ export function EbookReaderModal({
       cancelled = true;
     };
   }, [active, session?.bookId, chapterIdx, activeVolId, toast]);
+
+  // Silent prefetch of the next chapter after the current one finishes loading
+  useEffect(() => {
+    if (!active || !session?.bookId || loading) return;
+    if (loadedChapterKey !== currentChapterKey) return;
+    if (chapterIdx + 1 >= toc.length) return;
+    prefetchNextChapter(session.bookId, chapterIdx + 1, activeVolId || 0);
+  }, [
+    active,
+    session?.bookId,
+    loading,
+    loadedChapterKey,
+    currentChapterKey,
+    chapterIdx,
+    toc.length,
+    activeVolId,
+    prefetchNextChapter,
+  ]);
 
   // Detect the first visible [data-pidx] paragraph in current viewport (paginated / scroll / vertical)
   const detectCurrentAnchor = useCallback((): { pidx: number; snippet: string } => {
@@ -414,6 +632,75 @@ export function EbookReaderModal({
     return null;
   }, [viewMode, verticalMode]);
 
+  const applySearchHighlight = useCallback(
+    (pidx: number, query: string, chapterKey: string, root: HTMLElement | null) => {
+      if (!root) return;
+      const q = query.trim();
+      if (!q) return;
+      // Clear any previous temporary highlight marks before re-applying
+      root.querySelectorAll('mark.ef-ebook-search-hit').forEach(mark => {
+        const parent = mark.parentNode;
+        if (!parent) return;
+        parent.replaceChild(document.createTextNode(mark.textContent || ''), mark);
+        parent.normalize();
+      });
+      const target = root.querySelector<HTMLElement>(`[data-pidx="${pidx}"]`);
+      if (!target) return;
+      const walker = document.createTreeWalker(target, NodeFilter.SHOW_TEXT);
+      const nodes: Text[] = [];
+      let node: Node | null = walker.nextNode();
+      while (node) {
+        if (node.nodeValue && node.nodeValue.toLowerCase().includes(q.toLowerCase())) nodes.push(node as Text);
+        node = walker.nextNode();
+      }
+      const lower = q.toLowerCase();
+      for (const textNode of nodes) {
+        const text = textNode.nodeValue || '';
+        const idx = text.toLowerCase().indexOf(lower);
+        if (idx < 0) continue;
+        const range = document.createRange();
+        range.setStart(textNode, idx);
+        range.setEnd(textNode, idx + q.length);
+        const mark = document.createElement('mark');
+        mark.className = 'ef-ebook-search-hit';
+        mark.style.background = 'rgba(243,199,4,0.4)';
+        mark.style.color = 'inherit';
+        mark.style.borderRadius = '2px';
+        mark.style.padding = '0 1px';
+        try {
+          range.surroundContents(mark);
+        } catch {
+          // ignore cross-node / partial range errors
+        }
+      }
+      searchHighlightRef.current = { pidx, query: q, chapterKey };
+    },
+    [],
+  );
+
+  useLayoutEffect(() => {
+    const highlight = searchHighlightRef.current;
+    if (!highlight || highlight.chapterKey !== currentChapterKey) return;
+    if (loadedChapterKey !== currentChapterKey) return;
+    const root =
+      viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
+    applySearchHighlight(highlight.pidx, highlight.query, highlight.chapterKey, root);
+  }, [
+    currentChapterKey,
+    loadedChapterKey,
+    htmlContent,
+    viewMode,
+    verticalMode,
+    colsMode,
+    fontSize,
+    lineHeight,
+    paraGap,
+    marginPx,
+    fontFamily,
+    justify,
+    applySearchHighlight,
+  ]);
+
   const scrollPaginatedTo = useCallback((pageIndex: number, stride: number, smooth = true) => {
     const frame = pageFrameRef.current;
     if (!frame || stride <= 0) return;
@@ -463,6 +750,8 @@ export function EbookReaderModal({
         setSubTotalPages(total);
 
         const pending = pendingJumpRef.current;
+        const landing = pendingLandingRef.current;
+        pendingLandingRef.current = null;
         if (pending) {
           pendingJumpRef.current = null;
           const targetEl = locateTargetElement(pending);
@@ -485,6 +774,13 @@ export function EbookReaderModal({
             return;
           }
         }
+        if (landing === 'end') {
+          const lastSub = Math.max(0, total - 1);
+          setSubPage(lastSub);
+          scrollPaginatedTo(lastSub, stride, false);
+          requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
+          return;
+        }
 
         setSubPage(cur => {
           const clamped = Math.min(cur, total - 1);
@@ -495,6 +791,34 @@ export function EbookReaderModal({
       });
     });
   }, [viewMode, verticalMode, isDouble, locateTargetElement, scrollPaginatedTo, flashElement, detectCurrentAnchor]);
+
+  // Debounced re-measure for image load bursts (80ms coalescing)
+  const scheduleMeasurePaginated = useCallback(() => {
+    if (measureDebounceRef.current !== null) {
+      window.clearTimeout(measureDebounceRef.current);
+    }
+    measureDebounceRef.current = window.setTimeout(() => {
+      measureDebounceRef.current = null;
+      measurePaginated();
+    }, 80);
+  }, [measurePaginated]);
+
+  useEffect(() => {
+    return () => {
+      if (measureDebounceRef.current !== null) {
+        window.clearTimeout(measureDebounceRef.current);
+        measureDebounceRef.current = null;
+      }
+      if (scrollThrottleRafRef.current !== null) {
+        cancelAnimationFrame(scrollThrottleRafRef.current);
+        scrollThrottleRafRef.current = null;
+      }
+      if (scrollThrottleTimerRef.current !== null) {
+        window.clearTimeout(scrollThrottleTimerRef.current);
+        scrollThrottleTimerRef.current = null;
+      }
+    };
+  }, []);
 
   const captureReadingAnchor = useCallback(() => {
     const a = detectCurrentAnchor();
@@ -511,6 +835,7 @@ export function EbookReaderModal({
     const chapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
     if (loadedChapterKey !== chapterKey) return;
     const isChapterChanged = lastChapterKeyRef.current !== chapterKey;
+    const isScrollMode = !(viewMode === 'paginated' && !verticalMode);
     lastChapterKeyRef.current = chapterKey;
 
     if (!isChapterChanged && !pendingJumpRef.current && lastAnchorRef.current.pidx >= 0) {
@@ -519,42 +844,79 @@ export function EbookReaderModal({
         scrollPct: lastAnchorRef.current.scrollPct,
         flash: false,
       };
+    } else if (isScrollMode && !isChapterChanged && !pendingJumpRef.current && !pendingLandingRef.current) {
+      pendingJumpRef.current = { scrollPct: lastAnchorRef.current.scrollPct, flash: false };
     }
 
     if (viewMode === 'paginated' && !verticalMode) {
       measurePaginated();
-      if (typeof document !== 'undefined' && document.fonts?.ready) {
-        void document.fonts.ready.then(() => measurePaginated());
-      }
       return;
     }
 
     // Scroll / vertical mode: preserve anchor across settings changes; only reset to top on new chapter
     requestAnimationFrame(() => {
-      const el = scrollerRef.current;
-      if (!el) return;
-      if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
-      const pending = pendingJumpRef.current;
-      if (pending) {
-        pendingJumpRef.current = null;
-        const targetEl = locateTargetElement(pending);
-        if (targetEl) {
-          scrollToTargetElement(el, targetEl, false);
-          if (pending.flash) flashElement(targetEl);
-        } else if (pending.scrollPct && pending.scrollPct > 0) {
-          if (verticalMode) {
-            el.scrollLeft = -((pending.scrollPct / 100) * Math.max(0, el.scrollWidth - el.clientWidth));
-          } else {
-            el.scrollTop = (pending.scrollPct / 100) * Math.max(0, el.scrollHeight - el.clientHeight);
+      requestAnimationFrame(() => {
+        const el = scrollerRef.current;
+        if (!el) return;
+        if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
+        const pending = pendingJumpRef.current;
+        const landing = pendingLandingRef.current;
+        pendingLandingRef.current = null;
+        if (pending) {
+          pendingJumpRef.current = null;
+          const targetEl = locateTargetElement(pending);
+          if (targetEl) {
+            scrollToTargetElement(el, targetEl, false);
+            if (pending.flash) flashElement(targetEl);
+          } else if (pending.scrollPct && pending.scrollPct > 0) {
+            if (verticalMode) {
+              el.scrollLeft = -((pending.scrollPct / 100) * Math.max(0, el.scrollWidth - el.clientWidth));
+            } else {
+              el.scrollTop = (pending.scrollPct / 100) * Math.max(0, el.scrollHeight - el.clientHeight);
+            }
+            setScrollPct(pending.scrollPct);
+          } else if (landing === 'end') {
+            if (verticalMode) {
+              el.scrollLeft = -Math.max(0, el.scrollWidth - el.clientWidth);
+            } else {
+              el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+            }
+            setScrollPct(100);
           }
+        } else if (landing === 'end') {
+          if (verticalMode) {
+            el.scrollLeft = -Math.max(0, el.scrollWidth - el.clientWidth);
+          } else {
+            el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          }
+          setScrollPct(100);
+        } else if (isChapterChanged) {
+          el.scrollTop = 0;
+          el.scrollLeft = 0;
         }
-      } else if (isChapterChanged) {
-        el.scrollTop = 0;
-        el.scrollLeft = 0;
-      }
-      const a = detectCurrentAnchor();
-      setCurrentVisiblePidx(a.pidx);
-      lastAnchorRef.current = { pidx: a.pidx, scrollPct: lastAnchorRef.current.scrollPct };
+        const overflowY = el.scrollHeight - el.clientHeight;
+        const overflowX = el.scrollWidth - el.clientWidth;
+        let landingPct: number | null = null;
+        if (verticalMode) {
+          if (overflowX <= 1) {
+            landingPct = 100;
+          }
+        } else if (overflowY <= 1) {
+          landingPct = 100;
+        } else if (pending || landing === 'end') {
+          landingPct = verticalMode
+            ? parseFloat(((Math.abs(el.scrollLeft) / Math.max(1, overflowX)) * 100).toFixed(6))
+            : parseFloat(((el.scrollTop / Math.max(1, overflowY)) * 100).toFixed(6));
+        } else if (isChapterChanged) {
+          landingPct = 0;
+        }
+        if (landingPct !== null) {
+          setScrollPct(landingPct);
+        }
+        const a = detectCurrentAnchor();
+        setCurrentVisiblePidx(a.pidx);
+        lastAnchorRef.current = { pidx: a.pidx, scrollPct: landingPct ?? lastAnchorRef.current.scrollPct };
+      });
     });
   }, [
     active,
@@ -639,17 +1001,22 @@ export function EbookReaderModal({
   const persistProgress = useCallback(
     (pct: number) => {
       if (!active || !session?.bookId) return;
-      if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
+      if (pendingJumpRef.current) return;
+      if (pendingVolLandingRef.current) return;
       const isLastCh = chapterIdx >= Math.max(0, toc.length - 1) && !hasNextVolume;
       const isDone = isLastCh && pct >= 92;
+      const multiChapter = toc.length > 1;
       const paginatedMulti = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
       const payload: Record<string, unknown> = {
         book_id: session.bookId,
         chapter_id: activeVolId || 0,
         chapter_index: chapterIdx,
         chapter_title: hasVolumes && volumeTitle ? `${volumeTitle} · ${chapterTitle}` : chapterTitle,
-        page_index: paginatedMulti ? subPage : chapterIdx,
-        total_pages: Math.max(1, paginatedMulti ? subTotalPages : toc.length),
+        // Multi-chapter books report whole-book coordinates (chapter_index / chapter count)
+        // so BookCard's (page_index + 1) / total_pages never mistakes chapter 1 for 100%.
+        // Chapter-internal 0-100 scroll_pct remains exact for initialScrollPct restoration.
+        page_index: multiChapter ? chapterIdx : paginatedMulti ? subPage : 0,
+        total_pages: multiChapter ? Math.max(1, toc.length) : Math.max(1, paginatedMulti ? subTotalPages : 1),
         scroll_pct: Math.round(pct),
         status: isDone ? 'completed' : 'reading',
       };
@@ -684,6 +1051,7 @@ export function EbookReaderModal({
 
   useEffect(() => {
     if (!active || loading || loadedChapterKey !== currentChapterKey || toc.length === 0) return;
+    if (pendingJumpRef.current || pendingVolLandingRef.current) return;
     persistProgress(scrollPct);
   }, [active, loading, loadedChapterKey, currentChapterKey, scrollPct, persistProgress, toc.length]);
 
@@ -699,6 +1067,8 @@ export function EbookReaderModal({
     }
     if (hasVolumes && activeVolIndex > 0 && session?.volumes) {
       const prevVol = session.volumes[activeVolIndex - 1];
+      pendingJumpRef.current = null;
+      pendingVolLandingRef.current = 'end';
       setActiveVolId(prevVol.id);
       setChapterIdx(0);
       toast(`已切换至上一卷：${prevVol.title}`);
@@ -712,11 +1082,14 @@ export function EbookReaderModal({
     }
     if (chapterIdx + 1 < toc.length) {
       pendingJumpRef.current = null;
+      pendingLandingRef.current = 'start';
       setChapterIdx(c => c + 1);
       return;
     }
     if (hasNextVolume && session?.volumes) {
       const nextVol = session.volumes[activeVolIndex + 1];
+      pendingJumpRef.current = null;
+      pendingLandingRef.current = 'start';
       setActiveVolId(nextVol.id);
       setChapterIdx(0);
       toast(`已切换至下一卷：${nextVol.title}`);
@@ -725,7 +1098,26 @@ export function EbookReaderModal({
     toast('已读至本书末尾');
   }, [viewMode, verticalMode, subPage, subTotalPages, chapterIdx, toc.length, hasNextVolume, activeVolIndex, session?.volumes, toast]);
 
-  // Keyboard shortcuts: ONLY ← / → paging (+ Escape)
+  const toggleCurrentBookmarkRef = useRef<() => Promise<void>>(async () => {});
+
+  const toggleFullscreen = useCallback(() => {
+    if (typeof document === 'undefined') return;
+    if (document.fullscreenElement) {
+      void document.exitFullscreen().catch(() => {});
+    } else {
+      void document.documentElement.requestFullscreen().catch(() => {});
+    }
+  }, []);
+
+  const stepFontSize = useCallback(
+    (delta: number) => {
+      captureReadingAnchor();
+      setFontSize(s => Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, s + delta)));
+    },
+    [captureReadingAnchor],
+  );
+
+  // Keyboard shortcuts: ←/→, Space/PageDown/PageUp, +/-, F fullscreen, B bookmark (+ Escape)
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
@@ -744,17 +1136,47 @@ export function EbookReaderModal({
       if (activeEl?.getAttribute('role') === 'slider') return;
       if (e.key === 'ArrowRight') {
         e.preventDefault();
-        if (verticalMode) goPrev();
+        if (isRtlLayout) goPrev();
         else goNext();
       } else if (e.key === 'ArrowLeft') {
         e.preventDefault();
-        if (verticalMode) goNext();
+        if (isRtlLayout) goNext();
         else goPrev();
+      } else if (e.key === ' ' || e.code === 'Space' || e.key === 'PageDown') {
+        e.preventDefault();
+        if (isRtlLayout) goPrev();
+        else goNext();
+      } else if (e.key === 'PageUp') {
+        e.preventDefault();
+        if (isRtlLayout) goNext();
+        else goPrev();
+      } else if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        stepFontSize(1);
+      } else if (e.key === '-' || e.key === '_') {
+        e.preventDefault();
+        stepFontSize(-1);
+      } else if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        toggleFullscreen();
+      } else if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        void toggleCurrentBookmarkRef.current();
       }
     };
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
-  }, [active, drawerTab, styleOpen, verticalMode, onClose, goNext, goPrev]);
+  }, [
+    active,
+    drawerTab,
+    styleOpen,
+    isRtlLayout,
+    onClose,
+    goNext,
+    goPrev,
+    stepFontSize,
+    toggleFullscreen,
+  ]);
 
   // Mouse wheel in paginated mode (debounced ~210ms)
   useEffect(() => {
@@ -789,23 +1211,64 @@ export function EbookReaderModal({
     return () => el.removeEventListener('wheel', onWheel);
   }, [active, verticalMode, loading]);
 
-  const onScroll = () => {
+  const applyScrollMeasurement = useCallback(() => {
+    scrollThrottleRafRef.current = null;
     const el = scrollerRef.current;
     if (!el) return;
+    const overflowY = el.scrollHeight - el.clientHeight;
+    const overflowX = el.scrollWidth - el.clientWidth;
     let pct = 0;
     if (verticalMode) {
-      const maxS = Math.max(1, el.scrollWidth - el.clientWidth);
-      pct = Math.min(100, Math.max(0, (Math.abs(el.scrollLeft) / maxS) * 100));
+      if (overflowX <= 1) {
+        pct = 100;
+      } else {
+        const maxS = Math.max(1, overflowX);
+        pct = Math.min(100, Math.max(0, (Math.abs(el.scrollLeft) / maxS) * 100));
+      }
       setScrollPct(pct);
     } else {
-      const maxS = Math.max(1, el.scrollHeight - el.clientHeight);
-      pct = Math.min(100, Math.max(0, (el.scrollTop / maxS) * 100));
+      if (overflowY <= 1) {
+        pct = 100;
+      } else {
+        const maxS = Math.max(1, overflowY);
+        pct = Math.min(100, Math.max(0, (el.scrollTop / maxS) * 100));
+      }
       setScrollPct(pct);
     }
     const a = detectCurrentAnchor();
     setCurrentVisiblePidx(a.pidx);
     lastAnchorRef.current = { pidx: a.pidx, scrollPct: pct };
-  };
+  }, [verticalMode, detectCurrentAnchor]);
+
+  useEffect(() => {
+    if (searchPulse === 0) return;
+    applyScrollMeasurement();
+  }, [searchPulse, applyScrollMeasurement]);
+
+  // rAF + 150ms trailing throttle for scroll anchor detection
+  const onScroll = useCallback(() => {
+    if (scrollThrottleRafRef.current === null) {
+      scrollThrottleRafRef.current = requestAnimationFrame(applyScrollMeasurement);
+    }
+    if (scrollThrottleTimerRef.current !== null) {
+      window.clearTimeout(scrollThrottleTimerRef.current);
+    }
+    scrollThrottleTimerRef.current = window.setTimeout(() => {
+      scrollThrottleTimerRef.current = null;
+      const run = () => {
+        if (scrollThrottleRafRef.current !== null) {
+          cancelAnimationFrame(scrollThrottleRafRef.current);
+          scrollThrottleRafRef.current = null;
+        }
+        applyScrollMeasurement();
+      };
+      if (typeof requestAnimationFrame === 'function') {
+        requestAnimationFrame(run);
+      } else {
+        run();
+      }
+    }, 150);
+  }, [applyScrollMeasurement]);
 
   // Check if current visible paragraph / subpage already has a bookmark (#7)
   const activeBookmark = useMemo(() => {
@@ -855,6 +1318,7 @@ export function EbookReaderModal({
       toast(e instanceof Error ? e.message : String(e));
     }
   };
+  toggleCurrentBookmarkRef.current = toggleCurrentBookmark;
 
   const deleteBookmark = async (bmId: number) => {
     if (!session?.bookId) return;
@@ -867,19 +1331,37 @@ export function EbookReaderModal({
   };
 
   const jumpToTarget = useCallback(
-    (targetChIdx: number, jump: PendingJump, targetVolId?: number) => {
+    (targetChIdx: number, jump: PendingJump, targetVolId?: number, highlightQuery?: string) => {
       const needVolSwitch = Boolean(targetVolId && targetVolId !== activeVolId);
       const sameChapter = !needVolSwitch && targetChIdx === chapterIdx;
+      const targetChapterKey = `${session?.bookId || 0}:${targetVolId || activeVolId || 0}:${targetChIdx}`;
+      if (highlightQuery && typeof jump.paragraphIndex === 'number') {
+        searchHighlightRef.current = {
+          pidx: jump.paragraphIndex,
+          query: highlightQuery,
+          chapterKey: targetChapterKey,
+        };
+      } else if (!highlightQuery) {
+        searchHighlightRef.current = null;
+      }
       setDrawerTab(null);
       if (sameChapter) {
         if (viewMode === 'paginated' && !verticalMode) {
           pendingJumpRef.current = jump;
           measurePaginated();
+          if (highlightQuery && typeof jump.paragraphIndex === 'number') {
+            requestAnimationFrame(() => {
+              applySearchHighlight(jump.paragraphIndex as number, highlightQuery, targetChapterKey, pageContentRef.current);
+            });
+          }
         } else {
           const el = locateTargetElement(jump);
           if (el) {
             if (scrollerRef.current) scrollToTargetElement(scrollerRef.current, el, true);
             if (jump.flash) flashElement(el);
+            if (highlightQuery && typeof jump.paragraphIndex === 'number') {
+              applySearchHighlight(jump.paragraphIndex, highlightQuery, targetChapterKey, scrollContentRef.current);
+            }
           } else if (typeof jump.scrollPct === 'number' && scrollerRef.current) {
             const sc = scrollerRef.current;
             if (verticalMode) {
@@ -892,21 +1374,42 @@ export function EbookReaderModal({
         return;
       }
       pendingJumpRef.current = jump;
+      pendingVolLandingRef.current = null;
+      pendingLandingRef.current = null;
       if (needVolSwitch && targetVolId) setActiveVolId(targetVolId);
       setChapterIdx(targetChIdx);
     },
-    [activeVolId, chapterIdx, viewMode, verticalMode, measurePaginated, locateTargetElement, scrollToTargetElement, flashElement],
+    [
+      activeVolId,
+      chapterIdx,
+      viewMode,
+      verticalMode,
+      measurePaginated,
+      locateTargetElement,
+      scrollToTargetElement,
+      flashElement,
+      applySearchHighlight,
+      session?.bookId,
+    ],
   );
 
   const runSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
-    if (!session?.bookId || !searchQ.trim()) return;
+    if (!session?.bookId || !searchQ.trim()) {
+      setSearchHits([]);
+      setSearchedQ('');
+      return;
+    }
+    const query = searchQ.trim();
     setSearching(true);
     try {
-      const res = await api.ebookSearch(session.bookId, searchQ.trim(), activeVolId || undefined);
-      setSearchHits(res.hits || []);
-      if ((res.hits || []).length === 0) toast('未检索到匹配正文');
+      const res = await api.ebookSearch(session.bookId, query, activeVolId || undefined);
+      const hits = res.hits || [];
+      setSearchHits(hits);
+      setSearchedQ(query);
+      if (hits.length === 0) toast('未检索到匹配正文');
     } catch (err) {
+      setSearchedQ(query);
       toast(err instanceof Error ? err.message : String(err));
     } finally {
       setSearching(false);
@@ -974,10 +1477,10 @@ export function EbookReaderModal({
     if (viewMode === 'paginated' && !verticalMode) {
       const rel = clientX / w;
       if (rel < 0.28) {
-        if (isRtlDefault) goNext();
+        if (isRtlLayout) goNext();
         else goPrev();
       } else if (rel > 0.72) {
-        if (isRtlDefault) goPrev();
+        if (isRtlLayout) goPrev();
         else goNext();
       } else {
         setChromeVisible(v => !v);
@@ -1032,8 +1535,13 @@ export function EbookReaderModal({
       window.setTimeout(() => {
         suppressTapRef.current = false;
       }, 280);
-      if (dx < 0) goNext();
-      else goPrev();
+      if (isRtlLayout) {
+        if (dx < 0) goPrev();
+        else goNext();
+      } else {
+        if (dx < 0) goNext();
+        else goPrev();
+      }
     }
   };
 
@@ -1042,7 +1550,7 @@ export function EbookReaderModal({
     const rect = progBarRef.current?.getBoundingClientRect();
     if (!rect || !rect.width) return 0;
     let ratio = Math.min(1, Math.max(0, (clientX - rect.left) / rect.width));
-    if (isRtlDefault || verticalMode) ratio = 1 - ratio;
+    if (isRtlLayout) ratio = 1 - ratio;
     if (viewMode === 'paginated' && !verticalMode && subTotalPages > 1) {
       return Math.round(ratio * (subTotalPages - 1));
     }
@@ -1054,9 +1562,20 @@ export function EbookReaderModal({
       setSubPage(Math.max(0, Math.min(subTotalPages - 1, idx)));
     } else if (toc.length > 0) {
       pendingJumpRef.current = null;
+      pendingVolLandingRef.current = null;
+      pendingLandingRef.current = null;
       setChapterIdx(Math.max(0, Math.min(toc.length - 1, idx)));
     }
   };
+
+  // Auto-center active chapter in TOC drawer when opened
+  useEffect(() => {
+    if (drawerTab !== 'toc' || tocSubTab !== 'chapters') return;
+    const raf = requestAnimationFrame(() => {
+      tocActiveItemRef.current?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+    });
+    return () => cancelAnimationFrame(raf);
+  }, [drawerTab, tocSubTab, chapterIdx, toc.length]);
 
   if (!active || !session) return null;
 
@@ -1066,7 +1585,7 @@ export function EbookReaderModal({
   const progTotal = isPaginatedMulti ? Math.max(1, subTotalPages) : Math.max(1, toc.length);
   const progPct =
     progTotal <= 1 ? 100 : Math.min(100, Math.max(0, (displayVal / (progTotal - 1)) * 100));
-  const rtlBar = isRtlDefault || verticalMode;
+  const rtlBar = isRtlLayout;
 
   return createPortal(
     <div
@@ -1088,8 +1607,8 @@ export function EbookReaderModal({
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-bar-top shrink-0 flex items-center justify-between gap-2 px-3 sm:px-4 h-[54px] border-b border-t-[3px] border-t-[#f3c704] z-20 transition-colors duration-200"
-          style={{ background: pal.barBg, borderBottomColor: pal.border }}
+          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md flex items-center justify-between gap-2 px-3 sm:px-4 h-[54px] border-b border-t-[3px] border-t-[#f3c704] transition-colors duration-200"
+          style={{ background: `${pal.barBg}eb`, borderBottomColor: pal.border }}
         >
           <div className="flex items-center gap-2 min-w-0">
             <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[#f3c704] text-[#181a1f] shrink-0">
@@ -1166,7 +1685,7 @@ export function EbookReaderModal({
             touchRef.current.active = false;
             setDragX(0);
           }}
-          className="flex-1 min-h-0 w-full flex flex-col justify-center overflow-hidden relative"
+          className="flex-1 w-full h-full min-h-0 flex flex-col justify-center overflow-hidden relative"
           style={{ padding: `18px ${Math.min(marginPx, Math.floor(winWidth * 0.22))}px 14px` }}
         >
           <div
@@ -1177,7 +1696,7 @@ export function EbookReaderModal({
             <div
               ref={pageContentRef}
               onClick={handleArticleClick}
-              onLoadCapture={measurePaginated}
+              onLoadCapture={scheduleMeasurePaginated}
               style={{
                 height: `${vpSize.h}px`,
                 columnWidth: `${colWidth}px`,
@@ -1210,7 +1729,7 @@ export function EbookReaderModal({
           onScroll={onScroll}
           onMouseDown={handleStageMouseDown}
           onClick={handleStageTap}
-          className={`flex-1 min-h-0 py-6 sm:py-10 ${
+          className={`flex-1 w-full h-full min-h-0 py-6 sm:py-10 ${
             verticalMode ? 'overflow-x-auto overflow-y-hidden ef-ebook-vertical' : 'overflow-y-auto overflow-x-hidden'
           }`}
           style={{
@@ -1219,6 +1738,7 @@ export function EbookReaderModal({
           }}
         >
           <div
+            ref={scrollContentRef}
             onClick={handleArticleClick}
             className="mx-auto"
             style={{
@@ -1238,8 +1758,8 @@ export function EbookReaderModal({
       {chromeVisible && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-bar-bottom shrink-0 px-3 sm:px-5 py-2.5 border-t flex flex-col gap-2 z-20 transition-colors duration-200"
-          style={{ background: pal.barBg, borderTopColor: pal.border }}
+          className="ef-anim-bar-bottom absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md px-3 sm:px-5 py-2.5 border-t flex flex-col gap-2 transition-colors duration-200"
+          style={{ background: `${pal.barBg}eb`, borderTopColor: pal.border }}
         >
           <div className="flex items-center gap-3">
             <span className="ef-mono text-[11px] font-bold opacity-80 shrink-0 min-w-[78px] tabular-nums">
@@ -1664,6 +2184,7 @@ export function EbookReaderModal({
                   toc.map(item => (
                     <button
                       key={item.index}
+                      ref={item.index === chapterIdx ? tocActiveItemRef : undefined}
                       type="button"
                       onClick={() => {
                         pendingJumpRef.current = null;
@@ -1755,8 +2276,20 @@ export function EbookReaderModal({
                   onEnter={() => void runSearch()}
                   placeholder="输入关键词检索正文..."
                 />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={searching}
+                  onClick={() => void runSearch()}
+                  className="ml-1.5 shrink-0"
+                >
+                  搜索
+                </Button>
                 {searching && <span className="ef-mono text-[10.5px] opacity-65 shrink-0">检索中</span>}
               </div>
+              {!searching && searchedQ && searchHits.length === 0 && (
+                <div className="py-8 text-center text-[12px] opacity-65">未找到匹配内容</div>
+              )}
               {searchHits.map((h, i) => (
                 <button
                   key={`${h.chapter_index}-${h.paragraph_index}-${i}`}
@@ -1765,7 +2298,7 @@ export function EbookReaderModal({
                     jumpToTarget(h.chapter_index, {
                       paragraphIndex: h.paragraph_index,
                       flash: true,
-                    })
+                    }, undefined, searchedQ || searchQ)
                   }
                   className="ef-pressable shrink-0 text-left p-2.5 border cursor-pointer hover:border-[#f3c704]"
                   style={{ borderColor: pal.border, background: 'transparent', color: pal.fg }}

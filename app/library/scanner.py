@@ -1,15 +1,20 @@
 import json
+import logging
 import os
 import re
 import threading
 import time
+import zipfile
 from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from typing import Any
 
 from .. import config, db
 from ..core import thumb_cache
 from . import archive_engine, ebook_engine
+
+logger = logging.getLogger(__name__)
 
 _scan_lock = threading.Lock()
 _scan_state: dict[str, Any] = {
@@ -21,6 +26,22 @@ _scan_state: dict[str, Any] = {
     "updated": 0,
     "removed": 0,
     "errors": [],
+}
+
+SCAN_BATCH_SIZE = 25
+_DEFAULT_SCAN_WORKERS = 4
+_MAX_SCAN_WORKERS = 16
+_AUXILIARY_SUBDIR_NAMES = {
+    "extras",
+    "extra",
+    "notes",
+    "note",
+    "bonus",
+    "@eadir",
+    ".@__thumb",
+    "__macosx",
+    "thumbnails",
+    "thumbs",
 }
 
 _LANG_MAP = {"C": "ZH", "J": "JA", "E": "EN"}
@@ -279,6 +300,112 @@ def _is_sidecar_poster_file(path: Path) -> bool:
     return bool(_POSTER_SUFFIX_RE.match(path.stem))
 
 
+def _poster_fingerprint(file_path: Path) -> tuple[str, float]:
+    poster = _find_sidecar_poster_path(file_path)
+    if not poster:
+        return "", 0.0
+    try:
+        return poster, float(Path(poster).stat().st_mtime)
+    except OSError:
+        return poster, 0.0
+
+
+def _manga_work_fingerprint(work_dir: Path) -> float:
+    """Include root files, immediate children, and top-level chapter files in one stable mtime."""
+    mtimes = [work_dir.stat().st_mtime]
+    try:
+        for p in work_dir.rglob("*"):
+            if p == work_dir or p.name.startswith("."):
+                continue
+            try:
+                if p == work_dir:
+                    continue
+                mtimes.append(p.stat().st_mtime)
+            except OSError:
+                pass
+    except OSError:
+        pass
+    return max(mtimes) if mtimes else 0.0
+
+
+def _is_auxiliary_subdir(path: Path) -> bool:
+    name = path.name.strip().lower()
+    if name in _AUXILIARY_SUBDIR_NAMES:
+        return True
+    # Ignore metadata/system folders (including macOS AppleDouble-ish @eadir packs).
+    if name.startswith((".", "__")) or name in ("@eadir", "@__thumb"):
+        return True
+    return False
+
+
+def _dir_contains_image(path: Path) -> bool:
+    try:
+        for f in path.iterdir():
+            if f.is_file() and archive_engine.is_image_name(f.name) and not _is_sidecar_poster_file(f):
+                return True
+    except OSError:
+        return False
+    return False
+
+
+def _dir_is_empty(path: Path) -> bool:
+    try:
+        next(path.iterdir())
+        return False
+    except StopIteration:
+        return True
+    except OSError:
+        return True
+
+
+def _effective_chapter_subdirs(child_dirs: list[Path]) -> tuple[list[Path], list[Path]]:
+    image_dirs: list[Path] = []
+    auxiliary_dirs: list[Path] = []
+    for d in child_dirs:
+        if _is_auxiliary_subdir(d) or _dir_is_empty(d):
+            auxiliary_dirs.append(d)
+            continue
+        if _dir_contains_image(d):
+            image_dirs.append(d)
+        else:
+            auxiliary_dirs.append(d)
+    return image_dirs, auxiliary_dirs
+
+
+def _is_manga_directory_with_chapters(child_dirs: list[Path]) -> bool:
+    """True for chapter-subdirectory manga while ignoring common auxiliary/empty folders."""
+    if not child_dirs:
+        return False
+    image_dirs: list[Path] = []
+    other_valid_dirs: list[Path] = []
+    for d in child_dirs:
+        if _is_auxiliary_subdir(d) or _dir_is_empty(d):
+            continue
+        if _dir_contains_image(d):
+            image_dirs.append(d)
+        else:
+            other_valid_dirs.append(d)
+    if not image_dirs:
+        return False
+    # Common auxiliary/empty dirs are filtered out. Treat as one multi-chapter
+    # manga when image-bearing chapter folders dominate remaining valid content.
+    return len(image_dirs) >= len(other_valid_dirs)
+
+def _dir_has_direct_work_media(path: Path) -> bool:
+    """Flat-mode work detection: direct media files only, never nested categories."""
+    try:
+        entries = list(path.iterdir())
+    except OSError:
+        return False
+    for entry in entries:
+        if entry.is_file():
+            if entry.suffix.lower() in config.ARCHIVE_EXTS or entry.suffix.lower() == ".pdf":
+                return True
+            if archive_engine.is_image_name(entry.name) and not _is_sidecar_poster_file(entry):
+                return True
+    return False
+
+
 def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[dict[str, Any]], now: int) -> None:
     """Update existing chapter rows in place by (file_path, sort_order) so user_progress.chapter_id never breaks."""
     existing_rows = wconn.execute(
@@ -380,6 +507,7 @@ def _upsert_book_and_chapters(
     total_pages_override: int | None = None,
     publisher: str = "",
     isbn: str = "",
+    commit: bool = True,
 ) -> str:
     now = int(time.time())
     conn = db.get_conn()
@@ -403,7 +531,8 @@ def _upsert_book_and_chapters(
     clean_tags = list(dict.fromkeys([t for t in tags if t]))[:16]
     final_lang = lang or ebook_engine.detect_script_language(title) or "ZH"
 
-    with db.write_tx() as wconn:
+    wconn = conn
+    with db._write_lock:
         if existing:
             book_id = int(existing["id"])
             manual = bool(existing["manual_override"])
@@ -510,6 +639,13 @@ def _upsert_book_and_chapters(
             book_id = int(cur.lastrowid)
             _sync_chapters_preserving_ids(wconn, book_id, chapters_data, now)
             action = "added"
+        db.sync_book_fts(wconn, book_id)
+        if commit:
+            try:
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
     if old_cover_key and old_cover_key != cover_key:
         try:
             (config.THUMBS_DIR / f"{old_cover_key}.webp").unlink(missing_ok=True)
@@ -518,37 +654,50 @@ def _upsert_book_and_chapters(
     return action
 
 
-def _scan_single_file(
+def _parse_single_file(
     file_path: Path,
     force: bool,
-    seen_paths: set[str],
     *,
     library_name: str = "",
     category: str = "",
     collection: str = "",
     kind_hint: str = "auto",
-) -> str | None:
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Parse an archive/ebook file without writing to SQLite.
+
+    Returns (seen_keys, upsert_kwargs). ``seen_keys`` is populated even when the
+    file is unchanged so incremental scans can safely prune removed works.
+    """
     ext = file_path.suffix.lower()
     if ext not in config.ARCHIVE_EXTS and ext not in config.EBOOK_EXTS:
-        return None
+        return [], None
 
     rp = str(file_path.resolve())
-    seen_paths.add(rp)
-    st = file_path.stat()
+    seen_keys = [rp]
+    try:
+        st = file_path.stat()
+    except OSError as exc:
+        logger.warning("无法读取文件状态，跳过 %s: %s", file_path, exc)
+        return seen_keys, None
+    poster_path, poster_mtime = _poster_fingerprint(file_path)
+    comp_mtime = max(float(st.st_mtime), float(poster_mtime))
     existing = db.get_conn().execute(
-        "SELECT dir_mtime, size_bytes, library_name, category, collection, lang FROM books WHERE root_path = ?", (rp,)
+        "SELECT dir_mtime, size_bytes, cover_path, library_name, category, collection, lang "
+        "FROM books WHERE root_path = ?",
+        (rp,),
     ).fetchone()
     if (
         existing
         and not force
-        and abs(float(existing["dir_mtime"]) - st.st_mtime) < 0.5
+        and abs(float(existing["dir_mtime"]) - comp_mtime) < 0.5
         and int(existing["size_bytes"]) == st.st_size
+        and str(existing["cover_path"] or "") == poster_path
         and str(existing["library_name"]) == library_name
         and str(existing["category"]) == category
         and str(existing["collection"]) == collection
         and str(existing["lang"]) != ""
     ):
-        return None
+        return seen_keys, None
 
     fmt = ext.lstrip(".")
     parsed = parse_ebook_name(file_path.stem, category=category, is_series=False)
@@ -561,13 +710,25 @@ def _scan_single_file(
     rating_age = parsed["rating_age"]
     lang = parsed["lang"]
     publish_date = parsed["publish_date"]
-    cover_path = _find_sidecar_poster_path(file_path)
+    cover_path = poster_path
     chapters_data: list[dict[str, Any]] = []
     total_pages_override: int | None = None
 
     if ext in config.ARCHIVE_EXTS:
         kind = "ebook" if kind_hint == "ebook" else "manga"
-        ci = archive_engine.read_comic_info(file_path, fmt)
+        try:
+            ci = archive_engine.read_comic_info(file_path, fmt)
+            pages = archive_engine.list_pages(file_path, fmt)
+            if not pages:
+                logger.warning("跳过无有效页面的归档: %s", file_path)
+                return seen_keys, None
+            solid = archive_engine.is_solid_archive(file_path, fmt)
+        except (zipfile.BadZipFile, RuntimeError, PermissionError, OSError, ValueError) as exc:
+            logger.warning("跳过损坏或加密归档 %s: %s", file_path, exc)
+            return seen_keys, None
+        except Exception as exc:
+            logger.warning("读取归档失败，跳过 %s: %s", file_path, exc)
+            return seen_keys, None
         if ci.get("title"):
             title = ci["title"]
         if ci.get("author"):
@@ -576,10 +737,6 @@ def _scan_single_file(
         tags.extend(ci.get("tags") or [])
         if ci.get("rating_age"):
             rating_age = ci["rating_age"]
-        pages = archive_engine.list_pages(file_path, fmt)
-        if not pages:
-            return None
-        solid = archive_engine.is_solid_archive(file_path, fmt)
         chapters_data.append(
             {
                 "title": title,
@@ -663,33 +820,57 @@ def _scan_single_file(
                 }
             )
     else:
-        return None
+        return [], None
 
-    return _upsert_book_and_chapters(
-        kind=kind,
-        fmt=fmt,
-        title=title,
-        original_title=file_path.stem,
-        author=author,
-        description=description,
-        tags=tags,
-        rating_age=rating_age,
+    return seen_keys, {
+        "kind": kind,
+        "fmt": fmt,
+        "title": title,
+        "original_title": file_path.stem,
+        "author": author,
+        "description": description,
+        "tags": tags,
+        "rating_age": rating_age,
+        "library_name": library_name,
+        "category": category,
+        "collection": collection,
+        "lang": lang,
+        "publish_date": publish_date,
+        "is_multi_volume": False,
+        "root_path": rp,
+        "cover_path": cover_path,
+        "dir_mtime": comp_mtime,
+        "size_bytes": st.st_size,
+        "chapters_data": chapters_data,
+        "total_pages_override": total_pages_override,
+        "publisher": publisher,
+        "isbn": isbn,
+    }
+
+
+def _scan_single_file(
+    file_path: Path,
+    force: bool,
+    seen_paths: set[str],
+    *,
+    library_name: str = "",
+    category: str = "",
+    collection: str = "",
+    kind_hint: str = "auto",
+    commit: bool = True,
+) -> str | None:
+    seen_keys, payload = _parse_single_file(
+        file_path,
+        force,
         library_name=library_name,
         category=category,
         collection=collection,
-        lang=lang,
-        publish_date=publish_date,
-        is_multi_volume=False,
-        root_path=rp,
-        cover_path=cover_path,
-        dir_mtime=st.st_mtime,
-        size_bytes=st.st_size,
-        chapters_data=chapters_data,
-        total_pages_override=total_pages_override,
-        publisher=publisher,
-        isbn=isbn,
+        kind_hint=kind_hint,
     )
-
+    seen_paths.update(seen_keys)
+    if not payload:
+        return None
+    return _upsert_book_and_chapters(**payload, commit=commit)
 
 def _scan_multi_volume_ebook_dir(
     series_dir: Path,
@@ -700,6 +881,7 @@ def _scan_multi_volume_ebook_dir(
     library_name: str = "",
     category: str = "",
     collection: str = "",
+    commit: bool = True,
 ) -> str | None:
     rp = str(series_dir.resolve())
     seen_paths.add(rp)
@@ -814,10 +996,16 @@ def _scan_multi_volume_ebook_dir(
         total_pages_override=est_pages_sum,
         publisher=publisher,
         isbn=isbn,
+        commit=commit,
     )
 
 
-def _collect_work_dir_chapters(work_dir: Path, title_label: str) -> list[dict[str, Any]]:
+def _collect_work_dir_chapters(
+    work_dir: Path,
+    title_label: str,
+    *,
+    include_chapter_subdirs: bool = True,
+) -> list[dict[str, Any]]:
     rp = str(work_dir.resolve())
     entries = list(work_dir.iterdir())
     direct_imgs = [
@@ -829,7 +1017,7 @@ def _collect_work_dir_chapters(work_dir: Path, title_label: str) -> list[dict[st
     child_dirs = [p for p in entries if p.is_dir() and not p.name.startswith(".")]
     chapter_subdirs = [
         d for d in child_dirs
-        if any(f.is_file() and archive_engine.is_image_name(f.name) for f in d.iterdir())
+        if include_chapter_subdirs and not _is_auxiliary_subdir(d) and _dir_contains_image(d)
     ]
 
     chapters_data: list[dict[str, Any]] = []
@@ -894,33 +1082,31 @@ def _collect_work_dir_chapters(work_dir: Path, title_label: str) -> list[dict[st
     return chapters_data
 
 
-def _scan_manga_work_dir(
+def _parse_manga_work_dir(
     work_dir: Path,
     force: bool,
-    seen_paths: set[str],
     *,
     library_name: str = "",
     category: str = "",
     collection: str = "",
-) -> str | None:
+    allow_chapter_subdirs: bool = True,
+) -> tuple[list[str], dict[str, Any] | None]:
     rp = str(work_dir.resolve())
-    entries = list(work_dir.iterdir())
+    seen_keys = [rp]
+    try:
+        entries = list(work_dir.iterdir())
+    except OSError as exc:
+        logger.warning("无法读取漫画文件夹，跳过 %s: %s", work_dir, exc)
+        return seen_keys, None
     has_media = any(
         (p.is_file() and (archive_engine.is_image_name(p.name) or p.suffix.lower() in config.ARCHIVE_EXTS or p.suffix.lower() == ".pdf"))
         or (p.is_dir() and not p.name.startswith("."))
         for p in entries
     )
     if not has_media:
-        return None
+        return seen_keys, None
 
-    mtimes = [work_dir.stat().st_mtime]
-    for p in entries:
-        if not p.name.startswith("."):
-            try:
-                mtimes.append(p.stat().st_mtime)
-            except OSError:
-                pass
-    comp_mtime = max(mtimes)
+    comp_mtime = _manga_work_fingerprint(work_dir)
     existing = db.get_conn().execute(
         "SELECT dir_mtime, library_name, collection, lang FROM books WHERE root_path = ?", (rp,)
     ).fetchone()
@@ -932,15 +1118,17 @@ def _scan_manga_work_dir(
         and str(existing["collection"]) == collection
         and str(existing["lang"]) != ""
     ):
-        seen_paths.add(rp)
-        return None
+        return seen_keys, None
 
     parsed = parse_manga_work_name(work_dir.name, collection=collection)
-    chapters_data = _collect_work_dir_chapters(work_dir, parsed["title"])
+    chapters_data = _collect_work_dir_chapters(
+        work_dir,
+        parsed["title"],
+        include_chapter_subdirs=allow_chapter_subdirs,
+    )
     if not chapters_data:
-        return None
+        return seen_keys, None
 
-    seen_paths.add(rp)
     ci = archive_engine.read_comic_info(work_dir, "dir")
     if not ci:
         for ch in chapters_data:
@@ -966,48 +1154,85 @@ def _scan_manga_work_dir(
     fmts = [c["format"] for c in chapters_data]
     primary_fmt = fmts[0] if all(f == fmts[0] for f in fmts) else ("dir" if "dir" in fmts else fmts[0])
     total_size = sum(int(c["size_bytes"]) for c in chapters_data)
-    return _upsert_book_and_chapters(
-        kind="manga",
-        fmt=primary_fmt,
-        title=title,
-        original_title=work_dir.name,
-        author=author,
-        description=description,
-        tags=tags,
-        rating_age=rating_age,
-        library_name=library_name,
-        category=final_category,
-        collection=collection,
-        lang=parsed["lang"],
-        publish_date=parsed["publish_date"],
-        is_multi_volume=len(chapters_data) > 1,
-        root_path=rp,
-        cover_path=cover_path,
-        dir_mtime=comp_mtime,
-        size_bytes=total_size,
-        chapters_data=chapters_data,
-    )
+    return seen_keys, {
+        "kind": "manga",
+        "fmt": primary_fmt,
+        "title": title,
+        "original_title": work_dir.name,
+        "author": author,
+        "description": description,
+        "tags": tags,
+        "rating_age": rating_age,
+        "library_name": library_name,
+        "category": final_category,
+        "collection": collection,
+        "lang": parsed["lang"],
+        "publish_date": parsed["publish_date"],
+        "is_multi_volume": len(chapters_data) > 1,
+        "root_path": rp,
+        "cover_path": cover_path,
+        "dir_mtime": comp_mtime,
+        "size_bytes": total_size,
+        "chapters_data": chapters_data,
+    }
 
 
-def _scan_manga_multi_volume_group(
-    parent_dir: Path,
-    base_title: str,
-    vol_items: list[tuple[Path, dict[str, Any], str]],
+def _scan_manga_work_dir(
+    work_dir: Path,
     force: bool,
     seen_paths: set[str],
     *,
     library_name: str = "",
     category: str = "",
     collection: str = "",
+    commit: bool = True,
+    allow_chapter_subdirs: bool = True,
 ) -> str | None:
-    """Merge sibling volume directories (e.g. 第01巻..第05巻) into 1 multi-volume manga book."""
-    vol_items.sort(key=lambda x: archive_engine.natural_sort_key(x[2] or x[1]["title"]))
+    seen_keys, payload = _parse_manga_work_dir(
+        work_dir,
+        force,
+        library_name=library_name,
+        category=category,
+        collection=collection,
+        allow_chapter_subdirs=allow_chapter_subdirs,
+    )
+    seen_paths.update(seen_keys)
+    if not payload:
+        return None
+    return _upsert_book_and_chapters(**payload, commit=commit)
+
+def _parse_manga_multi_volume_group(
+    parent_dir: Path,
+    base_title: str,
+    vol_items: list[tuple[Path, dict[str, Any], str]],
+    force: bool,
+    *,
+    library_name: str = "",
+    category: str = "",
+    collection: str = "",
+) -> tuple[list[str], dict[str, Any] | None]:
+    """Parse sibling volume directories (e.g. 第01巻..第05巻) into 1 multi-volume manga book."""
+    vol_items = sorted(vol_items, key=lambda x: archive_engine.natural_sort_key(x[2] or x[1]["title"]))
     first_parsed = vol_items[0][1]
     series_key = f"{first_parsed['lang']}|{first_parsed['author']}|{first_parsed['category']}|{base_title}"
     rp = f"{parent_dir.resolve()}::series::{series_key}"
-    seen_paths.add(rp)
+    seen_keys = [rp]
 
-    mtimes = [parent_dir.stat().st_mtime] + [d.stat().st_mtime for d, _, _ in vol_items]
+    def _vol_latest_mtime(vdir: Path) -> float:
+        latest = vdir.stat().st_mtime
+        try:
+            for p in vdir.rglob("*"):
+                if p.name.startswith("."):
+                    continue
+                try:
+                    latest = max(latest, p.stat().st_mtime)
+                except OSError:
+                    pass
+        except OSError:
+            pass
+        return latest
+
+    mtimes = [parent_dir.stat().st_mtime] + [_vol_latest_mtime(d) for d, _, _ in vol_items]
     comp_mtime = max(mtimes)
     existing = db.get_conn().execute(
         "SELECT dir_mtime, library_name, collection, chapter_count, lang FROM books WHERE root_path = ?", (rp,)
@@ -1021,7 +1246,7 @@ def _scan_manga_multi_volume_group(
         and int(existing["chapter_count"]) >= len(vol_items)
         and str(existing["lang"]) != ""
     ):
-        return None
+        return seen_keys, None
 
     chapters_data: list[dict[str, Any]] = []
     pub_dates: list[str] = []
@@ -1057,35 +1282,60 @@ def _scan_manga_multi_volume_group(
             chapters_data.append(sch)
 
     if not chapters_data:
-        return None
+        return seen_keys, None
 
     fmts = [c["format"] for c in chapters_data]
     primary_fmt = fmts[0] if all(f == fmts[0] for f in fmts) else ("dir" if "dir" in fmts else fmts[0])
     total_size = sum(int(c["size_bytes"]) for c in chapters_data)
     latest_pub = max(pub_dates) if pub_dates else ""
+    return seen_keys, {
+        "kind": "manga",
+        "fmt": primary_fmt,
+        "title": base_title,
+        "original_title": vol_items[0][0].name,
+        "author": first_parsed.get("author") or ("" if collection.startswith("#") else collection),
+        "description": description,
+        "tags": tags,
+        "rating_age": rating_age,
+        "library_name": library_name,
+        "category": first_parsed.get("category") or category,
+        "collection": collection,
+        "lang": first_parsed.get("lang") or "",
+        "publish_date": latest_pub,
+        "is_multi_volume": True,
+        "root_path": rp,
+        "cover_path": cover_path,
+        "dir_mtime": comp_mtime,
+        "size_bytes": total_size,
+        "chapters_data": chapters_data,
+    }
 
-    return _upsert_book_and_chapters(
-        kind="manga",
-        fmt=primary_fmt,
-        title=base_title,
-        original_title=vol_items[0][0].name,
-        author=first_parsed.get("author") or ("" if collection.startswith("#") else collection),
-        description=description,
-        tags=tags,
-        rating_age=rating_age,
+
+def _scan_manga_multi_volume_group(
+    parent_dir: Path,
+    base_title: str,
+    vol_items: list[tuple[Path, dict[str, Any], str]],
+    force: bool,
+    seen_paths: set[str],
+    *,
+    library_name: str = "",
+    category: str = "",
+    collection: str = "",
+    commit: bool = True,
+) -> str | None:
+    seen_keys, payload = _parse_manga_multi_volume_group(
+        parent_dir,
+        base_title,
+        vol_items,
+        force,
         library_name=library_name,
-        category=first_parsed.get("category") or category,
+        category=category,
         collection=collection,
-        lang=first_parsed.get("lang") or "",
-        publish_date=latest_pub,
-        is_multi_volume=True,
-        root_path=rp,
-        cover_path=cover_path,
-        dir_mtime=comp_mtime,
-        size_bytes=total_size,
-        chapters_data=chapters_data,
     )
-
+    seen_paths.update(seen_keys)
+    if not payload:
+        return None
+    return _upsert_book_and_chapters(**payload, commit=commit)
 
 def _record_result(res: str | None, stats: dict[str, Any]) -> None:
     stats["scanned"] += 1
@@ -1100,7 +1350,21 @@ def _record_result(res: str | None, stats: dict[str, Any]) -> None:
             _scan_state["updated"] = stats["updated"]
 
 
-def _walk_works_container(
+def _scan_worker_count() -> int:
+    raw = os.environ.get("SCAN_WORKERS")
+    if raw is None:
+        try:
+            raw = str(db.get_settings().get("scan_workers") or "")
+        except Exception:
+            raw = ""
+    try:
+        n = int(raw or _DEFAULT_SCAN_WORKERS)
+    except (TypeError, ValueError):
+        n = _DEFAULT_SCAN_WORKERS
+    return max(1, min(_MAX_SCAN_WORKERS, n))
+
+
+def _scan_candidates(
     root: Path,
     force: bool,
     seen: set[str],
@@ -1108,87 +1372,120 @@ def _walk_works_container(
     *,
     library_name: str,
     kind_hint: str,
+    structure: str,
     category: str,
     collection: str,
 ) -> None:
-    """Scan a collection/works directory with automatic multi-volume manga series grouping."""
+    """Concurrently parse candidates under one verified root, then write in stable order in batches."""
     try:
         entries = sorted(root.iterdir(), key=lambda p: archive_engine.natural_sort_key(p.name))
     except OSError as exc:
         stats["errors"].append(f"{root}: {exc}")
         return
 
+    items: list[tuple[str, Any]] = []
     dir_entries: list[Path] = []
     for entry in entries:
         if entry.name.startswith("."):
             continue
         if entry.is_file():
-            if _is_sidecar_poster_file(entry):
+            if not _is_sidecar_poster_file(entry):
+                items.append(("single", entry))
+        elif entry.is_dir():
+            dir_entries.append(entry)
+
+    # Group sibling volume directories for collection/works containers. Flat scans never group.
+    is_collection_scope = structure in ("collections", "works", "auto") or bool(collection)
+    if is_collection_scope:
+        groups: dict[tuple[str, str, str, str], list[tuple[Path, dict[str, Any], str]]] = defaultdict(list)
+        singles: list[Path] = []
+        for d in dir_entries:
+            parsed = parse_manga_work_name(d.name, collection=collection)
+            base, vlabel = _extract_manga_series_base(parsed["title"])
+            if _MANGA_PACK_RE.match(d.name):
+                singles.append(d)
                 continue
-            try:
-                res = _scan_single_file(
-                    entry,
+            key = (parsed["lang"], parsed["author"], parsed["category"], base.lower())
+            groups[key].append((d, parsed, vlabel))
+        for members in groups.values():
+            has_vol_marker = any(bool(vlabel) for _, _, vlabel in members)
+            if len(members) >= 2 and has_vol_marker:
+                base_display, _ = _extract_manga_series_base(members[0][1]["title"])
+                items.append(("manga_group", (root, base_display, members)))
+            else:
+                for d, _, _ in members:
+                    singles.append(d)
+        for d in singles:
+            items.append(("manga_dir", d))
+    else:
+        for d in dir_entries:
+            if structure == "flat" and not _dir_has_direct_work_media(d):
+                continue
+            items.append(("manga_dir", d))
+
+    def _parse_candidate(item: tuple[str, Any]) -> tuple[str, Any, list[str], dict[str, Any] | None, Exception | None]:
+        kind, payload = item
+        try:
+            if kind == "single":
+                keys, data = _parse_single_file(
+                    payload,
                     force,
-                    seen,
                     library_name=library_name,
                     category=category,
                     collection=collection,
                     kind_hint=kind_hint,
                 )
-                _record_result(res, stats)
-            except Exception as exc:
-                stats["errors"].append(f"{entry.name}: {exc}")
-        elif entry.is_dir():
-            dir_entries.append(entry)
-
-    # Group sibling manga directories sharing (lang, author, genre, base_title) with volume markers
-    groups: dict[tuple[str, str, str, str], list[tuple[Path, dict[str, Any], str]]] = defaultdict(list)
-    singles: list[Path] = []
-    for d in dir_entries:
-        parsed = parse_manga_work_name(d.name, collection=collection)
-        base, vlabel = _extract_manga_series_base(parsed["title"])
-        # Only group standard manga works (exclude *-FANBOX-IMG packs)
-        if _MANGA_PACK_RE.match(d.name):
-            singles.append(d)
-            continue
-        key = (parsed["lang"], parsed["author"], parsed["category"], base.lower())
-        groups[key].append((d, parsed, vlabel))
-
-    for (_, _, _, _), members in groups.items():
-        has_vol_marker = any(bool(vlabel) for _, _, vlabel in members)
-        if len(members) >= 2 and has_vol_marker:
-            base_display, _ = _extract_manga_series_base(members[0][1]["title"])
-            try:
-                res = _scan_manga_multi_volume_group(
-                    root,
+            elif kind == "manga_group":
+                parent, base_display, members = payload
+                keys, data = _parse_manga_multi_volume_group(
+                    parent,
                     base_display,
                     members,
                     force,
-                    seen,
                     library_name=library_name,
                     category=category,
                     collection=collection,
                 )
-                _record_result(res, stats)
-            except Exception as exc:
-                stats["errors"].append(f"{base_display}: {exc}")
-        else:
-            for d, _, _ in members:
-                singles.append(d)
-
-    for d in singles:
-        try:
-            res = _scan_manga_work_dir(
-                d,
-                force,
-                seen,
-                library_name=library_name,
-                category=category,
-                collection=collection,
-            )
-            _record_result(res, stats)
+            else:
+                keys, data = _parse_manga_work_dir(
+                    payload,
+                    force,
+                    library_name=library_name,
+                    category=category,
+                    collection=collection,
+                    allow_chapter_subdirs=structure != "flat",
+                )
+            return kind, payload, keys, data, None
         except Exception as exc:
-            stats["errors"].append(f"{d.name}: {exc}")
+            return kind, payload, [], None, exc
+
+    workers = _scan_worker_count()
+    with ThreadPoolExecutor(max_workers=workers, thread_name_prefix="scan-parse") as pool:
+        pending_writes = 0
+        for kind, payload, keys, data, err in pool.map(_parse_candidate, items):
+            for key in keys:
+                seen.add(key)
+            if err is not None:
+                label = payload.name if isinstance(payload, Path) else str(kind)
+                stats["errors"].append(f"{label}: {err}")
+                continue
+            if data is None:
+                _record_result(None, stats)
+                continue
+            try:
+                res = _upsert_book_and_chapters(**data, commit=False)
+                _record_result(res, stats)
+                pending_writes += 1
+                if pending_writes >= SCAN_BATCH_SIZE:
+                    db.get_conn().commit()
+                    pending_writes = 0
+            except Exception as exc:
+                db.get_conn().rollback()
+                pending_writes = 0
+                label = payload.name if isinstance(payload, Path) else str(kind)
+                stats["errors"].append(f"{label}: {exc}")
+        if pending_writes:
+            db.get_conn().commit()
 
 
 def _walk_library(
@@ -1208,20 +1505,40 @@ def _walk_library(
     if depth > max_depth:
         try:
             if root.exists() and root.is_dir():
+                stats.setdefault("depth_truncated_paths", []).append(str(root))
                 stats["depth_truncated"] = True
         except OSError:
+            stats.setdefault("depth_truncated_paths", []).append(str(root))
             stats["depth_truncated"] = True
         return
     if not root.exists() or not root.is_dir():
         return
-    if structure == "works":
-        _walk_works_container(
+
+    # A flat library contains works directly under the root and single-level work
+    # folders only; any deeper nesting is not traversed as categories.
+    if structure == "flat":
+        _scan_candidates(
             root,
             force,
             seen,
             stats,
             library_name=library_name,
             kind_hint=kind_hint,
+            structure=structure,
+            category=category,
+            collection=collection,
+        )
+        return
+
+    if structure == "works":
+        _scan_candidates(
+            root,
+            force,
+            seen,
+            stats,
+            library_name=library_name,
+            kind_hint=kind_hint,
+            structure=structure,
             category=category,
             collection=collection,
         )
@@ -1278,13 +1595,16 @@ def _walk_library(
             col_match = _COLLECTION_DIR_RE.match(entry.name)
             if col_match or (structure == "collections" and depth == 0):
                 col_name = col_match.group(1).strip() if col_match else entry.name
-                _walk_works_container(
+                _walk_library(
                     entry,
+                    depth + 1,
+                    max_depth,
                     force,
                     seen,
                     stats,
                     library_name=library_name,
                     kind_hint=kind_hint,
+                    structure="collections",
                     category=category,
                     collection=col_name,
                 )
@@ -1317,6 +1637,7 @@ def _walk_library(
                 p for p in child_files
                 if archive_engine.is_image_name(p.name) and not _is_sidecar_poster_file(p)
             ]
+            effective_chapter_dirs, _aux_dirs = _effective_chapter_subdirs(child_dirs)
 
             if child_ebooks and not child_dirs:
                 is_series_folder = (
@@ -1344,44 +1665,57 @@ def _walk_library(
                     )
                     _record_result(res, stats)
                     continue
-                next_cat = category or _clean_category_name(entry.name)
-                _walk_library(
+                _scan_candidates(
                     entry,
-                    depth + 1,
-                    max_depth,
                     force,
                     seen,
                     stats,
                     library_name=library_name,
                     kind_hint=kind_hint,
-                    structure="category_inner",
-                    category=next_cat,
+                    structure=structure,
+                    category=category or _clean_category_name(entry.name),
                     collection=collection,
                 )
                 continue
 
             if child_ebooks and child_dirs:
-                next_cat = category or _clean_category_name(entry.name)
-                _walk_library(
-                    entry,
-                    depth + 1,
-                    max_depth,
-                    force,
-                    seen,
-                    stats,
-                    library_name=library_name,
-                    kind_hint=kind_hint,
-                    structure="category_inner",
-                    category=next_cat,
-                    collection=collection,
-                )
+                if structure in ("collections", "works"):
+                    for d in child_dirs:
+                        if d.name.startswith(".") or _is_auxiliary_subdir(d):
+                            continue
+                        _walk_library(
+                            d,
+                            depth + 1,
+                            max_depth,
+                            force,
+                            seen,
+                            stats,
+                            library_name=library_name,
+                            kind_hint=kind_hint,
+                            structure="works",
+                            category=category,
+                            collection=collection,
+                        )
+                else:
+                    _scan_candidates(
+                        entry,
+                        force,
+                        seen,
+                        stats,
+                        library_name=library_name,
+                        kind_hint=kind_hint,
+                        structure=structure,
+                        category=category or _clean_category_name(entry.name),
+                        collection=collection,
+                    )
                 continue
 
-            has_chapter_subdirs = bool(child_dirs) and all(
-                any(f.is_file() and archive_engine.is_image_name(f.name) for f in d.iterdir())
-                for d in child_dirs
-            )
-            if child_real_imgs or (has_chapter_subdirs and not child_ebooks) or (child_archives and not child_dirs and not child_ebooks):
+            has_chapter_subdirs = _is_manga_directory_with_chapters(child_dirs)
+            if (
+                child_real_imgs
+                or (has_chapter_subdirs and not child_ebooks)
+                or (child_archives and not child_dirs and not child_ebooks)
+            ):
                 res = _scan_manga_work_dir(
                     entry,
                     force,
@@ -1391,21 +1725,49 @@ def _walk_library(
                     collection=collection,
                 )
                 _record_result(res, stats)
-            else:
-                next_cat = category or _clean_category_name(entry.name)
-                _walk_library(
-                    entry,
-                    depth + 1,
-                    max_depth,
-                    force,
-                    seen,
-                    stats,
-                    library_name=library_name,
-                    kind_hint=kind_hint,
-                    structure=structure,
-                    category=next_cat,
-                    collection=collection,
-                )
+                continue
+
+            # A category container (or a work-bucket directory) is scanned in one
+            # concurrent pass over its direct candidates rather than recursively
+            # descending into every child as a separate category. In categorized
+            # mode, the first-level category directory is the container.
+            # Work-bucket category dirs are scanned concurrently; collection
+            # groups recurse with collection scope preserved so volume groups work.
+            next_category = category
+            next_collection = collection
+            next_structure = structure
+            if structure in ("collections", "works"):
+                if len(child_dirs) == 1 and not child_ebooks:
+                    next_collection = collection or entry.name
+                    next_structure = "works"
+                else:
+                    _scan_candidates(
+                        entry,
+                        force,
+                        seen,
+                        stats,
+                        library_name=library_name,
+                        kind_hint=kind_hint,
+                        structure=structure,
+                        category=category,
+                        collection=collection,
+                    )
+                    continue
+            elif structure == "category_inner":
+                next_category = category or _clean_category_name(entry.name)
+            _walk_library(
+                entry,
+                depth + 1,
+                max_depth,
+                force,
+                seen,
+                stats,
+                library_name=library_name,
+                kind_hint=kind_hint,
+                structure=next_structure,
+                category=next_category,
+                collection=next_collection,
+            )
         except Exception as exc:
             stats["errors"].append(f"{entry.name}: {exc}")
 
@@ -1449,13 +1811,22 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
             }
         )
 
-    stats: dict[str, Any] = {"scanned": 0, "added": 0, "updated": 0, "removed": 0, "errors": [], "depth_truncated": False}
+    stats: dict[str, Any] = {
+        "scanned": 0,
+        "added": 0,
+        "updated": 0,
+        "removed": 0,
+        "errors": [],
+        "depth_truncated": False,
+        "depth_truncated_paths": [],
+    }
     try:
         settings = db.get_settings()
         roots = resolve_library_roots(settings)
         max_depth = max(1, min(8, int(settings.get("scan_depth") or 4)))
         seen: set[str] = set()
-        active_roots: list[tuple[Path, bool]] = []
+        active_roots: list[Path] = []
+        truncated_paths: list[str] = []
         offline_roots: list[Path] = []
 
         for rcfg in roots:
@@ -1464,8 +1835,6 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 stats["errors"].append(f"书库目录不存在: {lib_root}")
                 offline_roots.append(lib_root)
                 continue
-            err_before = len(stats["errors"])
-            trunc_before = bool(stats.get("depth_truncated"))
             _walk_library(
                 lib_root,
                 0,
@@ -1477,23 +1846,29 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 kind_hint=rcfg["kind_hint"],
                 structure=rcfg["structure"],
             )
-            root_complete = (len(stats["errors"]) == err_before) and (bool(stats.get("depth_truncated")) == trunc_before)
-            active_roots.append((lib_root, root_complete))
+            active_roots.append(lib_root)
+        truncated_paths = [str(p) for p in stats.get("depth_truncated_paths", [])]
 
         if active_roots:
-            complete_roots = [ar for ar, ok in active_roots if ok]
             def _within_active_root(book_path: str) -> bool:
+                raw_path = str(book_path).split("::series::", 1)[0]
                 try:
-                    bp = Path(book_path).resolve()
+                    bp = Path(raw_path).resolve()
                 except OSError:
                     return False
+                for tp in truncated_paths:
+                    try:
+                        if os.path.commonpath([str(bp), tp]) == tp:
+                            return False
+                    except ValueError:
+                        continue
                 for off in offline_roots:
                     try:
                         if os.path.commonpath([str(bp), str(off)]) == str(off):
                             return False
                     except ValueError:
                         continue
-                for ar in complete_roots:
+                for ar in active_roots:
                     try:
                         if os.path.commonpath([str(bp), str(ar)]) == str(ar):
                             return True
@@ -1513,9 +1888,10 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
                 with db.write_tx() as wconn:
                     for bid in to_delete:
                         wconn.execute("DELETE FROM books WHERE id = ?", (bid,))
+                        db.delete_book_fts(wconn, bid)
                 stats["removed"] = len(to_delete)
-            if any(not ok for _, ok in active_roots):
-                stats["errors"].append("部分书库扫描不完整（存在访问错误或超出扫描深度），已跳过对应根目录的缺失条目清理")
+            if truncated_paths:
+                stats["errors"].append("部分目录超出扫描深度，已仅跳过对应子树的缺失条目清理")
 
             valid_hashes = {
                 str(r["cover_hash"])

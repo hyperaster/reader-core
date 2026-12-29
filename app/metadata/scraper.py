@@ -1,5 +1,6 @@
 import html
 import json
+import logging
 import re
 import threading
 import time
@@ -10,8 +11,46 @@ from .. import db
 from ..core import http_client
 from ..library import ebook_engine
 
+logger = logging.getLogger(__name__)
+
 _rate_lock = threading.Lock()
-_last_req_by_host: dict[str, float] = {}
+_next_req_by_host: dict[str, float] = {}
+_SCRAPE_TRANSIENT_MARKER = "_scrape_transient_error"
+_scrape_ctx = threading.local()
+
+
+class _TransientScrapeError(Exception):
+    """Network timeout, proxy failure, rate limit or anti-bot challenge."""
+
+
+_TRANSIENT_STATUS_CODES = {403, 408, 425, 429, 500, 502, 503, 504}
+_TRANSIENT_TEXT_RE = re.compile(
+    r"(captcha|验证码|人机验证|sec\.douban|access denied|too many requests|rate limit|"
+    r"challenge|风险验证|请完成验证|blocked|timeout|timed out|proxy)",
+    re.I,
+)
+
+
+def _transient_strict() -> bool:
+    return bool(getattr(_scrape_ctx, "strict", False))
+
+
+def _is_transient_text(text: str) -> bool:
+    return bool(text and _TRANSIENT_TEXT_RE.search(text[:4096]))
+
+
+def _raise_if_transient_status(status: int, raw: bytes | str = b"") -> None:
+    if not _transient_strict():
+        return
+    snippet = raw.decode("utf-8", errors="ignore") if isinstance(raw, (bytes, bytearray)) else str(raw or "")
+    if status in _TRANSIENT_STATUS_CODES or _is_transient_text(snippet):
+        raise _TransientScrapeError(f"HTTP {status}: {snippet[:120].strip()}")
+
+
+def _handle_scrape_failure(exc: Exception, default: Any) -> Any:
+    if _transient_strict():
+        raise _TransientScrapeError(str(exc) or exc.__class__.__name__) from exc
+    return default
 
 _scrape_lock = threading.Lock()
 _scrape_state: dict[str, Any] = {
@@ -100,13 +139,18 @@ def get_scrape_status() -> dict[str, Any]:
 
 
 def _polite_wait(host_key: str, min_interval_sec: float = 0.7) -> None:
+    """Reserve this host's next allowed request time, then sleep outside the lock.
+
+    Each host gets its own timestamp slot, so a throttled source (e.g. Douban)
+    never blocks requests to unrelated sources.
+    """
     with _rate_lock:
-        last = _last_req_by_host.get(host_key, 0.0)
         now = time.monotonic()
-        wait = min_interval_sec - (now - last)
-        if wait > 0:
-            time.sleep(wait)
-        _last_req_by_host[host_key] = time.monotonic()
+        scheduled = _next_req_by_host.get(host_key, 0.0)
+        wait = max(0.0, scheduled - now)
+        _next_req_by_host[host_key] = max(now, scheduled) + max(0.0, min_interval_sec)
+    if wait > 0:
+        time.sleep(wait)
 
 
 def _norm(s: str) -> str:
@@ -265,6 +309,7 @@ def search_bangumi(query: str, limit: int = 6, use_proxy: bool = False) -> list[
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return []
         out: list[dict[str, Any]] = []
         for item in data.get("data") or []:
@@ -273,8 +318,8 @@ def search_bangumi(query: str, limit: int = 6, use_proxy: bool = False) -> list[
                 if m:
                     out.append(m)
         return out
-    except Exception:
-        return []
+    except Exception as exc:
+        return _handle_scrape_failure(exc, [])
 
 
 def fetch_bangumi_detail(subject_id: str, use_proxy: bool = False) -> dict[str, Any] | None:
@@ -288,10 +333,11 @@ def fetch_bangumi_detail(subject_id: str, use_proxy: bool = False) -> dict[str, 
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return None
         return _parse_bgm_subject(data)
-    except Exception:
-        return None
+    except Exception as exc:
+        return _handle_scrape_failure(exc, None)
 
 
 # ======================== 2. Douban Books ========================
@@ -306,6 +352,7 @@ def _douban_suggest(query: str, use_proxy: bool = False) -> list[dict[str, Any]]
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, list):
+            _raise_if_transient_status(st)
             return []
         hits: list[dict[str, Any]] = []
         for it in data:
@@ -333,8 +380,8 @@ def _douban_suggest(query: str, use_proxy: bool = False) -> list[dict[str, Any]]
                 }
             )
         return hits[:6]
-    except Exception:
-        return []
+    except Exception as exc:
+        return _handle_scrape_failure(exc, [])
 
 
 def fetch_douban_detail(douban_id: str, use_proxy: bool = False) -> dict[str, Any] | None:
@@ -348,12 +395,17 @@ def fetch_douban_detail(douban_id: str, use_proxy: bool = False) -> dict[str, An
             use_proxy=use_proxy,
         )
         if st >= 400 or not raw:
+            _raise_if_transient_status(st, raw)
             return None
         page = raw.decode("utf-8", errors="replace")
         if "sec.douban.com" in page.lower():
+            if _transient_strict():
+                raise _TransientScrapeError("Douban security verification")
             return None
-    except Exception:
-        return None
+        if _transient_strict() and _is_transient_text(page):
+            raise _TransientScrapeError("Douban anti-bot page")
+    except Exception as exc:
+        return _handle_scrape_failure(exc, None)
 
     meta: dict[str, Any] = {
         "source": "Douban",
@@ -447,6 +499,7 @@ def fetch_openbd_isbn(isbn: str, use_proxy: bool = False) -> dict[str, Any] | No
     try:
         st, data, _ = http_client.fetch_json(f"https://api.openbd.jp/v1/get?isbn={clean}", timeout=10.0, use_proxy=use_proxy)
         if st >= 400 or not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            _raise_if_transient_status(st)
             return None
         row = data[0]
         summary = row.get("summary") or {}
@@ -511,8 +564,8 @@ def fetch_openbd_isbn(isbn: str, use_proxy: bool = False) -> dict[str, Any] | No
         if age:
             out["rating_age"] = age
         return out
-    except Exception:
-        return None
+    except Exception as exc:
+        return _handle_scrape_failure(exc, None)
 
 
 # ======================== 4. DLsite (Doujin / Manga / Books) ========================
@@ -545,6 +598,7 @@ def fetch_dlsite_product(product_id: str, use_proxy: bool = False) -> dict[str, 
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, list) or not data or not isinstance(data[0], dict):
+            _raise_if_transient_status(st)
             return None
         row = data[0]
         title = str(row.get("work_name") or "").strip()
@@ -585,8 +639,8 @@ def fetch_dlsite_product(product_id: str, use_proxy: bool = False) -> dict[str, 
         if rating_age:
             out["rating_age"] = rating_age
         return out
-    except Exception:
-        return None
+    except Exception as exc:
+        return _handle_scrape_failure(exc, None)
 
 
 def search_dlsite(query: str, limit: int = 4, use_proxy: bool = False) -> list[dict[str, Any]]:
@@ -604,6 +658,7 @@ def search_dlsite(query: str, limit: int = 4, use_proxy: bool = False) -> list[d
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return []
         works = data.get("work") or []
         out: list[dict[str, Any]] = []
@@ -632,8 +687,8 @@ def search_dlsite(query: str, limit: int = 4, use_proxy: bool = False) -> list[d
                 entry["rating_age"] = age
             out.append(entry)
         return out
-    except Exception:
-        return []
+    except Exception as exc:
+        return _handle_scrape_failure(exc, [])
 
 
 # ======================== 5. AniList GraphQL (Manga & Light Novels) ========================
@@ -670,6 +725,7 @@ def search_anilist(query: str, limit: int = 5, use_proxy: bool = False) -> list[
             use_proxy=use_proxy,
         )
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return []
         media_list = ((data.get("data") or {}).get("Page") or {}).get("media") or []
         out: list[dict[str, Any]] = []
@@ -722,8 +778,8 @@ def search_anilist(query: str, limit: int = 5, use_proxy: bool = False) -> list[
                 }
             )
         return out
-    except Exception:
-        return []
+    except Exception as exc:
+        return _handle_scrape_failure(exc, [])
 
 
 # ======================== 6. Open Library ========================
@@ -733,6 +789,7 @@ def search_openlibrary(query: str, limit: int = 5, use_proxy: bool = False) -> l
     try:
         st, data, _ = http_client.fetch_json(url, timeout=7.0, use_proxy=use_proxy)
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return []
         out: list[dict[str, Any]] = []
         for doc in data.get("docs") or []:
@@ -766,8 +823,8 @@ def search_openlibrary(query: str, limit: int = 5, use_proxy: bool = False) -> l
                 ol_item["rating_age"] = age
             out.append(ol_item)
         return out
-    except Exception:
-        return []
+    except Exception as exc:
+        return _handle_scrape_failure(exc, [])
 
 
 def fetch_openlibrary_detail(work_key: str, use_proxy: bool = False) -> str:
@@ -777,13 +834,14 @@ def fetch_openlibrary_detail(work_key: str, use_proxy: bool = False) -> str:
     try:
         st, data, _ = http_client.fetch_json(f"https://openlibrary.org{work_key}.json", timeout=10.0, use_proxy=use_proxy)
         if st >= 400 or not isinstance(data, dict):
+            _raise_if_transient_status(st)
             return ""
         desc = data.get("description")
         if isinstance(desc, dict):
             desc = desc.get("value")
         return _clean_html(str(desc or ""))
-    except Exception:
-        return ""
+    except Exception as exc:
+        return _handle_scrape_failure(exc, "")
 
 
 # ======================== Aggregator ========================
@@ -907,26 +965,32 @@ def scrape_single_book_meta(book_row: dict[str, Any]) -> dict[str, Any] | None:
 
     best_meta: dict[str, Any] | None = None
     best_score = 0.0
+    search_errors: list[str] = []
     for src in _source_order(lang, cfg, kind=kind):
         for q in queries[:2]:
             cands: list[dict[str, Any]] = []
-            if src == "Bangumi":
-                cands = search_bangumi(q, limit=5, use_proxy=use_proxy)
-            elif src == "Douban":
-                cands = _douban_suggest(q, use_proxy=use_proxy)
-            elif src == "DLsite":
-                cands = search_dlsite(q, limit=3, use_proxy=use_proxy)
-            elif src == "AniList":
-                cands = search_anilist(q, limit=4, use_proxy=use_proxy)
-            elif src == "OpenLibrary":
-                cands = search_openlibrary(q, limit=4, use_proxy=use_proxy)
+            try:
+                if src == "Bangumi":
+                    cands = search_bangumi(q, limit=5, use_proxy=use_proxy)
+                elif src == "Douban":
+                    cands = _douban_suggest(q, use_proxy=use_proxy)
+                elif src == "DLsite":
+                    cands = search_dlsite(q, limit=3, use_proxy=use_proxy)
+                elif src == "AniList":
+                    cands = search_anilist(q, limit=4, use_proxy=use_proxy)
+                elif src == "OpenLibrary":
+                    cands = search_openlibrary(q, limit=4, use_proxy=use_proxy)
+            except _TransientScrapeError as exc:
+                search_errors.append(str(exc))
+                logger.warning("元数据源 %s 暂时不可用（%s），稍后重试: %s", src, q, exc)
+                continue
             for c in cands:
                 sc = 1.15 if (isbn and q == isbn) else _score_candidate(
                     title,
                     author,
                     str(c.get("title") or ""),
                     str(c.get("original_title") or ""),
-                    [str(c.get("author") or ""), *(c.get("tags") or [])],
+                    [str(c.get("author") or "")],
                 )
                 if sc > best_score:
                     best_score = sc
@@ -940,6 +1004,8 @@ def scrape_single_book_meta(book_row: dict[str, Any]) -> dict[str, Any] | None:
 
     if best_meta and best_score >= 0.65:
         return enrich_candidate_detail(best_meta)
+    if search_errors:
+        raise _TransientScrapeError("；".join(search_errors))
     return None
 
 
@@ -1033,6 +1099,7 @@ def _run_scrape_missing(limit: int = 300) -> None:
             with _scrape_lock:
                 _scrape_state["current_item"] = str(b.get("title") or "")[:60]
             try:
+                _scrape_ctx.strict = True
                 meta = scrape_single_book_meta(b)
                 if meta:
                     apply_scraped_to_book(int(b["id"]), meta, overwrite_title=False)
@@ -1045,15 +1112,18 @@ def _run_scrape_missing(limit: int = 300) -> None:
                     with _scrape_lock:
                         _scrape_state["failed"] += 1
             except Exception as exc:
-                try:
-                    with db.write_tx() as wconn:
-                        wconn.execute("UPDATE books SET scraped_at = ? WHERE id = ?", (int(time.time()), int(b["id"])))
-                except Exception:
-                    pass
+                if not isinstance(exc, _TransientScrapeError):
+                    # Unexpected non-transient failures are not permanently
+                    # blacklisted either; only definitive no-result scans set
+                    # scraped_at above.
+                    logger.error("刮削图书 %s 失败，将保留重试机会: %s", b.get("id"), exc, exc_info=True)
+                else:
+                    logger.warning("刮削图书 %s 遇到瞬时错误，稍后自动重试: %s", b.get("id"), exc)
                 with _scrape_lock:
                     _scrape_state["failed"] += 1
                     _scrape_state["last_error"] = str(exc)[:200]
             finally:
+                _scrape_ctx.strict = False
                 with _scrape_lock:
                     _scrape_state["processed"] += 1
     except Exception as exc:

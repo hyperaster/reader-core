@@ -32,9 +32,17 @@ export function BookCard({
   const fmtBadge = (book.format_badge || (book.format === 'dir' ? 'IMG' : book.format || 'IMG')).toUpperCase();
   const isEbook = book.kind === 'ebook';
   const prog = book.progress;
+  const isSingleEbook = book.format === 'epub' || book.format === 'txt';
   const pct = prog
     ? prog.status === 'completed'
       ? 100
+      : isSingleEbook && prog.total_pages > 1
+        ? Math.min(
+            100,
+            Math.round(
+              ((prog.chapter_index + (prog.scroll_pct || 0) / 100) / prog.total_pages) * 100,
+            ),
+          )
       : prog.total_pages > 0
         ? Math.min(99, Math.round(((prog.page_index + 1) / prog.total_pages) * 100))
         : Math.round(prog.scroll_pct || 0)

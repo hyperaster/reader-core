@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   api,
@@ -8,13 +8,14 @@ import {
   type ReaderSession,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { Button, Dropdown, Field, useToast } from '../endfield';
+import { Button, Dropdown, Field, useDialog, useToast } from '../endfield';
 import { CollectModal } from './CollectModal';
 
 interface BookDetailPageProps {
   bookId: number | null;
   isAdmin: boolean;
   hasOverlayAbove?: boolean;
+  refreshTick?: number;
   onClose: () => void;
   onOpenReader: (session: ReaderSession) => void;
   onChanged: () => void;
@@ -31,17 +32,23 @@ export function BookDetailPage({
   bookId,
   isAdmin,
   hasOverlayAbove = false,
+  refreshTick = 0,
   onClose,
   onOpenReader,
   onChanged,
   onBookLoaded,
 }: BookDetailPageProps) {
   const { toast } = useToast();
+  const { confirm } = useDialog();
   useScrollLock(bookId !== null);
 
   const [loading, setLoading] = useState(false);
   const [book, setBook] = useState<BookItem | null>(null);
   const [chapters, setChapters] = useState<ChapterItem[]>([]);
+  const [tocItems, setTocItems] = useState<{ index: number; title: string }[]>([]);
+  const [tocLoading, setTocLoading] = useState(false);
+  const [tocOrder, setTocOrder] = useState<'asc' | 'desc'>('asc');
+  const [tocQuery, setTocQuery] = useState('');
   const [editing, setEditing] = useState(false);
   const [compact, setCompact] = useState(false);
   const [coverErr, setCoverErr] = useState(false);
@@ -69,73 +76,207 @@ export function BookDetailPage({
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const loadSeqRef = useRef(0);
+  const tocSeqRef = useRef(0);
+  const lastDetailRefreshRef = useRef(refreshTick);
+  const pendingDetailRefreshRef = useRef(false);
+  const editBaselineRef = useRef('');
+
+  const editSnapshot = (v: {
+    title: string;
+    author: string;
+    category: string;
+    publisher: string;
+    isbn: string;
+    publishDate: string;
+    lang: string;
+    tags: string;
+    rating: 'all' | 'r15' | 'r18';
+    desc: string;
+  }) =>
+    JSON.stringify([
+      v.title,
+      v.author,
+      v.category,
+      v.publisher,
+      v.isbn,
+      v.publishDate,
+      v.lang,
+      v.tags,
+      v.rating,
+      v.desc,
+    ]);
+
+  const currentEditSnapshot = editSnapshot({
+    title: editTitle,
+    author: editAuthor,
+    category: editCategory,
+    publisher: editPublisher,
+    isbn: editIsbn,
+    publishDate: editPublishDate,
+    lang: editLang,
+    tags: editTags,
+    rating: editRating,
+    desc: editDesc,
+  });
+
+  const confirmDiscardEditing = useCallback(
+    async (action: () => void) => {
+      if (!editing) {
+        action();
+        return;
+      }
+      if (currentEditSnapshot !== editBaselineRef.current) {
+        const ok = await confirm({
+          title: '放弃未保存修改？',
+          message: '当前元数据编辑有尚未保存的修改，关闭后将丢失。',
+          confirmLabel: '放弃并关闭',
+          cancelLabel: '继续编辑',
+          danger: true,
+        });
+        if (!ok) return;
+      }
+      action();
+    },
+    [confirm, currentEditSnapshot, editing],
+  );
 
   const setCompactState = useCallback((next: boolean) => {
     compactRef.current = next;
     setCompact(next);
   }, []);
 
+  const hydrateEditForm = useCallback((b: BookItem) => {
+    const next = {
+      title: b.title,
+      author: b.author || '',
+      category: b.category || '',
+      publisher: b.publisher || '',
+      isbn: b.isbn || '',
+      publishDate: b.publish_date || '',
+      lang: b.lang || '',
+      tags: (b.tags || []).join(', '),
+      rating: b.rating_age || 'all',
+      desc: b.description || '',
+    };
+    setEditTitle(next.title);
+    setEditAuthor(next.author);
+    setEditCategory(next.category);
+    setEditPublisher(next.publisher);
+    setEditIsbn(next.isbn);
+    setEditPublishDate(next.publishDate);
+    setEditLang(next.lang);
+    setEditTags(next.tags);
+    setEditRating(next.rating);
+    setEditDesc(next.desc);
+    editBaselineRef.current = editSnapshot(next);
+  }, []);
+
   const load = useCallback(
-    async (id: number) => {
+    async (id: number, silent = false) => {
       const seq = ++loadSeqRef.current;
-      setLoading(true);
+      if (!silent) setLoading(true);
       try {
         const res = await api.bookDetail(id);
         if (seq !== loadSeqRef.current) return;
         setBook(res.book);
         setChapters(res.chapters);
         setCoverErr(false);
-        setEditTitle(res.book.title);
-        setEditAuthor(res.book.author || '');
-        setEditCategory(res.book.category || '');
-        setEditPublisher(res.book.publisher || '');
-        setEditIsbn(res.book.isbn || '');
-        setEditPublishDate(res.book.publish_date || '');
-        setEditLang(res.book.lang || '');
-        setEditTags((res.book.tags || []).join(', '));
-        setEditRating(res.book.rating_age || 'all');
-        setEditDesc(res.book.description || '');
+        hydrateEditForm(res.book);
         onBookLoaded?.(res.book.title);
       } catch (e) {
         if (seq !== loadSeqRef.current) return;
         toast(e instanceof Error ? e.message : String(e));
-        onCloseRef.current();
+        if (!silent) onCloseRef.current();
       } finally {
-        if (seq === loadSeqRef.current) setLoading(false);
+        if (!silent && seq === loadSeqRef.current) setLoading(false);
       }
     },
-    [toast, onBookLoaded],
+    [toast, onBookLoaded, hydrateEditForm],
   );
 
   useEffect(() => {
     if (bookId) {
       setEditing(false);
       setCollectOpen(false);
+      setTocItems([]);
+      setTocQuery('');
+      setTocOrder('asc');
       setCompactState(false);
       lastScrollTopRef.current = 0;
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
       void load(bookId);
     } else {
       loadSeqRef.current += 1;
+      tocSeqRef.current += 1;
       setBook(null);
       setChapters([]);
+      setTocItems([]);
     }
     return () => {
       loadSeqRef.current += 1;
     };
   }, [bookId, load, setCompactState]);
 
+  // Silent refresh when progress/status changes while returning from reader.
+  useEffect(() => {
+    if (lastDetailRefreshRef.current === refreshTick) return;
+    lastDetailRefreshRef.current = refreshTick;
+    if (!bookId) return;
+    if (hasOverlayAbove) {
+      pendingDetailRefreshRef.current = true;
+      return;
+    }
+    pendingDetailRefreshRef.current = false;
+    void load(bookId, true);
+  }, [bookId, refreshTick, hasOverlayAbove, load]);
+
+  useEffect(() => {
+    if (hasOverlayAbove || !pendingDetailRefreshRef.current || !bookId) return;
+    pendingDetailRefreshRef.current = false;
+    void load(bookId, true);
+  }, [bookId, hasOverlayAbove, load]);
+
+  // Load embedded TOC for single-file EPUB/TXT books.
+  useEffect(() => {
+    const seq = ++tocSeqRef.current;
+    setTocItems([]);
+    setTocQuery('');
+    if (!book || bookId !== book.id) return;
+    if ((book.format !== 'epub' && book.format !== 'txt') || chapters.length !== 1) return;
+    let cancelled = false;
+    setTocLoading(true);
+    void api
+      .ebookToc(book.id)
+      .then(res => {
+        if (cancelled || seq !== tocSeqRef.current) return;
+        const next = res.toc || [];
+        setTocItems(Array.isArray(next) ? next : []);
+      })
+      .catch(() => {
+        if (cancelled || seq !== tocSeqRef.current) return;
+        setTocItems([]);
+      })
+      .finally(() => {
+        if (seq === tocSeqRef.current) setTocLoading(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [book, bookId, chapters.length]);
+
   // Escape key closes inline editor first, or returns to library
   useEffect(() => {
     if (!bookId || hasOverlayAbove || collectOpen) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.key !== 'Escape') return;
-      if (editing) setEditing(false);
+      if (editing) {
+        void confirmDiscardEditing(() => setEditing(false));
+      }
       else onCloseRef.current();
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [bookId, hasOverlayAbove, editing, collectOpen]);
+  }, [bookId, hasOverlayAbove, editing, collectOpen, confirmDiscardEditing]);
 
   const handleBodyScroll = () => {
     if (compactRafRef.current) return;
@@ -231,6 +372,39 @@ export function BookDetailPage({
     }
   };
 
+  const isSingleFileEbook =
+    Boolean(book) &&
+    (book?.format === 'epub' || book?.format === 'txt') &&
+    chapters.length === 1;
+  const useEmbeddedToc = isSingleFileEbook && tocItems.length > 0;
+  const longTocCount = useEmbeddedToc ? tocItems.length : chapters.length;
+  const showTocTools = longTocCount > 12;
+  const tocFilter = tocQuery.trim().toLowerCase();
+  const lastReadChapterIndex = book?.progress?.chapter_index ?? -1;
+
+  const chapterList = useMemo(() => {
+    if (useEmbeddedToc) {
+      const rows = tocItems.map(item => ({ index: item.index, title: item.title }));
+      const filtered = tocFilter
+        ? rows.filter(
+            item =>
+              String(item.index + 1).includes(tocFilter) ||
+              (item.title || '').toLowerCase().includes(tocFilter),
+          )
+        : rows;
+      return tocOrder === 'desc' ? filtered.slice().reverse() : filtered;
+    }
+    const rows = chapters.map((ch, idx) => ({ index: idx, title: ch.title, chapter: ch }));
+    const filtered = tocFilter
+      ? rows.filter(
+          row =>
+            String(row.index + 1).includes(tocFilter) ||
+            (row.title || '').toLowerCase().includes(tocFilter),
+        )
+      : rows;
+    return tocOrder === 'desc' ? filtered.slice().reverse() : filtered;
+  }, [useEmbeddedToc, tocItems, chapters, tocFilter, tocOrder]);
+
   const handleStatusChange = async (val: string) => {
     const nextStatus = (val === 'reading' || val === 'completed' ? val : 'unread') as 'unread' | 'reading' | 'completed';
     if (!book || updatingStatus) return;
@@ -298,6 +472,16 @@ export function BookDetailPage({
         ? 'reading'
         : 'unread';
 
+  const toggleEditMode = async () => {
+    if (editing) {
+      void confirmDiscardEditing(() => setEditing(false));
+      return;
+    }
+    if (book) hydrateEditForm(book);
+    setCompactState(false);
+    setEditing(true);
+  };
+
   return createPortal(
     <div
       role="dialog"
@@ -309,7 +493,16 @@ export function BookDetailPage({
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden flex-nowrap">
           <Button
             variant="topbar"
-            onClick={onClose}
+            onClick={() => {
+              if (editing) {
+                void confirmDiscardEditing(() => {
+                  setEditing(false);
+                  onClose();
+                });
+              } else {
+                onClose();
+              }
+            }}
             className="!px-2.5 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
           >
             ← 返回馆藏
@@ -343,10 +536,7 @@ export function BookDetailPage({
           {isAdmin && book && (
             <Button
               variant="topbar"
-              onClick={() => {
-                setCompactState(false);
-                setEditing(v => !v);
-              }}
+              onClick={() => void toggleEditMode()}
               className="!px-2 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
             >
               {editing ? '关闭编辑' : '✎ 编辑元数据'}
@@ -488,6 +678,17 @@ export function BookDetailPage({
                       >
                         {book.in_shelf ? '书架管理' : '+ 加入书架'}
                       </Button>
+                      {book.format !== 'dir' && (
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          onClick={() => {
+                            window.location.href = `/api/library/books/${book.id}/download`;
+                          }}
+                        >
+                          下载
+                        </Button>
+                      )}
                       <Dropdown
                         size="sm"
                         options={READ_STATUS_OPTIONS}
@@ -532,7 +733,7 @@ export function BookDetailPage({
                     ...(editLang === '' || ['ZH', 'JA', 'EN'].includes(editLang)
                       ? []
                       : [{ value: editLang, label: `${editLang} (当前值)` }]),
-                    ...(editLang === '' ? [{ value: '', label: '未设置 / 其他' }] : []),
+                    { value: '', label: '未指定 / 清空' },
                     { value: 'ZH', label: '中文 (ZH)' },
                     { value: 'JA', label: '日文 (JA)' },
                     { value: 'EN', label: '英文 (EN)' },
@@ -569,7 +770,13 @@ export function BookDetailPage({
               />
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
-              <Button variant="outline" size="md" onClick={() => setEditing(false)}>
+              <Button
+                variant="outline"
+                size="md"
+                onClick={() => {
+                  void confirmDiscardEditing(() => setEditing(false));
+                }}
+              >
                 取消
               </Button>
               <Button type="submit" variant="accent" size="md" disabled={saving}>
@@ -594,23 +801,109 @@ export function BookDetailPage({
           <div className="ef-anim-page w-full flex flex-col gap-2.5">
             <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--border)] pb-2">
               <span className="ef-mono text-[11.5px] font-extrabold tracking-[0.08em] text-[var(--text-2)]">
-                CHAPTERS // 目录与分卷 ({chapters.length})
+                CHAPTERS // 目录与分卷 ({useEmbeddedToc ? tocItems.length : chapters.length})
               </span>
-              {book.progress && (
-                <span className="ef-mono text-[11px] font-bold text-[var(--ok)]">
-                  上次读至：{book.progress.chapter_title || `第 ${book.progress.chapter_index + 1} 节`} · P
-                  {book.progress.page_index + 1}
-                </span>
-              )}
+              <div className="flex items-center gap-2 flex-wrap">
+                {book.progress && (
+                  <span className="ef-mono text-[11px] font-bold text-[var(--ok)]">
+                    上次读至：{book.progress.chapter_title || `第 ${book.progress.chapter_index + 1} 节`}
+                    {(book.progress.page_index || 0) > 0 ? ` · P${book.progress.page_index + 1}` : ''}
+                  </span>
+                )}
+                <Button
+                  size="sm"
+                  variant="outline"
+                  onClick={() => setTocOrder(prev => (prev === 'asc' ? 'desc' : 'asc'))}
+                >
+                  {tocOrder === 'asc' ? '正序 ↓' : '倒序 ↑'}
+                </Button>
+              </div>
             </div>
+
+            {showTocTools && (
+              <div className="flex items-center gap-2 flex-wrap">
+                <input
+                  type="text"
+                  value={tocQuery}
+                  onChange={e => setTocQuery(e.target.value)}
+                  placeholder="过滤章节标题或序号..."
+                  className="flex-1 min-w-[160px] h-[32px] px-2.5 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[12px] outline-none focus:border-[var(--accent-ui)]"
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={lastReadChapterIndex < 0}
+                  onClick={() => {
+                    setTocQuery('');
+                    setTocOrder('asc');
+                    window.setTimeout(() => {
+                      const el = document.getElementById(`detail-chapter-${lastReadChapterIndex}`);
+                      el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                    }, 0);
+                  }}
+                >
+                  定位上次阅读
+                </Button>
+              </div>
+            )}
 
             {chapters.length === 0 ? (
               <div className="py-10 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
                 未检测到可阅读章节。
               </div>
+            ) : isSingleFileEbook && tocLoading && !useEmbeddedToc ? (
+              <div className="py-10 text-center ef-mono text-[11.5px] text-[var(--text-3)]">
+                正在解析书内目录...
+              </div>
+            ) : chapterList.length === 0 ? (
+              <div className="py-10 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
+                没有匹配的章节。
+              </div>
+            ) : useEmbeddedToc ? (
+              <div className="flex flex-col gap-1.5">
+                {chapterList.map(row => {
+                  const item = row as { index: number; title: string };
+                  const isLast = lastReadChapterIndex === item.index;
+                  return (
+                    <div
+                      key={`toc-${item.index}`}
+                      id={`detail-chapter-${item.index}`}
+                      role="button"
+                      tabIndex={0}
+                      onClick={() => startReading(item.index, 0)}
+                      onKeyDown={e => {
+                        if (e.key === 'Enter' || e.key === ' ') {
+                          e.preventDefault();
+                          startReading(item.index, 0);
+                        }
+                      }}
+                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 border cursor-pointer min-w-0 transition-colors ${
+                        isLast
+                          ? 'border-[var(--accent-ui)] border-l-[3px] bg-[var(--accent-dim)]'
+                          : 'bg-[var(--surface)] border-[var(--border)] hover:border-[var(--accent-ui)] hover:bg-[var(--surface-2)]'
+                      }`}
+                    >
+                      <span className="ef-mono text-[11.5px] text-[var(--text-3)] w-6 shrink-0">
+                        {String(item.index + 1).padStart(2, '0')}
+                      </span>
+                      <span className="flex-1 min-w-0 text-[13px] font-semibold text-[var(--text)] break-words">
+                        {item.title || `章节 ${item.index + 1}`}
+                      </span>
+                      {isLast && (
+                        <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--accent-ui)] text-[var(--accent-ui-ink)] shrink-0">
+                          上次读
+                        </span>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
             ) : (
               <div className="flex flex-col gap-1.5">
-                {chapters.map((ch, idx) => {
+                {chapterList.map(row => {
+                  const item = row as { index: number; title: string; chapter: ChapterItem };
+                  const ch = item.chapter;
+                  const idx = item.index;
                   const isLast =
                     book.progress &&
                     (book.progress.chapter_id === ch.id ||
@@ -620,13 +913,18 @@ export function BookDetailPage({
                   return (
                     <div
                       key={ch.id}
+                      id={`detail-chapter-${idx}`}
                       role="button"
                       tabIndex={0}
-                      onClick={() => startReading(idx, isLast ? book.progress?.page_index || 0 : 0)}
+                      onClick={() => {
+                        if (isSingleFileEbook) resumeReading();
+                        else startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
+                      }}
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
-                          startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
+                          if (isSingleFileEbook) resumeReading();
+                          else startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
                         }
                       }}
                       className={`ef-pressable flex items-center gap-2.5 px-3 py-2 border cursor-pointer min-w-0 transition-colors ${
@@ -641,6 +939,11 @@ export function BookDetailPage({
                       <span className="flex-1 min-w-0 text-[13px] font-semibold text-[var(--text)] break-words">
                         {ch.title}
                       </span>
+                      {isLast && (
+                        <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--accent-ui)] text-[var(--accent-ui-ink)] shrink-0">
+                          上次读
+                        </span>
+                      )}
                       {ch.is_solid && (
                         <span className="ef-mono text-[10px] font-bold px-1.5 py-[1px] bg-[var(--warn-bg)] text-[var(--warn)] border border-[var(--warn)] shrink-0">
                           SOLID

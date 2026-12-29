@@ -1,8 +1,11 @@
 import hashlib
 import io
 import os
+import secrets
 import shutil
 import threading
+import time
+import weakref
 from pathlib import Path
 
 from PIL import Image, ImageDraw, ImageOps
@@ -11,31 +14,155 @@ from .. import config, db
 
 _lru_lock = threading.Lock()
 _key_locks_guard = threading.Lock()
-_key_locks: dict[str, threading.Lock] = {}
+_key_locks: weakref.WeakValueDictionary[str, threading.Lock] = weakref.WeakValueDictionary()
+
+
+def _detect_avif_support() -> bool:
+    """Probe once at import time so unsupported Pillow builds never pay a failing encode per page."""
+    try:
+        Image.init()
+        if "AVIF" not in Image.SAVE:
+            return False
+        buf = io.BytesIO()
+        Image.new("RGB", (2, 2), (128, 128, 128)).save(buf, format="AVIF", quality=50)
+        return bool(buf.getvalue())
+    except Exception:
+        return False
+
+
+_AVIF_SUPPORTED = _detect_avif_support()
+
+_PAGE_DIR_NAME = "pages"
+_COVER_DIR_NAME = "covers"
+_PAGE_WRITE_TRIM_EVERY = 50
+_PAGE_WRITE_COUNTER = 0
+_PAGE_WRITE_GUARD = threading.Lock()
+_MTIME_REFRESH_SECONDS = 600
+_PAGE_MEDIA_TYPES = {"webp": "image/webp", "avif": "image/avif", "jpeg": "image/jpeg", "jpg": "image/jpeg", "png": "image/png"}
 
 
 def make_key(raw: str) -> str:
     return hashlib.sha1(raw.encode("utf-8", errors="replace")).hexdigest()[:24]
 
 
+def _covers_dir() -> Path:
+    return config.THUMBS_DIR / _COVER_DIR_NAME
+
+
+def _pages_dir() -> Path:
+    return config.THUMBS_DIR / _PAGE_DIR_NAME
+
+
 def thumb_path_for(key: str) -> Path:
-    return config.THUMBS_DIR / f"{key}.webp"
+    return _covers_dir() / f"{key}.webp"
 
 
 def get_key_lock(key: str) -> threading.Lock:
     with _key_locks_guard:
         lk = _key_locks.get(key)
         if lk is None:
-            if len(_key_locks) > 4096:
-                _key_locks.clear()
             lk = threading.Lock()
             _key_locks[key] = lk
         return lk
 
 
+def _refresh_lru_mtime(path: Path, now: float | None = None) -> None:
+    """Refresh mtime at most once every 10 minutes so true LRU tracking costs almost no I/O."""
+    try:
+        cur = time.time() if now is None else now
+        st = path.stat()
+        if cur - st.st_mtime > _MTIME_REFRESH_SECONDS:
+            os.utime(path, None)
+    except OSError:
+        pass
+
+
+def _normalize_page_format(fmt: str) -> tuple[str, str]:
+    target = (fmt or "webp").lower()
+    if target == "jpg":
+        target = "jpeg"
+    if target == "avif" and not _AVIF_SUPPORTED:
+        target = "webp"
+    if target not in ("webp", "avif", "jpeg", "png"):
+        target = "webp"
+    ext = "jpg" if target == "jpeg" else target
+    return target, ext
+
+
+def _page_cache_path(cache_key: str, fmt: str = "webp", quality_preset: str = "standard") -> tuple[Path, str, str]:
+    target_fmt, ext = _normalize_page_format(fmt)
+    preset = (quality_preset or "standard").lower()
+    if preset not in _QUALITY_PROFILES:
+        preset = "standard"
+    ck = make_key(f"pg:{cache_key}:{target_fmt}:{preset}")
+    return _pages_dir() / f"pg_{ck}.{ext}", target_fmt, preset
+
+
+def get_cached_page(
+    cache_key: str,
+    *,
+    fmt: str = "webp",
+    quality_preset: str = "standard",
+) -> tuple[bytes, str, Path] | None:
+    path, target_fmt, _ = _page_cache_path(cache_key, fmt=fmt, quality_preset=quality_preset)
+    if not path.is_file():
+        return None
+    try:
+        raw = path.read_bytes()
+    except OSError:
+        return None
+    _refresh_lru_mtime(path)
+    return raw, _PAGE_MEDIA_TYPES[target_fmt], path
+
+
+def _trigger_background_trim() -> None:
+    def _job() -> None:
+        try:
+            trim_thumb_cache()
+        except Exception:
+            pass
+
+    try:
+        threading.Thread(target=_job, name="rdhub-thumb-trim", daemon=True).start()
+    except Exception:
+        pass
+
+
+def save_cached_page(
+    cache_key: str,
+    raw: bytes,
+    *,
+    fmt: str = "webp",
+    quality_preset: str = "standard",
+) -> Path:
+    global _PAGE_WRITE_COUNTER
+    config.ensure_dirs()
+    path, _, _ = _page_cache_path(cache_key, fmt=fmt, quality_preset=quality_preset)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.parent / f".tmp_{path.stem}_{secrets.token_hex(4)}.{path.suffix.lstrip('.')}"
+    try:
+        tmp.write_bytes(raw)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():
+            try:
+                tmp.unlink(missing_ok=True)
+            except OSError:
+                pass
+    with _PAGE_WRITE_GUARD:
+        _PAGE_WRITE_COUNTER += 1
+        should_trim = _PAGE_WRITE_COUNTER >= _PAGE_WRITE_TRIM_EVERY
+        if should_trim:
+            _PAGE_WRITE_COUNTER = 0
+    if should_trim:
+        _trigger_background_trim()
+    return path
+
+
 def save_cover_bytes(key: str, raw_bytes: bytes, max_width: int = 440) -> str:
     config.ensure_dirs()
     dst = thumb_path_for(key)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     with get_key_lock(key):
         with Image.open(io.BytesIO(raw_bytes)) as im:
             im = ImageOps.exif_transpose(im)
@@ -48,7 +175,7 @@ def save_cover_bytes(key: str, raw_bytes: bytes, max_width: int = 440) -> str:
             if im.width > max_width:
                 new_h = max(1, int(im.height * (max_width / float(im.width))))
                 im = im.resize((max_width, new_h), Image.Resampling.BILINEAR)
-            tmp = dst.parent / f".tmp_{key}_{threading.get_ident()}.webp"
+            tmp = dst.parent / f".tmp_{key}_{secrets.token_hex(4)}.webp"
             try:
                 im.save(tmp, format="WEBP", quality=82, method=1)
                 os.replace(tmp, dst)
@@ -61,6 +188,7 @@ def save_cover_bytes(key: str, raw_bytes: bytes, max_width: int = 440) -> str:
 def generate_placeholder_cover(key: str, title: str, badge: str) -> str:
     config.ensure_dirs()
     dst = thumb_path_for(key)
+    dst.parent.mkdir(parents=True, exist_ok=True)
     with get_key_lock(key):
         im = Image.new("RGB", (360, 540), (24, 26, 31))
         draw = ImageDraw.Draw(im)
@@ -81,7 +209,7 @@ def generate_placeholder_cover(key: str, title: str, badge: str) -> str:
         safe = "".join(ch if ord(ch) < 128 else " " for ch in (title or "")).strip()[:28] or "READER HUB ARCHIVE"
         draw.rectangle([24, 460, 336, 510], fill=(32, 35, 42), outline=(64, 68, 78), width=1)
         draw.text((36, 478), safe, fill=(224, 228, 235))
-        tmp = dst.parent / f".tmp_{key}_{threading.get_ident()}.webp"
+        tmp = dst.parent / f".tmp_{key}_{secrets.token_hex(4)}.webp"
         try:
             im.save(tmp, format="WEBP", quality=82, method=1)
             os.replace(tmp, dst)
@@ -104,64 +232,76 @@ def transcode_page_image(
     quality_preset: str = "standard",
     cache_key: str = "",
 ) -> tuple[bytes, str]:
-    target_fmt = (fmt or "webp").lower()
-    if target_fmt not in ("webp", "avif", "jpeg"):
-        target_fmt = "webp"
+    target_fmt, _ = _normalize_page_format(fmt)
     preset = (quality_preset or "standard").lower()
     if preset not in _QUALITY_PROFILES:
         preset = "standard"
-    prof = _QUALITY_PROFILES[preset]
-    ext = "jpg" if target_fmt == "jpeg" else target_fmt
-    mime_map = {"webp": "image/webp", "avif": "image/avif", "jpeg": "image/jpeg"}
 
-    cache_path: Path | None = None
     if cache_key:
-        config.ensure_dirs()
-        ck = make_key(f"pg:{cache_key}:{target_fmt}:{preset}")
-        cache_path = config.THUMBS_DIR / f"pg_{ck}.{ext}"
-        if cache_path.is_file():
+        cached = get_cached_page(cache_key, fmt=target_fmt, quality_preset=preset)
+        if cached is not None:
+            return cached[0], cached[1]
+
+    def _encode() -> tuple[bytes, str]:
+        prof = _QUALITY_PROFILES[preset]
+        actual_fmt = target_fmt
+        with Image.open(io.BytesIO(raw_bytes)) as im:
+            im = ImageOps.exif_transpose(im)
+            if im.mode == "RGBA":
+                bg = Image.new("RGB", im.size, (18, 20, 24))
+                bg.paste(im, mask=im.split()[-1])
+                im = bg
+            elif im.mode != "RGB":
+                im = im.convert("RGB")
+            max_w = prof["max_w"]
+            if max_w > 0 and im.width > max_w:
+                new_h = max(1, int(im.height * (max_w / float(im.width))))
+                im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
+
+            buf = io.BytesIO()
             try:
-                return cache_path.read_bytes(), mime_map[target_fmt]
+                if target_fmt == "avif":
+                    if not _AVIF_SUPPORTED:
+                        raise RuntimeError("AVIF encoder unavailable")
+                    im.save(buf, format="AVIF", quality=prof["avif"], speed=6)
+                elif target_fmt == "jpeg":
+                    im.save(buf, format="JPEG", quality=prof["jpeg"], optimize=True, progressive=True)
+                elif target_fmt == "png":
+                    im.save(buf, format="PNG")
+                else:
+                    im.save(
+                        buf,
+                        format="WEBP",
+                        quality=prof["webp"],
+                        method=1 if preset != "lossless" else 4,
+                    )
+            except Exception:
+                actual_fmt = "webp"
+                buf = io.BytesIO()
+                im.save(buf, format="WEBP", quality=prof["webp"], method=1)
+        return buf.getvalue(), _PAGE_MEDIA_TYPES[actual_fmt]
+
+    if not cache_key:
+        return _encode()
+
+    with get_key_lock(f"page:{cache_key}:{target_fmt}:{preset}"):
+        cached = get_cached_page(cache_key, fmt=target_fmt, quality_preset=preset)
+        if cached is not None:
+            return cached[0], cached[1]
+        out_bytes, mime = _encode()
+        # If AVIF failed unexpectedly on the exact requested format, keep pre-degraded/predicted path stable.
+        actual_fmt = mime.removeprefix("image/").replace("jpg", "jpeg")
+        if actual_fmt == target_fmt:
+            try:
+                save_cached_page(cache_key, out_bytes, fmt=target_fmt, quality_preset=preset)
             except OSError:
                 pass
-
-    with Image.open(io.BytesIO(raw_bytes)) as im:
-        im = ImageOps.exif_transpose(im)
-        if im.mode == "RGBA":
-            bg = Image.new("RGB", im.size, (18, 20, 24))
-            bg.paste(im, mask=im.split()[-1])
-            im = bg
-        elif im.mode != "RGB":
-            im = im.convert("RGB")
-        max_w = prof["max_w"]
-        if max_w > 0 and im.width > max_w:
-            new_h = max(1, int(im.height * (max_w / float(im.width))))
-            im = im.resize((max_w, new_h), Image.Resampling.LANCZOS)
-
-        buf = io.BytesIO()
-        actual_fmt = target_fmt
-        try:
-            if target_fmt == "avif":
-                im.save(buf, format="AVIF", quality=prof["avif"], speed=6)
-            elif target_fmt == "jpeg":
-                im.save(buf, format="JPEG", quality=prof["jpeg"], optimize=True, progressive=True)
-            else:
-                im.save(buf, format="WEBP", quality=prof["webp"], method=1 if quality_preset != "lossless" else 4)
-        except Exception:
-            actual_fmt = "webp"
-            buf = io.BytesIO()
-            im.save(buf, format="WEBP", quality=prof["webp"], method=1)
-        out_bytes = buf.getvalue()
-
-    if cache_path and actual_fmt == target_fmt:
-        try:
-            tmp = cache_path.parent / f".tmp_{cache_path.stem}_{threading.get_ident()}.{ext}"
-            tmp.write_bytes(out_bytes)
-            os.replace(tmp, cache_path)
-        except OSError:
-            pass
-
-    return out_bytes, mime_map[actual_fmt]
+        else:
+            try:
+                save_cached_page(cache_key, out_bytes, fmt="webp", quality_preset=preset)
+            except OSError:
+                pass
+        return out_bytes, mime
 
 
 def transcode_page_webp(raw_bytes: bytes, quality: int = 84) -> bytes:
@@ -176,7 +316,11 @@ def get_cache_stats() -> dict[str, int]:
         total = 0
         cnt = 0
         for root, _, files in os.walk(p):
+            if os.path.basename(root).startswith(".tmp_"):
+                continue
             for fn in files:
+                if fn.startswith(".tmp_"):
+                    continue
                 fp = os.path.join(root, fn)
                 try:
                     total += os.path.getsize(fp)
@@ -200,7 +344,12 @@ def prune_orphan_thumbs(valid_hashes: set[str]) -> int:
         if not config.THUMBS_DIR.exists():
             return 0
         removed = 0
-        for p in config.THUMBS_DIR.glob("*.webp"):
+        # Clean legacy root-level cover/pages artifacts and current covers/ dir.
+        candidates: list[Path] = []
+        candidates.extend(config.THUMBS_DIR.glob("*.webp"))
+        if _covers_dir().exists():
+            candidates.extend(_covers_dir().glob("*.webp"))
+        for p in candidates:
             if p.name.startswith("pg_"):
                 continue
             if p.name.startswith(".tmp_"):
@@ -215,7 +364,30 @@ def prune_orphan_thumbs(valid_hashes: set[str]) -> int:
                     removed += 1
                 except OSError:
                     pass
+        if _covers_dir().exists():
+            for p in _covers_dir().glob(".tmp_*"):
+                try:
+                    p.unlink(missing_ok=True)
+                except OSError:
+                    pass
         return removed
+
+
+def _collect_files(root: Path) -> tuple[list[tuple[Path, os.stat_result]], int]:
+    items: list[tuple[Path, os.stat_result]] = []
+    total = 0
+    if not root.exists():
+        return items, total
+    for p in root.iterdir():
+        if p.name.startswith(".tmp_") or not p.is_file():
+            continue
+        try:
+            st = p.stat()
+        except OSError:
+            continue
+        items.append((p, st))
+        total += st.st_size
+    return items, total
 
 
 def trim_thumb_cache() -> int:
@@ -224,45 +396,71 @@ def trim_thumb_cache() -> int:
         max_bytes = max(32, max_mb) * 1024 * 1024
         if not config.THUMBS_DIR.exists():
             return 0
-        items: list[tuple[float, int, Path]] = []
-        total = 0
-        for p in config.THUMBS_DIR.iterdir():
-            if not p.is_file() or p.name.startswith(".tmp_"):
-                continue
-            try:
-                st = p.stat()
-                items.append((st.st_atime or st.st_mtime, st.st_size, p))
-                total += st.st_size
-            except OSError:
-                pass
+
+        pages_items, pages_total = _collect_files(_pages_dir())
+        covers_items, covers_total = _collect_files(_covers_dir())
+        # Legacy flat-root files were stored alongside the old cover cache; count and clean them too.
+        legacy_items, legacy_total = _collect_files(config.THUMBS_DIR)
+        legacy_items = [(p, st) for p, st in legacy_items if p.parent == config.THUMBS_DIR]
+
+        total = pages_total + covers_total + legacy_total
         if total <= max_bytes:
             return 0
-        items.sort(key=lambda x: x[0])
+
         removed = 0
-        for _, sz, p in items:
-            if total <= max_bytes:
-                break
-            try:
-                p.unlink(missing_ok=True)
-                total -= sz
-                removed += 1
-            except OSError:
-                pass
+
+        def _evict(items: list[tuple[Path, os.stat_result]]) -> None:
+            nonlocal total, removed
+            items.sort(key=lambda item: item[1].st_mtime)
+            for p, st in items:
+                if total <= max_bytes:
+                    break
+                try:
+                    p.unlink(missing_ok=True)
+                    total -= st.st_size
+                    removed += 1
+                except OSError:
+                    pass
+
+        # Priority policy: evict pages first, then covers, then very old flat-root leftovers.
+        _evict(pages_items)
+        _evict(covers_items)
+        _evict(legacy_items)
         return removed
 
 
 def clear_all_caches(clear_thumbs: bool = True, clear_extracted: bool = True) -> dict[str, int]:
     res = {"thumbs_cleared": 0, "extracted_cleared": 0}
-    if clear_thumbs and config.THUMBS_DIR.exists():
-        for p in config.THUMBS_DIR.glob("*"):
-            try:
-                if p.is_file():
+    # Lazy import avoids a module cycle with archive_engine/scheduler.
+    archive_lock = None
+    try:
+        from ..library import archive_engine
+
+        archive_lock = archive_engine._extract_lru_lock
+    except Exception:
+        archive_lock = None
+
+    def _clear_thumbs_locked() -> None:
+        if not clear_thumbs or not config.THUMBS_DIR.exists():
+            return
+        for root, dirs, files in os.walk(config.THUMBS_DIR, topdown=True):
+            dirs[:] = [d for d in dirs if not d.startswith(".tmp_")]
+            for fn in files:
+                if fn.startswith(".tmp_"):
+                    continue
+                p = Path(root) / fn
+                try:
                     p.unlink(missing_ok=True)
                     res["thumbs_cleared"] += 1
-            except OSError:
-                pass
-    if clear_extracted and config.EXTRACTED_CACHE_DIR.exists():
+                except OSError:
+                    pass
+
+    def _clear_extracted_locked() -> None:
+        if not clear_extracted or not config.EXTRACTED_CACHE_DIR.exists():
+            return
         for p in config.EXTRACTED_CACHE_DIR.iterdir():
+            if p.name.startswith(".tmp_"):
+                continue
             try:
                 if p.is_dir():
                     shutil.rmtree(p, ignore_errors=True)
@@ -271,4 +469,13 @@ def clear_all_caches(clear_thumbs: bool = True, clear_extracted: bool = True) ->
                 res["extracted_cleared"] += 1
             except OSError:
                 pass
+
+    with _lru_lock:
+        if archive_lock is not None:
+            with archive_lock:
+                _clear_thumbs_locked()
+                _clear_extracted_locked()
+        else:
+            _clear_thumbs_locked()
+            _clear_extracted_locked()
     return res

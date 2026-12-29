@@ -127,7 +127,7 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
           required
           className="flex-1 min-w-0 h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
         />
-        <Button type="submit" variant="accent" size="sm" disabled={busy}>
+        <Button type="submit" variant="accent" size="md" disabled={busy}>
           + 创建并加入
         </Button>
       </form>

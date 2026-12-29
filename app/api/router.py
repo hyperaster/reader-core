@@ -1,19 +1,33 @@
 import base64
+import concurrent.futures
+import importlib.util
+import io
 import json
+import mimetypes
+import os
 import re
+import shutil
 import sqlite3
+import tempfile
+import threading
 import time
+import xml.etree.ElementTree as ET
+from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
-from urllib.parse import parse_qs, unquote, urlparse
+from urllib.parse import parse_qs, quote, unquote, urlencode, urlparse
 
-from .. import APP_NAME, APP_VERSION, auth, db
+from .. import APP_NAME, APP_VERSION, auth, config, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
 from ..metadata import scraper as meta_scraper
 from ..sources import plugin_loader, registry
 
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
+_scan_notify_lock = threading.Lock()
+_scan_notify_watched: set[int] = set()
+_shelf_check_lock = threading.Lock()
 _USER_PREF_KEYS = (
     "browse_layout",
     "card_density",
@@ -34,18 +48,18 @@ _USER_PREF_KEYS = (
 )
 
 
+@dataclass
 class ApiResponse:
-    def __init__(
-        self,
-        status: int = 200,
-        body: bytes = b"{}",
-        content_type: str = "application/json; charset=utf-8",
-        headers: dict[str, str] | None = None,
-    ):
-        self.status = status
-        self.body = body
-        self.content_type = content_type
-        self.headers = headers or {}
+    status: int = 200
+    body: bytes = b"{}"
+    content_type: str = "application/json; charset=utf-8"
+    headers: dict[str, str] | None = None
+    file_path: str | None = None
+    etag: str | None = None
+
+    def __post_init__(self) -> None:
+        if self.headers is None:
+            self.headers = {}
 
 
 def json_resp(data: Any, status: int = 200, headers: dict[str, str] | None = None) -> ApiResponse:
@@ -53,9 +67,28 @@ def json_resp(data: Any, status: int = 200, headers: dict[str, str] | None = Non
     return ApiResponse(status=status, body=raw, content_type="application/json; charset=utf-8", headers=headers)
 
 
-def bin_resp(data: bytes, content_type: str, cache_max_age: int = 3600) -> ApiResponse:
-    hdrs = {"Cache-Control": f"private, max-age={cache_max_age}"} if cache_max_age > 0 else {"Cache-Control": "no-store"}
-    return ApiResponse(status=200, body=data, content_type=content_type, headers=hdrs)
+def bin_resp(
+    data: bytes,
+    content_type: str,
+    cache_max_age: int = 3600,
+    *,
+    etag: str | None = None,
+    file_path: str | None = None,
+    headers: dict[str, str] | None = None,
+) -> ApiResponse:
+    hdrs = dict(headers or {})
+    if "Cache-Control" not in hdrs:
+        hdrs["Cache-Control"] = (
+            f"private, max-age={cache_max_age}" if cache_max_age > 0 else "no-store"
+        )
+    return ApiResponse(
+        status=200,
+        body=data,
+        content_type=content_type,
+        headers=hdrs,
+        file_path=file_path,
+        etag=etag,
+    )
 
 
 def err_resp(message: str, status: int = 400, extra: dict[str, Any] | None = None) -> ApiResponse:
@@ -78,6 +111,222 @@ def _parse_json(body: bytes) -> dict[str, Any]:
 def _q1(qs: dict[str, list[str]], key: str, default: str = "") -> str:
     vals = qs.get(key)
     return vals[0] if vals else default
+
+
+def _as_bool(value: Any) -> bool:
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return value != 0
+    return str(value or "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _escape_fts_query(q: str) -> str:
+    cleaned = "".join(ch if ch != "\x00" else " " for ch in (q or ""))
+    terms = [t.replace('"', "") for t in re.split(r"\s+", cleaned.strip()) if t]
+    terms = [t for t in terms if t]
+    if not terms:
+        return ""
+    return " AND ".join('"' + t + '"*' for t in terms)
+
+
+def _fts_available() -> bool:
+    checker = getattr(db, "fts_enabled", None)
+    if not callable(checker):
+        return False
+    try:
+        return bool(checker())
+    except Exception:
+        return False
+
+
+def _get_cached_page_compat(
+    cache_key: str,
+    *,
+    fmt: str,
+    quality_preset: str,
+) -> tuple[bytes, str, Path | None] | None:
+    getter = getattr(thumb_cache, "get_cached_page", None)
+    if not callable(getter):
+        return None
+    try:
+        cached = getter(cache_key, fmt=fmt, quality_preset=quality_preset)
+    except TypeError:
+        try:
+            cached = getter(cache_key, fmt=fmt, quality=quality_preset)
+        except Exception:
+            return None
+    except Exception:
+        return None
+    if not cached:
+        return None
+    try:
+        raw, mime = cached[0], cached[1]
+    except (TypeError, IndexError):
+        return None
+    if not isinstance(raw, (bytes, bytearray)):
+        return None
+    cached_path = cached[2] if len(cached) >= 3 else None
+    if isinstance(cached_path, (str, os.PathLike)):
+        cached_path = Path(cached_path)
+    return bytes(raw), str(mime or "image/webp"), cached_path if isinstance(cached_path, Path) else None
+
+
+def _file_etag(path: Path, suffix: str = "") -> str:
+    try:
+        st = path.stat()
+        tag = f"{st.st_mtime_ns:x}-{st.st_size:x}"
+        if suffix:
+            tag += f"-{thumb_cache.make_key(suffix)}"
+        return f'"{tag}"'
+    except OSError:
+        return f'"{thumb_cache.make_key(str(path) + suffix)}"'
+
+
+def _cached_page_response(
+    cached: tuple[bytes, str, Path | None],
+    fallback_etag: str,
+) -> ApiResponse:
+    raw, mime, cached_path = cached
+    return bin_resp(
+        raw,
+        mime,
+        cache_max_age=3600,
+        etag=fallback_etag,
+        file_path=str(cached_path) if cached_path else None,
+    )
+
+
+def _watch_scan_notify(started_at: int) -> None:
+    if started_at <= 0:
+        return
+    with _scan_notify_lock:
+        if started_at in _scan_notify_watched:
+            return
+        _scan_notify_watched.add(started_at)
+
+    def _wait_and_notify() -> None:
+        try:
+            while True:
+                st = scanner.get_scan_status()
+                if int(st.get("started_at") or 0) != started_at:
+                    return
+                if not st.get("running"):
+                    added = int(st.get("added") or 0)
+                    if added > 0:
+                        notify.notify_new_books(added)
+                    return
+                time.sleep(0.5)
+        except Exception:
+            pass
+        finally:
+            with _scan_notify_lock:
+                _scan_notify_watched.discard(started_at)
+            close_conn = getattr(db, "close_thread_conn", None)
+            if callable(close_conn):
+                try:
+                    close_conn()
+                except Exception:
+                    pass
+
+    try:
+        threading.Thread(
+            target=_wait_and_notify,
+            daemon=True,
+            name="rdhub-scan-notify",
+        ).start()
+    except Exception:
+        with _scan_notify_lock:
+            _scan_notify_watched.discard(started_at)
+
+
+def _save_cached_page_compat(
+    cache_key: str,
+    raw: bytes,
+    *,
+    fmt: str,
+    quality_preset: str,
+) -> bool:
+    saver = getattr(thumb_cache, "save_cached_page", None)
+    if not callable(saver):
+        return False
+    try:
+        saver(cache_key, raw, fmt=fmt, quality_preset=quality_preset)
+        return True
+    except TypeError:
+        try:
+            saver(cache_key, raw, fmt=fmt, quality=quality_preset)
+            return True
+        except Exception:
+            return False
+    except Exception:
+        return False
+
+
+def _clear_cloud_shelf_unread(
+    uid: int,
+    source_id: str,
+    *,
+    remote_id: str = "",
+    chapter_id: str = "",
+) -> None:
+    """Best-effort clear unread badges when the user opens cloud chapters/pages."""
+    exact_ids: set[str] = set()
+    rid = str(remote_id or "").strip()
+    cid = str(chapter_id or "").strip()
+    if rid:
+        exact_ids.add(rid)
+    if cid:
+        exact_ids.add(cid)
+        if "|" in cid:
+            head = cid.split("|", 1)[0].strip()
+            if head:
+                exact_ids.add(head)
+    if exact_ids:
+        try:
+            with db.write_tx() as conn:
+                for match_rid in exact_ids:
+                    conn.execute(
+                        "UPDATE shelf_items SET unread_count = 0 "
+                        "WHERE user_id = ? AND item_type = 'cloud' "
+                        "AND cloud_source_id = ? AND cloud_remote_id = ?",
+                        (uid, source_id, match_rid),
+                    )
+        except Exception:
+            pass
+    if not cid:
+        return
+    # Some plugins encode a work id inside a chapter URL (e.g. /comic/123/chapter/...).
+    try:
+        rows = db.get_conn().execute(
+            "SELECT id, cloud_remote_id FROM shelf_items "
+            "WHERE user_id = ? AND item_type = 'cloud' AND cloud_source_id = ? AND unread_count != 0",
+            (uid, source_id),
+        ).fetchall()
+        matched: list[int] = []
+        for row in rows:
+            item_rid = str(row["cloud_remote_id"] or "").strip()
+            if not item_rid:
+                continue
+            item_rid_trim = item_rid.rstrip("/")
+            hit = (
+                cid == item_rid_trim
+                or cid.startswith(item_rid_trim + "|")
+                or cid.startswith(item_rid_trim + "/")
+                or (item_rid_trim.startswith("/") and (item_rid_trim + "/") in cid)
+            )
+            if hit:
+                matched.append(int(row["id"]))
+        if matched:
+            with db.write_tx() as conn:
+                placeholders = ",".join("?" for _ in matched)
+                conn.execute(
+                    f"UPDATE shelf_items SET unread_count = 0 "
+                    f"WHERE user_id = ? AND id IN ({placeholders})",
+                    (uid, *matched),
+                )
+    except Exception:
+        pass
 
 
 def _current_user(req_headers: dict[str, str]) -> dict[str, Any] | None:
@@ -174,11 +423,30 @@ def _build_books_where(
     where: list[str] = ["1=1"]
     params: list[Any] = []
     if q and exclude != "q":
-        like = f"%{q}%"
-        where.append(
-            "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
-        )
-        params.extend([like, like, like, like, like, like, like])
+        fts_q = _escape_fts_query(q)
+        if fts_q and _fts_available():
+            try:
+                db.get_conn().execute(
+                    "SELECT 1 FROM books_fts WHERE books_fts MATCH ? LIMIT 1",
+                    (fts_q,),
+                ).fetchone()
+            except sqlite3.Error:
+                like = f"%{q}%"
+                where.append(
+                    "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
+                )
+                params.extend([like, like, like, like, like, like, like])
+            else:
+                where.append(
+                    "b.id IN (SELECT rowid FROM books_fts WHERE books_fts MATCH ?)"
+                )
+                params.append(fts_q)
+        else:
+            like = f"%{q}%"
+            where.append(
+                "(b.title LIKE ? OR b.author LIKE ? OR b.tags_json LIKE ? OR b.original_title LIKE ? OR b.collection LIKE ? OR b.category LIKE ? OR b.description LIKE ?)"
+            )
+            params.extend([like, like, like, like, like, like, like])
     if kind in ("manga", "ebook") and exclude != "kind":
         where.append("b.kind = ?")
         params.append(kind)
@@ -194,6 +462,8 @@ def _build_books_where(
     if fmt and exclude != "format":
         if fmt == "arc":
             where.append("b.format IN ('zip','cbz','rar','cbr','7z','cb7')")
+        elif fmt in ("img", "dir"):
+            where.append("b.format = 'dir'")
         elif fmt in ("epub", "pdf", "txt"):
             where.append("b.format = ?")
             params.append(fmt)
@@ -223,6 +493,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             if not db.check_health():
                 return json_resp({"ok": False, "error": "database unavailable"}, status=503)
             return json_resp({"ok": True, "name": APP_NAME, "version": APP_VERSION})
+
+        if path.rstrip("/") in ("/opds", "/opds/books"):
+            from . import opds_routes
+
+            res = opds_routes.handle_opds(method, path, qs, req_headers)
+            if res is not None:
+                return res
 
         if method == "GET" and path == "/api/auth/me":
             setup_required = not auth.has_any_user()
@@ -299,6 +576,22 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         # Enforce strict RBAC on /api/admin/*
         if path.startswith("/api/admin") and not is_admin:
             return err_resp("仅管理员可执行此操作", 403)
+
+        from . import cloud_routes
+
+        res = cloud_routes.handle_cloud_and_download(
+            method, path, qs, req_headers, body, user
+        )
+        if res is not None:
+            return res
+
+        from . import ops_routes
+
+        res = ops_routes.handle_ops_routes(
+            method, path, qs, req_headers, body, user
+        )
+        if res is not None:
+            return res
 
         # 2. Current User Account & Preferences
         if method == "PUT" and path == "/api/auth/username":
@@ -440,19 +733,24 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 ).fetchall()
             ]
 
-            # Dynamic format facets: group zip/cbz/rar/cbr/7z/cb7 into 'arc', EXCLUDE 'dir' completely!
+            # Dynamic format facets: group archives into 'arc' and folder manga ('dir') into 'img'.
             w_fm, p_fm = _build_books_where(**base_kwargs, exclude="format")
             fmt_rows = conn.execute(
-                f"SELECT b.format, COUNT(1) AS c {join_sql} WHERE {w_fm} AND b.format != 'dir' GROUP BY b.format",
+                f"SELECT b.format, COUNT(1) AS c {join_sql} WHERE {w_fm} GROUP BY b.format",
                 [uid, *p_fm],
             ).fetchall()
             fmt_acc: dict[str, int] = {}
             for r in fmt_rows:
                 raw_f = str(r["format"] or "").lower()
-                bucket = "arc" if raw_f in _ARCHIVE_FMT_SET else raw_f
-                if bucket in ("arc", "epub", "pdf", "txt"):
+                if raw_f in _ARCHIVE_FMT_SET:
+                    bucket = "arc"
+                elif raw_f == "dir":
+                    bucket = "img"
+                else:
+                    bucket = raw_f
+                if bucket in ("arc", "img", "epub", "pdf", "txt"):
                     fmt_acc[bucket] = fmt_acc.get(bucket, 0) + int(r["c"])
-            fmt_order = ("arc", "epub", "pdf", "txt")
+            fmt_order = ("arc", "img", "epub", "pdf", "txt")
             formats = [{"name": k, "count": fmt_acc[k]} for k in fmt_order if fmt_acc.get(k, 0) > 0]
 
             w_rt, p_rt = _build_books_where(**base_kwargs, exclude="rating")
@@ -545,9 +843,15 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                        p.scroll_pct AS prog_scroll_pct,
                        p.status AS prog_status,
                        p.updated_at AS prog_updated_at,
-                       (SELECT si.id FROM shelf_items si WHERE si.user_id = ? AND si.item_type = 'local' AND si.book_id = b.id LIMIT 1) AS shelf_item_id
+                       shelf_match.shelf_item_id AS shelf_item_id
                 FROM books b
                 LEFT JOIN user_progress p ON p.book_id = b.id AND p.user_id = ?
+                LEFT JOIN (
+                    SELECT book_id, MIN(id) AS shelf_item_id
+                    FROM shelf_items
+                    WHERE user_id = ? AND item_type = 'local' AND book_id IS NOT NULL
+                    GROUP BY book_id
+                ) shelf_match ON shelf_match.book_id = b.id
                 WHERE {where_sql}
                 ORDER BY {order_sql}
                 LIMIT ? OFFSET ?
@@ -624,7 +928,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             for cr in ch_rows:
                 cd = dict(cr)
                 cd["is_solid"] = bool(cd["is_solid"])
-                cd["is_downloaded"] = bool(cd["is_downloaded"])
+                cd.pop("is_downloaded", None)
                 chapters.append(cd)
             return json_resp({"ok": True, "book": book_dict, "chapters": chapters})
 
@@ -734,7 +1038,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                                 thumb_cache.generate_placeholder_cover(key, brow["title"], _format_display_badge(brow["format"]))
                         else:
                             thumb_cache.generate_placeholder_cover(key, brow["title"], _format_display_badge(brow["format"]))
-            return bin_resp(dst.read_bytes(), "image/webp", cache_max_age=86400)
+            cover_headers = (
+                {"Cache-Control": "private, max-age=31536000, immutable"}
+                if qs.get("v")
+                else None
+            )
+            return bin_resp(
+                dst.read_bytes(),
+                "image/webp",
+                cache_max_age=86400,
+                etag=_file_etag(dst),
+                file_path=str(dst),
+                headers=cover_headers,
+            )
 
         # 4. Reader APIs (Image Manga / PDF + Reflowable EPUB / TXT + Bookmarks)
         m = re.fullmatch(r"/api/reader/bookmarks/(\d+)", path)
@@ -817,26 +1133,84 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             cpath = Path(crow["file_path"])
             cfmt = str(crow["format"])
             cache_k = f"{ch_id}:{page_idx}:{int(crow['mtime'] or 0)}"
+            transcode_fmt = fmt_q if fmt_q in ("webp", "avif", "jpeg") else ""
+            fallback_etag = f'"{thumb_cache.make_key(cache_k + "|" + (transcode_fmt or "raw") + "|" + qual_q)}"'
+            key_lock_getter = getattr(thumb_cache, "get_key_lock", None)
             if cfmt == "pdf":
                 dpi = max(96, min(240, int(_q1(qs, "dpi", "150") or 150)))
-                raw, mime = ebook_engine.render_pdf_page(cpath, page_idx, dpi=dpi, webp=False)
-                if fmt_q in ("webp", "avif", "jpeg"):
-                    try:
-                        raw, mime = thumb_cache.transcode_page_image(
-                            raw, fmt=fmt_q, quality_preset=qual_q, cache_key=f"pdf:{cache_k}:{dpi}"
+                pdf_cache_key = f"pdf:{cache_k}:{dpi}"
+                target_fmt = transcode_fmt or "png"
+                pdf_fallback_etag = (
+                    f'"{thumb_cache.make_key(pdf_cache_key + "|" + target_fmt + "|" + qual_q)}"'
+                )
+                lock = (
+                    key_lock_getter(f"page:{pdf_cache_key}:{target_fmt}:{qual_q}")
+                    if callable(key_lock_getter)
+                    else None
+                )
+                if lock is not None:
+                    lock.acquire()
+                try:
+                    cached = _get_cached_page_compat(
+                        pdf_cache_key, fmt=target_fmt, quality_preset=qual_q
+                    )
+                    if cached is not None:
+                        return _cached_page_response(cached, pdf_fallback_etag)
+                    raw, mime = ebook_engine.render_pdf_page(cpath, page_idx, dpi=dpi, webp=False)
+                    if transcode_fmt:
+                        tc_kwargs: dict[str, Any] = {
+                            "fmt": transcode_fmt,
+                            "quality_preset": qual_q,
+                        }
+                        if not callable(getattr(thumb_cache, "save_cached_page", None)):
+                            tc_kwargs["cache_key"] = pdf_cache_key
+                        try:
+                            raw, mime = thumb_cache.transcode_page_image(raw, **tc_kwargs)
+                        except Exception:
+                            pass
+                        else:
+                            _save_cached_page_compat(
+                                pdf_cache_key, raw, fmt=transcode_fmt, quality_preset=qual_q
+                            )
+                    else:
+                        _save_cached_page_compat(
+                            pdf_cache_key, raw, fmt="png", quality_preset=qual_q
                         )
+                    return bin_resp(raw, mime, cache_max_age=3600, etag=pdf_fallback_etag)
+                finally:
+                    if lock is not None:
+                        lock.release()
+            lock = (
+                key_lock_getter(f"page:{cache_k}:{transcode_fmt or 'raw'}:{qual_q}")
+                if callable(key_lock_getter)
+                else None
+            )
+            if lock is not None:
+                lock.acquire()
+            try:
+                if transcode_fmt:
+                    cached = _get_cached_page_compat(
+                        cache_k, fmt=transcode_fmt, quality_preset=qual_q
+                    )
+                    if cached is not None:
+                        return _cached_page_response(cached, fallback_etag)
+                raw, mime = archive_engine.read_page(cpath, cfmt, page_idx)
+                if transcode_fmt and mime != "image/gif":
+                    tc_kwargs = {"fmt": transcode_fmt, "quality_preset": qual_q}
+                    if not callable(getattr(thumb_cache, "save_cached_page", None)):
+                        tc_kwargs["cache_key"] = cache_k
+                    try:
+                        raw, mime = thumb_cache.transcode_page_image(raw, **tc_kwargs)
                     except Exception:
                         pass
-                return bin_resp(raw, mime, cache_max_age=3600)
-            raw, mime = archive_engine.read_page(cpath, cfmt, page_idx)
-            if fmt_q in ("webp", "avif", "jpeg") and mime != "image/gif":
-                try:
-                    raw, mime = thumb_cache.transcode_page_image(
-                        raw, fmt=fmt_q, quality_preset=qual_q, cache_key=cache_k
-                    )
-                except Exception:
-                    pass
-            return bin_resp(raw, mime, cache_max_age=3600)
+                    else:
+                        _save_cached_page_compat(
+                            cache_k, raw, fmt=transcode_fmt, quality_preset=qual_q
+                        )
+                return bin_resp(raw, mime, cache_max_age=3600, etag=fallback_etag)
+            finally:
+                if lock is not None:
+                    lock.release()
 
         def _resolve_ebook_target(book_id: int, vol_ch_id: int) -> tuple[Path, str, str, int]:
             brow = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
@@ -952,7 +1326,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 raise
             except Exception as exc:
                 return err_resp(f"EPUB 文件损坏或解析失败：{exc}", 422)
-            return bin_resp(raw, mime, cache_max_age=86400)
+            return bin_resp(
+                raw,
+                mime,
+                cache_max_age=86400,
+                etag=_file_etag(target_path, rel),
+            )
 
         if method == "POST" and path == "/api/reader/progress":
             data = _parse_json(body)
@@ -1085,10 +1464,56 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             default_sid = db.ensure_default_shelf(uid)
             if sid == default_sid:
                 return err_resp("默认书架不可删除", 400)
+            keep_items = _q1(qs, "delete_items", "") in ("1", "true", "yes")
             with db.write_tx() as conn:
+                owned = conn.execute(
+                    "SELECT 1 FROM shelves WHERE id = ? AND user_id = ?", (sid, uid)
+                ).fetchone()
+                if not owned:
+                    return err_resp("书架分组不存在", 404)
                 cnt = conn.execute("SELECT COUNT(1) AS c FROM shelves WHERE user_id = ?", (uid,)).fetchone()["c"]
                 if cnt <= 1:
                     return err_resp("至少保留一个书架分组", 400)
+                if not keep_items:
+                    rows = conn.execute(
+                        "SELECT id, item_type, book_id, cloud_source_id, cloud_remote_id, track_updates, "
+                        "title, author, cover_url, latest_chapter, known_chapter_count, unread_count, "
+                        "last_checked_at, added_at "
+                        "FROM shelf_items WHERE shelf_id = ? AND user_id = ? ORDER BY added_at ASC, id ASC",
+                        (sid, uid),
+                    ).fetchall()
+                    default_items = conn.execute(
+                        "SELECT id, item_type, book_id, cloud_source_id, cloud_remote_id "
+                        "FROM shelf_items WHERE shelf_id = ? AND user_id = ?",
+                        (default_sid, uid),
+                    ).fetchall()
+                    existing_local = {
+                        int(r["book_id"])
+                        for r in default_items
+                        if r["item_type"] == "local" and r["book_id"] is not None
+                    }
+                    existing_cloud = {
+                        (str(r["cloud_source_id"]), str(r["cloud_remote_id"]))
+                        for r in default_items
+                        if r["item_type"] == "cloud"
+                    }
+                    for r in rows:
+                        if r["item_type"] == "local" and r["book_id"] is not None:
+                            bid = int(r["book_id"])
+                            if bid in existing_local:
+                                conn.execute("DELETE FROM shelf_items WHERE id = ?", (int(r["id"]),))
+                                continue
+                            existing_local.add(bid)
+                        elif r["item_type"] == "cloud":
+                            key = (str(r["cloud_source_id"] or ""), str(r["cloud_remote_id"] or ""))
+                            if key in existing_cloud:
+                                conn.execute("DELETE FROM shelf_items WHERE id = ?", (int(r["id"]),))
+                                continue
+                            existing_cloud.add(key)
+                        conn.execute(
+                            "UPDATE shelf_items SET shelf_id = ? WHERE id = ? AND user_id = ?",
+                            (default_sid, int(r["id"]), uid),
+                        )
                 conn.execute("DELETE FROM shelves WHERE id = ? AND user_id = ?", (sid, uid))
             return json_resp({"ok": True})
 
@@ -1162,6 +1587,52 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     return json_resp({"ok": True, "id": int(cur.lastrowid)})
 
         m = re.fullmatch(r"/api/shelves/items/(\d+)", path)
+        if m and method == "PUT":
+            iid = int(m.group(1))
+            data = _parse_json(body)
+            current = db.get_conn().execute(
+                "SELECT * FROM shelf_items WHERE id = ? AND user_id = ?", (iid, uid)
+            ).fetchone()
+            if not current:
+                return err_resp("书架条目不存在", 404)
+            updates: list[str] = []
+            params: list[Any] = []
+            if "shelf_id" in data:
+                target_shelf = int(data.get("shelf_id") or 0)
+                srow = db.get_conn().execute(
+                    "SELECT id FROM shelves WHERE id = ? AND user_id = ?", (target_shelf, uid)
+                ).fetchone()
+                if not srow:
+                    return err_resp("目标书架不存在", 404)
+                updates.append("shelf_id = ?")
+                params.append(target_shelf)
+            if "track_updates" in data:
+                updates.append("track_updates = ?")
+                params.append(1 if _as_bool(data.get("track_updates")) else 0)
+            if _as_bool(data.get("mark_read")):
+                updates.append("unread_count = 0")
+            elif "unread_count" in data:
+                try:
+                    unread_val = max(0, int(data.get("unread_count") or 0))
+                except (TypeError, ValueError):
+                    return err_resp("unread_count 必须为非负整数")
+                updates.append("unread_count = ?")
+                params.append(unread_val)
+            if updates:
+                params.extend([iid, uid])
+                with db.write_tx() as conn:
+                    conn.execute(
+                        f"UPDATE shelf_items SET {', '.join(updates)} "
+                        "WHERE id = ? AND user_id = ?",
+                        params,
+                    )
+            updated = db.get_conn().execute(
+                "SELECT * FROM shelf_items WHERE id = ? AND user_id = ?", (iid, uid)
+            ).fetchone()
+            item = dict(updated) if updated else dict(current)
+            if item.get("item_type") == "cloud":
+                item["track_updates"] = bool(item.get("track_updates"))
+            return json_resp({"ok": True, "item": item})
         if m and method == "DELETE":
             iid = int(m.group(1))
             with db.write_tx() as conn:
@@ -1169,8 +1640,38 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             return json_resp({"ok": True})
 
         if method == "POST" and path == "/api/shelves/check-updates":
-            res = scheduler.check_cloud_shelf_updates(user_id=uid)
-            return json_resp({"ok": True, **res})
+            if not _shelf_check_lock.acquire(blocking=False):
+                return json_resp(
+                    {"ok": True, "running": True, "message": "正在后台检查更新"}
+                )
+
+            def _run_shelf_check() -> None:
+                try:
+                    scheduler.check_cloud_shelf_updates(user_id=uid)
+                except Exception:
+                    pass
+                finally:
+                    _shelf_check_lock.release()
+                    close_conn = getattr(db, "close_thread_conn", None)
+                    if callable(close_conn):
+                        try:
+                            close_conn()
+                        except Exception:
+                            pass
+
+            try:
+                thread = threading.Thread(
+                    target=_run_shelf_check,
+                    daemon=True,
+                    name="rdhub-shelf-check",
+                )
+                thread.start()
+            except Exception:
+                _shelf_check_lock.release()
+                raise
+            return json_resp(
+                {"ok": True, "running": True, "message": "正在后台检查更新"}
+            )
 
         # 7. Cloud Source Browsing & Reading Endpoints (HMAC-signed SSRF-safe image proxy)
         if method == "GET" and path == "/api/sources":
@@ -1207,10 +1708,13 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 return json_resp({"ok": True, "detail": det})
             if action == "chapters":
                 rid = _q1(qs, "remote_id")
-                return json_resp({"ok": True, "chapters": ad.chapters(rid)})
+                chapters = ad.chapters(rid)
+                _clear_cloud_shelf_unread(uid, sid, remote_id=rid)
+                return json_resp({"ok": True, "chapters": chapters})
             if action == "pages":
                 cid = _q1(qs, "chapter_id")
                 urls = ad.pages(cid)
+                _clear_cloud_shelf_unread(uid, sid, chapter_id=cid)
                 proxied = [
                     {
                         "index": i,
@@ -1245,6 +1749,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 force=bool(data.get("force", False)),
                 scrape_after=bool(data.get("scrape", False)),
             )
+            _watch_scan_notify(int(st.get("started_at") or 0))
             return json_resp({"ok": True, "scan": st})
 
         if method == "GET" and path == "/api/admin/scan/status":
@@ -1331,6 +1836,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 data["browse_layout"] = "pagination"
             if "transcode_quality" in data and data["transcode_quality"] not in ("standard", "high", "lossless"):
                 data["transcode_quality"] = "standard"
+            if "thumb_cache_max_mb" in data:
+                try:
+                    tcm = int(data["thumb_cache_max_mb"])
+                except (TypeError, ValueError):
+                    tcm = 512
+                data["thumb_cache_max_mb"] = max(32, min(65536, tcm))
             if "library_roots" in data and isinstance(data["library_roots"], list):
                 cleaned_roots = []
                 for item in data["library_roots"]:
@@ -1456,7 +1967,19 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         m = re.fullmatch(r"/api/admin/sources/([^/]+)/test", path)
         if m and method == "POST":
             sid = unquote(m.group(1))
-            res = registry.test_source(sid)
+            try:
+                adapter = registry.build_adapter(sid, allow_disabled=True)
+            except TypeError:
+                adapter = registry.build_adapter(sid)
+            ok, msg, ms = adapter.test()
+            now = int(time.time())
+            with db.write_tx() as conn:
+                conn.execute(
+                    "UPDATE sources SET last_status = ?, last_error = ?, last_latency_ms = ?, "
+                    "last_checked_at = ? WHERE id = ?",
+                    ("ok" if ok else "error", "" if ok else msg[:300], ms, now, sid),
+                )
+            res = {"id": sid, "ok": ok, "message": msg, "latency_ms": ms}
             return json_resp({"ok": res["ok"], **res})
 
         return err_resp(f"未找到接口: {method} {path}", 404)

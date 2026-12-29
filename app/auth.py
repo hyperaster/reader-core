@@ -15,17 +15,26 @@ PBKDF2_ITERS = 210_000
 
 _setup_lock = threading.Lock()
 _rate_lock = threading.Lock()
+_secret_lock = threading.Lock()
+_cached_secret: bytes | None = None
 _login_failures: dict[str, list[float]] = {}
 _LOGIN_WINDOW_SEC = 900.0
 _LOGIN_MAX_FAILS = 10
 
 
 def get_secret() -> bytes:
-    s = db.get_meta("auth_secret")
-    if not s:
-        s = secrets.token_hex(32)
-        db.set_meta("auth_secret", s)
-    return s.encode("utf-8")
+    global _cached_secret
+    if _cached_secret:
+        return _cached_secret
+    with _secret_lock:
+        if _cached_secret:
+            return _cached_secret
+        s = db.get_meta("auth_secret")
+        if not s:
+            s = secrets.token_hex(32)
+            db.set_meta("auth_secret", s)
+        _cached_secret = s.encode("utf-8")
+        return _cached_secret
 
 
 def check_login_rate_limit(key: str) -> tuple[bool, int]:
@@ -274,13 +283,14 @@ def admin_update_user(
     is_admin: bool | None = None,
 ) -> tuple[dict[str, Any], bool]:
     """Admin update user name / password / role with last-admin protection. Returns (user, token_rotated)."""
-    target = get_user_by_id(target_id)
-    if not target:
-        raise KeyError("用户不存在")
-
     now = int(time.time())
     rotate_token = False
     with db.write_tx() as conn:
+        target_row = conn.execute("SELECT * FROM users WHERE id = ?", (target_id,)).fetchone()
+        if not target_row:
+            raise KeyError("用户不存在")
+        target = dict(target_row)
+
         if username is not None:
             uname = username.strip()
             if not uname or " " in uname or len(uname) > 48:
@@ -334,19 +344,23 @@ def admin_delete_user(target_id: int, actor_id: int) -> None:
 
 
 def update_user_prefs(user_id: int, patch: dict[str, Any]) -> dict[str, Any]:
-    u = get_user_by_id(user_id)
-    if not u:
-        raise ValueError("用户不存在")
-    prefs = dict(u.get("prefs") or {})
-    for k, v in patch.items():
-        if isinstance(v, dict) and isinstance(prefs.get(k), dict):
-            merged = dict(prefs[k])
-            merged.update(v)
-            prefs[k] = merged
-        else:
-            prefs[k] = v
     now = int(time.time())
     with db.write_tx() as conn:
+        row = conn.execute("SELECT prefs_json FROM users WHERE id = ?", (user_id,)).fetchone()
+        if not row:
+            raise ValueError("用户不存在")
+        try:
+            loaded = json.loads(row["prefs_json"] or "{}")
+        except Exception:
+            loaded = {}
+        prefs = dict(loaded) if isinstance(loaded, dict) else {}
+        for k, v in patch.items():
+            if isinstance(v, dict) and isinstance(prefs.get(k), dict):
+                merged = dict(prefs[k])
+                merged.update(v)
+                prefs[k] = merged
+            else:
+                prefs[k] = v
         conn.execute(
             "UPDATE users SET prefs_json = ?, updated_at = ? WHERE id = ?",
             (json.dumps(prefs, ensure_ascii=False), now, user_id),

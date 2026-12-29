@@ -16,6 +16,7 @@ import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from
 
 type ScaleMode = 'fit_screen' | 'fit_width' | 'fit_height' | 'original';
 type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
+type ReaderQualityPreset = '80' | '90' | '100' | 'original';
 
 interface PageEntry {
   index: number;
@@ -29,6 +30,7 @@ interface MangaReaderModalProps {
   onSettingsUpdated?: (next: Partial<AppSettings>) => void;
   onClose: () => void;
   onProgressSaved?: () => void;
+  userId?: number;
 }
 
 const THEME_MAP: Record<
@@ -48,13 +50,58 @@ const MODE_LABELS: { value: ImageReaderMode; label: string }[] = [
   { value: 'webtoon_gap', label: '纵向留白' },
 ];
 
-const GAP_STORAGE_KEY = 'rdhub_webtoon_gap_px_v1';
+const QUALITY_PRESETS: { value: ReaderQualityPreset; label: string }[] = [
+  { value: '80', label: '80% 省流' },
+  { value: '90', label: '90% 标准' },
+  { value: '100', label: '100% 无损' },
+  { value: 'original', label: '原图' },
+];
 
-function loadSavedGapPx(settings: Partial<AppSettings>): number {
+const GAP_STORAGE_KEY = 'rdhub_webtoon_gap_px_v1';
+const USER_PREFS_PREFIX = 'rdhub_reader_prefs';
+
+interface UserReaderPrefs {
+  paperTheme?: PaperTheme;
+  scaleMode?: ScaleMode;
+  offsetFirstPage?: boolean;
+  webtoonPadding?: number;
+  webtoonGap?: number;
+  mode?: ImageReaderMode;
+  readDir?: ImageReaderDir;
+}
+
+function readerPrefsStorageKey(userId: number): string {
+  return `${USER_PREFS_PREFIX}_u${userId || 0}`;
+}
+
+function loadUserReaderPrefs(userId: number): UserReaderPrefs {
+  try {
+    const raw = localStorage.getItem(readerPrefsStorageKey(userId));
+    if (!raw) return {};
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object') return {};
+    return parsed as UserReaderPrefs;
+  } catch {
+    return {};
+  }
+}
+
+function saveUserReaderPrefs(userId: number, prefs: UserReaderPrefs) {
+  try {
+    localStorage.setItem(readerPrefsStorageKey(userId), JSON.stringify(prefs));
+  } catch {}
+}
+
+function loadSavedGapPx(settings: Partial<AppSettings>, userId = 0): number {
   if (typeof settings.webtoon_gap_px === 'number' && !Number.isNaN(settings.webtoon_gap_px)) {
     return Math.max(0, Math.min(20, Math.round(settings.webtoon_gap_px)));
   }
   try {
+    const scopedRaw = localStorage.getItem(`${GAP_STORAGE_KEY}_u${userId || 0}`);
+    if (scopedRaw !== null) {
+      const n = Number(scopedRaw);
+      if (!Number.isNaN(n)) return Math.max(0, Math.min(20, Math.round(n)));
+    }
     const raw = localStorage.getItem(GAP_STORAGE_KEY);
     if (raw !== null) {
       const n = Number(raw);
@@ -64,13 +111,13 @@ function loadSavedGapPx(settings: Partial<AppSettings>): number {
   return 12;
 }
 
-function cloudBmStorageKey(sourceId?: string, remoteId?: string): string {
-  return `rdhub_cloud_bm_${sourceId || 'src'}_${remoteId || 'id'}`;
+function cloudBmStorageKey(userId: number, sourceId?: string, remoteId?: string): string {
+  return `rdhub_cloud_bm_u${userId || 0}_${sourceId || 'src'}_${remoteId || 'id'}`;
 }
 
-function loadCloudBookmarks(sourceId?: string, remoteId?: string): BookmarkItem[] {
+function loadCloudBookmarks(userId: number, sourceId?: string, remoteId?: string): BookmarkItem[] {
   try {
-    const raw = localStorage.getItem(cloudBmStorageKey(sourceId, remoteId));
+    const raw = localStorage.getItem(cloudBmStorageKey(userId, sourceId, remoteId));
     if (!raw) return [];
     const arr = JSON.parse(raw);
     return Array.isArray(arr) ? (arr as BookmarkItem[]) : [];
@@ -79,9 +126,14 @@ function loadCloudBookmarks(sourceId?: string, remoteId?: string): BookmarkItem[
   }
 }
 
-function saveCloudBookmarks(sourceId: string | undefined, remoteId: string | undefined, items: BookmarkItem[]) {
+function saveCloudBookmarks(
+  userId: number,
+  sourceId: string | undefined,
+  remoteId: string | undefined,
+  items: BookmarkItem[],
+) {
   try {
-    localStorage.setItem(cloudBmStorageKey(sourceId, remoteId), JSON.stringify(items));
+    localStorage.setItem(cloudBmStorageKey(userId, sourceId, remoteId), JSON.stringify(items));
   } catch {}
 }
 
@@ -89,6 +141,14 @@ function scrollWebtoonStageToPage(el: HTMLDivElement | null, idx: number, total:
   if (!el || total <= 1) return;
   const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
   const clamped = Math.max(0, Math.min(total - 1, idx));
+  const node = el.querySelector<HTMLElement>(`[data-page-idx="${clamped}"]`);
+  if (node) {
+    const offsetParent = node.offsetParent as HTMLElement | null;
+    let targetTop = node.offsetTop;
+    if (offsetParent && offsetParent !== el) targetTop += offsetParent.offsetTop;
+    el.scrollTop = Math.max(0, Math.min(maxScroll, targetTop));
+    return;
+  }
   el.scrollTop = (clamped / (total - 1)) * maxScroll;
 }
 
@@ -116,10 +176,10 @@ function resolveInitialMode(settings: Partial<AppSettings>, session: ReaderSessi
 }
 
 function resolveInitialDir(settings: Partial<AppSettings>, session: ReaderSession): ImageReaderDir {
+  if (session.format.toLowerCase() === 'pdf') return 'ltr';
   if (settings.default_reader_dir === 'ltr' || settings.default_reader_dir === 'rtl') {
     return settings.default_reader_dir;
   }
-  if (session.format.toLowerCase() === 'pdf') return 'ltr';
   const raw = String(settings.default_reader_mode || '');
   if (raw === 'ltr' || raw === 'ltr_spread') return 'ltr';
   return 'rtl';
@@ -138,6 +198,7 @@ export function MangaReaderModal({
   onSettingsUpdated,
   onClose,
   onProgressSaved,
+  userId = 0,
 }: MangaReaderModalProps) {
   const { toast } = useToast();
   const active = Boolean(session && session.mode === 'image');
@@ -147,24 +208,30 @@ export function MangaReaderModal({
   const [pages, setPages] = useState<PageEntry[]>([]);
   const [pageIdx, setPageIdx] = useState(0);
   const [loading, setLoading] = useState(false);
+  const initialSavedPrefs = useMemo(() => loadUserReaderPrefs(userId), [userId]);
 
   // Active reader state
-  const [mode, setMode] = useState<ImageReaderMode>('single');
-  const [readDir, setReadDir] = useState<ImageReaderDir>('rtl');
-  const [scaleMode, setScaleMode] = useState<ScaleMode>('fit_screen');
+  const [mode, setMode] = useState<ImageReaderMode>(initialSavedPrefs.mode || 'single');
+  const [readDir, setReadDir] = useState<ImageReaderDir>(initialSavedPrefs.readDir || 'rtl');
+  const [scaleMode, setScaleMode] = useState<ScaleMode>(initialSavedPrefs.scaleMode || 'fit_screen');
   const [offsetFirstPage, setOffsetFirstPage] = useState(true);
-  const [webtoonPadding, setWebtoonPadding] = useState(0);
-  const [webtoonGapPx, setWebtoonGapPx] = useState<number>(() => loadSavedGapPx(settings));
-  const [paperTheme, setPaperTheme] = useState<PaperTheme>('dark');
+  const [webtoonPadding, setWebtoonPadding] = useState(
+    typeof initialSavedPrefs.webtoonPadding === 'number' ? initialSavedPrefs.webtoonPadding : 0,
+  );
+  const [webtoonGapPx, setWebtoonGapPx] = useState<number>(() => loadSavedGapPx(settings, userId));
+  const [paperTheme, setPaperTheme] = useState<PaperTheme>(initialSavedPrefs.paperTheme || 'dark');
   const [transcodeOn, setTranscodeOn] = useState(true);
+  const [qualityPreset, setQualityPreset] = useState<ReaderQualityPreset>('90');
   const [zoom, setZoom] = useState(100);
   const [rotate, setRotate] = useState(0);
   const [flipX, setFlipX] = useState(false);
   const [mouseDragging, setMouseDragging] = useState(false);
+  const [pageLoading, setPageLoading] = useState(false);
+  const [isSolidChapter, setIsSolidChapter] = useState(false);
+  const [firstPageLoaded, setFirstPageLoaded] = useState(false);
 
   // Page turn slide animation & mobile touch drag state
   const [turnAnim, setTurnAnim] = useState<'' | 'next' | 'prev'>('');
-  const [turnSeq, setTurnSeq] = useState(0);
   const [dragX, setDragX] = useState(0);
 
   // UI Chrome & Mutually Exclusive Drawers / Popover
@@ -177,14 +244,26 @@ export function MangaReaderModal({
   const [widePages, setWidePages] = useState<Record<number, boolean>>({});
   const [failedPages, setFailedPages] = useState<Record<number, number>>({});
   const [scrubPage, setScrubPage] = useState<number | null>(null);
+  const [nextChapterPrefetchToken, setNextChapterPrefetchToken] = useState(0);
 
   const rootRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const progBarRef = useRef<HTMLDivElement>(null);
+  const tocListRef = useRef<HTMLDivElement>(null);
+  const currentChapterBtnRef = useRef<HTMLButtonElement>(null);
   const saveTimerRef = useRef<number | null>(null);
   const pendingProgressRef = useRef<Record<string, unknown> | null>(null);
   const onProgressSavedRef = useRef(onProgressSaved);
   onProgressSavedRef.current = onProgressSaved;
+  const preloadPoolRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const nextChapterPreloadRef = useRef<Map<string, HTMLImageElement>>(new Map());
+  const toggleBookmarkRef = useRef<() => Promise<void>>(async () => {});
+  const lastSavedPrefsRef = useRef<string | null>(null);
+  const persistPrefsReadyRef = useRef(false);
+  const webtoonRafRef = useRef<number | null>(null);
+  const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
+  const zoomRef = useRef(zoom);
+  zoomRef.current = zoom;
   const wheelLockUntilRef = useRef<number>(0);
   const mousePanRef = useRef({
     active: false,
@@ -202,16 +281,30 @@ export function MangaReaderModal({
     lockedAxis: '' | 'x' | 'y';
     moved: boolean;
   }>({ active: false, startX: 0, startY: 0, startTime: 0, lockedAxis: '', moved: false });
+  const touchRefExtraRef = useRef({ lastX: 0, lastY: 0, pinchActive: false, pinchStartDist: 0, pinchStartZoom: 100 });
   const suppressNextClickRef = useRef(false);
   const pendingLandingRef = useRef<'last' | number | null>(null);
 
   const isWebtoon = mode === 'webtoon' || mode === 'webtoon_gap';
   const isSpread = mode === 'spread';
   const isRtl = readDir === 'rtl';
+  const isWebtoonRef = useRef(isWebtoon);
+  isWebtoonRef.current = isWebtoon;
 
   const tcFormat = (settings.transcode_format || 'webp') as TranscodeFormat;
   const rawTcQ = String(settings.transcode_quality || 'standard');
   const tcQuality: TranscodeQuality = rawTcQ === 'high' || rawTcQ === 'lossless' ? rawTcQ : 'standard';
+  const isPdf = Boolean(session && session.format.toLowerCase() === 'pdf');
+  const effectiveQuality: TranscodeQuality =
+    qualityPreset === '80'
+      ? 'standard'
+      : qualityPreset === '90'
+        ? 'high'
+        : qualityPreset === '100'
+          ? 'lossless'
+          : tcQuality;
+  const pdfDpi = isPdf ? (zoom > 125 ? 240 : window.devicePixelRatio >= 1.5 ? 200 : 150) : 0;
+  const pageUrlRef = useRef<(entry: PageEntry) => string>(() => '');
 
   const stepZoom = useCallback((dir: 1 | -1) => {
     setZoom(z => {
@@ -250,16 +343,31 @@ export function MangaReaderModal({
   useEffect(() => {
     if (!active || !session) return;
     let cancelled = false;
+    const prefs = loadUserReaderPrefs(userId);
+    const preferredMode = prefs.mode || resolveInitialMode(settings, session);
+    const preferredDir = prefs.readDir || resolveInitialDir(settings, session);
+    const preferredTheme = prefs.paperTheme && prefs.paperTheme in THEME_MAP ? prefs.paperTheme : 'dark';
+    const preferredScale = prefs.scaleMode || (session.format.toLowerCase() === 'pdf' ? 'fit_width' : 'fit_screen');
+    const preferredOffset = typeof prefs.offsetFirstPage === 'boolean' ? prefs.offsetFirstPage : true;
+    const preferredPadding =
+      typeof prefs.webtoonPadding === 'number' ? Math.max(0, Math.min(10, Math.round(prefs.webtoonPadding))) : 0;
     setChapterIdx(session.chapterIndex || 0);
     setPageIdx(session.initialPage || 0);
-    setMode(resolveInitialMode(settings, session));
-    setReadDir(resolveInitialDir(settings, session));
-    setScaleMode(session.format.toLowerCase() === 'pdf' ? 'fit_width' : 'fit_screen');
-    setOffsetFirstPage(true);
-    setWebtoonPadding(0);
-    setWebtoonGapPx(loadSavedGapPx(settings));
-    setPaperTheme('dark');
+    setMode(preferredMode);
+    setReadDir(preferredDir);
+    setScaleMode(preferredScale);
+    setOffsetFirstPage(preferredOffset);
+    setWebtoonPadding(preferredPadding);
+    setWebtoonGapPx(prefs.webtoonGap ?? loadSavedGapPx(settings, userId));
+    setPaperTheme(preferredTheme);
     setTranscodeOn(shouldTranscodeByDefault(settings));
+    setQualityPreset(
+      settings.transcode_quality === 'high'
+        ? '90'
+        : settings.transcode_quality === 'lossless'
+          ? '100'
+          : '80',
+    );
     setZoom(100);
     setRotate(0);
     setFlipX(false);
@@ -273,7 +381,24 @@ export function MangaReaderModal({
     setWidePages({});
     setFailedPages({});
     setScrubPage(null);
-    pendingLandingRef.current = null;
+    setPageLoading(false);
+    setIsSolidChapter(false);
+    setFirstPageLoaded(false);
+    nextChapterPreloadRef.current.clear();
+    preloadPoolRef.current.clear();
+    setNextChapterPrefetchToken(n => n + 1);
+    pendingLandingRef.current =
+      typeof session.initialPage === 'number' && session.initialPage > 0 ? session.initialPage : null;
+    persistPrefsReadyRef.current = false;
+    lastSavedPrefsRef.current = JSON.stringify({
+      paperTheme: preferredTheme,
+      scaleMode: preferredScale,
+      offsetFirstPage: preferredOffset,
+      webtoonPadding: preferredPadding,
+      webtoonGap: prefs.webtoonGap ?? loadSavedGapPx(settings, userId),
+      mode: preferredMode,
+      readDir: preferredDir,
+    });
 
     if (session.sourceType === 'local' && session.bookId) {
       void api
@@ -285,14 +410,40 @@ export function MangaReaderModal({
           if (!cancelled) setBookmarks([]);
         });
     } else {
-      setBookmarks(loadCloudBookmarks(session.cloudSourceId, session.cloudRemoteId));
+      setBookmarks(loadCloudBookmarks(userId, session.cloudSourceId, session.cloudRemoteId));
     }
 
     return () => {
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session]);
+  }, [active, session, userId]);
+
+  // Persist reader preferences per user
+  useEffect(() => {
+    if (!active) return;
+    if (lastSavedPrefsRef.current === null) return;
+    if (!persistPrefsReadyRef.current) {
+      persistPrefsReadyRef.current = true;
+      return;
+    }
+    const payload: UserReaderPrefs = {
+      paperTheme,
+      scaleMode,
+      offsetFirstPage,
+      webtoonPadding,
+      webtoonGap: webtoonGapPx,
+      mode,
+      readDir,
+    };
+    const serialized = JSON.stringify(payload);
+    if (lastSavedPrefsRef.current === serialized) return;
+    lastSavedPrefsRef.current = serialized;
+    saveUserReaderPrefs(userId, payload);
+    try {
+      localStorage.setItem(`${GAP_STORAGE_KEY}_u${userId || 0}`, String(webtoonGapPx));
+    } catch {}
+  }, [active, userId, paperTheme, scaleMode, offsetFirstPage, webtoonPadding, webtoonGapPx, mode, readDir]);
 
   // Load chapter pages
   useEffect(() => {
@@ -301,6 +452,8 @@ export function MangaReaderModal({
     const pendingLanding = pendingLandingRef.current;
     pendingLandingRef.current = null;
     setLoading(true);
+    setIsSolidChapter(false);
+    setFirstPageLoaded(false);
     setPages([]);
     setWidePages({});
     setFailedPages({});
@@ -317,7 +470,7 @@ export function MangaReaderModal({
       } else {
         setPageIdx(prev => Math.max(0, Math.min(prev, maxIdx)));
       }
-      if (isWebtoon && targetIdx !== null) {
+      if (isWebtoonRef.current && targetIdx !== null) {
         const scrollTarget = targetIdx;
         requestAnimationFrame(() => {
           requestAnimationFrame(() => {
@@ -334,6 +487,7 @@ export function MangaReaderModal({
           if (!ch) return;
           const res = await api.chapterPages(ch.id);
           if (!cancelled) {
+            setIsSolidChapter(Boolean(res.is_solid));
             setPages(res.pages);
             applyLanding(res.pages.length);
           }
@@ -373,26 +527,122 @@ export function MangaReaderModal({
       let base = entry.url;
       if (session?.sourceType === 'local' && transcodeOn) {
         const sep = base.includes('?') ? '&' : '?';
-        base = `${base}${sep}fmt=${tcFormat}&quality=${tcQuality}`;
+        base = `${base}${sep}fmt=${tcFormat}&quality=${effectiveQuality}`;
+      }
+      if (session?.format.toLowerCase() === 'pdf') {
+        const sep = base.includes('?') ? '&' : '?';
+        base = `${base}${sep}dpi=${pdfDpi}`;
       }
       if (retry > 0) {
         return `${base}${base.includes('?') ? '&' : '?'}r=${retry}`;
       }
       return base;
     },
-    [session, transcodeOn, tcFormat, tcQuality, failedPages],
+    [session, transcodeOn, tcFormat, effectiveQuality, pdfDpi, failedPages],
   );
+  pageUrlRef.current = pageUrl;
 
-  // Silent +4 page preload
+  // Silent preload pool [-2, +5] (or [-2, +6] in spread) + wide-page detection
+  const preloadUrl = useCallback((url: string) => {
+    const buffer = nextChapterPreloadRef.current;
+    if (buffer.has(url)) return;
+    const img = new Image();
+    img.src = url;
+    buffer.set(url, img);
+    if (buffer.size > 6) {
+      const firstKey = buffer.keys().next().value;
+      if (typeof firstKey === 'string') buffer.delete(firstKey);
+    }
+  }, []);
+
   useEffect(() => {
     if (!active || pages.length === 0) return;
-    for (let offset = 1; offset <= 4; offset++) {
-      const target = pages[pageIdx + offset];
-      if (!target) break;
-      const img = new Image();
-      img.src = pageUrl(target);
+    const pool = preloadPoolRef.current;
+    const startRange = -2;
+    const endRange = isSpread ? 6 : 5;
+    const wanted = new Set<string>();
+    const preloadImage = (url: string, capturedIdx?: number) => {
+      wanted.add(url);
+      let img = pool.get(url);
+      if (!img) {
+        img = new Image();
+        img.onload = () => {
+          if (capturedIdx === undefined) return;
+          const isWide = img!.naturalWidth > img!.naturalHeight * 1.15;
+          setWidePages(prev => (prev[capturedIdx] === isWide ? prev : { ...prev, [capturedIdx]: isWide }));
+        };
+        img.onerror = () => {
+          pool.delete(url);
+        };
+        img.src = url;
+        pool.set(url, img);
+      }
+    };
+    for (let offset = startRange; offset <= endRange; offset++) {
+      const targetIdx = pageIdx + offset;
+      const target = pages[targetIdx];
+      if (!target) continue;
+      preloadImage(pageUrlRef.current(target), target.index);
     }
-  }, [active, pages, pageIdx, pageUrl]);
+    pool.forEach((_, key) => {
+      if (!wanted.has(key)) pool.delete(key);
+    });
+  }, [active, pages, pageIdx, isSpread]);
+
+  // Silent prefetch next chapter pages when near chapter end
+  useEffect(() => {
+    if (!active || !session || pages.length === 0) return;
+    if (pageIdx < pages.length - 3) return;
+    if (chapterIdx + 1 >= chapterCount) return;
+    if (session.sourceType === 'local') {
+      const nextCh = session.chapters?.[chapterIdx + 1];
+      if (!nextCh) return;
+      void api
+        .chapterPages(nextCh.id)
+        .then(res => {
+          res.pages.slice(0, 2).forEach(p => {
+            void preloadUrl(p.url);
+          });
+        })
+        .catch(() => {});
+    } else if (session.sourceType === 'cloud' && session.cloudSourceId) {
+      const nextCh = session.cloudChapters?.[chapterIdx + 1];
+      if (!nextCh) return;
+      void api
+        .sourcePages(session.cloudSourceId, nextCh.remote_chapter_id)
+        .then(res => {
+          res.pages.slice(0, 2).forEach(p => {
+            void preloadUrl(p.url);
+          });
+        })
+        .catch(() => {});
+    }
+  }, [active, session, pages.length, pageIdx, chapterIdx, chapterCount, nextChapterPrefetchToken]);
+
+  // Keep active page loading indicator accurate and prefetch images in the background
+  useEffect(() => {
+    if (!active || pages.length === 0 || loading) return;
+    if (!pages[pageIdx]) {
+      setPageLoading(false);
+      return;
+    }
+    setPageLoading(true);
+    const url = pageUrlRef.current(pages[pageIdx]);
+    const img = new Image();
+    img.onload = () => setPageLoading(false);
+    img.onerror = () => setPageLoading(false);
+    img.src = url;
+    return () => {
+      img.onload = null;
+      img.onerror = null;
+    };
+  }, [active, pages, pageIdx, loading, pageUrl, isSpread, zoom]);
+
+  // Clear/reprime preload pool when closing
+  useEffect(() => {
+    if (active) return;
+    preloadPoolRef.current.clear();
+  }, [active]);
 
   const flushPendingProgress = useCallback(() => {
     const payload = pendingProgressRef.current;
@@ -419,12 +669,24 @@ export function MangaReaderModal({
     };
   }, [flushPendingProgress]);
 
+  const hasSpreadPartner = useCallback(
+    (idx: number) => {
+      if (!isSpread) return false;
+      if (offsetFirstPage && idx === 0) return false;
+      if (idx + 1 >= pages.length) return false;
+      if (widePages[idx] || widePages[idx + 1]) return false;
+      return true;
+    },
+    [isSpread, offsetFirstPage, pages.length, widePages],
+  );
+
   // Debounced reading progress sync (local books only — cloud history removed)
   useEffect(() => {
     if (!active || !session || session.sourceType !== 'local' || !session.bookId || pages.length === 0) return;
     if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     const isLastCh = chapterIdx >= chapterCount - 1;
-    const isDone = isLastCh && pageIdx >= pages.length - 1;
+    const lastVisibleIdx = hasSpreadPartner(pageIdx) ? pageIdx + 1 : pageIdx;
+    const isDone = isLastCh && lastVisibleIdx >= pages.length - 1;
     const ch = session.chapters?.[chapterIdx];
     const pct = Math.round(((pageIdx + 1) / pages.length) * 100);
     pendingProgressRef.current = {
@@ -450,18 +712,7 @@ export function MangaReaderModal({
     return () => {
       if (saveTimerRef.current) window.clearTimeout(saveTimerRef.current);
     };
-  }, [active, session, chapterIdx, pageIdx, pages.length, chapterCount, currentChapterTitle]);
-
-  const hasSpreadPartner = useCallback(
-    (idx: number) => {
-      if (!isSpread) return false;
-      if (offsetFirstPage && idx === 0) return false;
-      if (idx + 1 >= pages.length) return false;
-      if (widePages[idx] || widePages[idx + 1]) return false;
-      return true;
-    },
-    [isSpread, offsetFirstPage, pages.length, widePages],
-  );
+  }, [active, session, chapterIdx, pageIdx, pages.length, chapterCount, currentChapterTitle, hasSpreadPartner]);
 
   const stepForward = useCallback(
     (visualDir?: 'next' | 'prev') => {
@@ -469,12 +720,10 @@ export function MangaReaderModal({
       const step = hasSpreadPartner(pageIdx) ? 2 : 1;
       if (pageIdx + step < pages.length) {
         setTurnAnim(visualDir || (isRtl ? 'prev' : 'next'));
-        setTurnSeq(s => s + 1);
         setPageIdx(pageIdx + step);
         if (stageRef.current) stageRef.current.scrollTop = 0;
       } else if (chapterIdx + 1 < chapterCount) {
         setTurnAnim(visualDir || (isRtl ? 'prev' : 'next'));
-        setTurnSeq(s => s + 1);
         pendingLandingRef.current = 0;
         setChapterIdx(c => c + 1);
         setPageIdx(0);
@@ -498,12 +747,10 @@ export function MangaReaderModal({
       }
       if (pageIdx - step >= 0) {
         setTurnAnim(visualDir || (isRtl ? 'next' : 'prev'));
-        setTurnSeq(s => s + 1);
         setPageIdx(pageIdx - step);
         if (stageRef.current) stageRef.current.scrollTop = 0;
       } else if (chapterIdx > 0) {
         setTurnAnim(visualDir || (isRtl ? 'next' : 'prev'));
-        setTurnSeq(s => s + 1);
         pendingLandingRef.current = 'last';
         setChapterIdx(c => c - 1);
         if (stageRef.current) stageRef.current.scrollTop = 0;
@@ -578,20 +825,80 @@ export function MangaReaderModal({
     };
   }, [active]);
 
-  // Keyboard shortcuts: ONLY ← / → paging (+ Escape to close drawers/modal)
+  // Keyboard shortcuts: paging, zoom, fullscreen, bookmark, Escape
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
       const activeEl = document.activeElement as HTMLElement | null;
+      const isSlider = activeEl?.getAttribute('role') === 'slider' || Boolean(activeEl?.closest('[role="slider"]'));
       const isTextInput =
         activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
-      if (isTextInput) return;
+      if (isTextInput || isSlider) return;
 
       if (e.key === 'Escape') {
         e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
         else if (optsOpen) setOptsOpen(false);
         else onClose();
+        return;
+      }
+      if (e.key === ' ') {
+        e.preventDefault();
+        if (isWebtoon) {
+          const el = stageRef.current;
+          if (el) el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, el.clientHeight * 0.85));
+        } else {
+          stepForward();
+        }
+        return;
+      }
+      if (e.key === 'PageDown') {
+        e.preventDefault();
+        if (isWebtoon) {
+          const el = stageRef.current;
+          if (el) el.scrollTop = Math.min(el.scrollHeight, el.scrollTop + Math.max(120, el.clientHeight * 0.85));
+        } else {
+          stepForward();
+        }
+        return;
+      }
+      if (e.key === 'PageUp') {
+        e.preventDefault();
+        if (isWebtoon) {
+          const el = stageRef.current;
+          if (el) el.scrollTop = Math.max(0, el.scrollTop - Math.max(120, el.clientHeight * 0.85));
+        } else {
+          stepBackward();
+        }
+        return;
+      }
+      if (e.key === '+' || e.key === '=') {
+        e.preventDefault();
+        stepZoom(1);
+        return;
+      }
+      if (e.key === '-') {
+        e.preventDefault();
+        stepZoom(-1);
+        return;
+      }
+      if (e.key === '0') {
+        e.preventDefault();
+        setZoom(100);
+        return;
+      }
+      if (e.key === 'f' || e.key === 'F') {
+        e.preventDefault();
+        if (document.fullscreenElement) {
+          void document.exitFullscreen?.().catch(() => {});
+        } else {
+          void rootRef.current?.requestFullscreen?.().catch(() => {});
+        }
+        return;
+      }
+      if (e.key === 'b' || e.key === 'B') {
+        e.preventDefault();
+        void toggleBookmarkRef.current();
         return;
       }
       if (isWebtoon) {
@@ -621,7 +928,19 @@ export function MangaReaderModal({
     };
     window.addEventListener('keydown', onKey, { capture: true });
     return () => window.removeEventListener('keydown', onKey, { capture: true });
-  }, [active, isWebtoon, isRtl, chapterIdx, chapterCount, drawerTab, optsOpen, onClose, stepForward, stepBackward]);
+  }, [
+    active,
+    isWebtoon,
+    isRtl,
+    chapterIdx,
+    chapterCount,
+    drawerTab,
+    optsOpen,
+    onClose,
+    stepForward,
+    stepBackward,
+    stepZoom,
+  ]);
 
   const handleScaleModeChange = (nextScale: ScaleMode) => {
     setScaleMode(nextScale);
@@ -637,6 +956,7 @@ export function MangaReaderModal({
     setWebtoonGapPx(parsed);
     try {
       localStorage.setItem(GAP_STORAGE_KEY, String(parsed));
+      localStorage.setItem(`${GAP_STORAGE_KEY}_u${userId || 0}`, String(parsed));
     } catch {}
     void api
       .updatePrefs({ webtoon_gap_px: parsed })
@@ -698,7 +1018,7 @@ export function MangaReaderModal({
       };
       setBookmarks(prev => {
         const next = [item, ...prev].slice(0, 100);
-        saveCloudBookmarks(session.cloudSourceId, session.cloudRemoteId, next);
+        saveCloudBookmarks(userId, session.cloudSourceId, session.cloudRemoteId, next);
         return next;
       });
       toast('已添加书签');
@@ -717,43 +1037,103 @@ export function MangaReaderModal({
     } else {
       setBookmarks(prev => {
         const next = prev.filter(x => x.id !== bmId);
-        saveCloudBookmarks(session.cloudSourceId, session.cloudRemoteId, next);
+        saveCloudBookmarks(userId, session.cloudSourceId, session.cloudRemoteId, next);
         return next;
       });
     }
   };
+  toggleBookmarkRef.current = toggleCurrentBookmark;
 
   const jumpToPage = useCallback(
     (targetIdx: number) => {
       const clamped = Math.max(0, Math.min(Math.max(0, pages.length - 1), targetIdx));
       setTurnAnim('');
+      setZoom(100);
       setPageIdx(clamped);
       if (isWebtoon) {
         scrollWebtoonStageToPage(stageRef.current, clamped, pages.length);
       } else if (stageRef.current) {
         stageRef.current.scrollTop = 0;
+        stageRef.current.scrollLeft = 0;
       }
     },
     [pages.length, isWebtoon],
   );
 
-  // Mobile Touch Swipe Handlers
+  // Clamp page index when spread wide-page detection changes partner layout / after load
+  useEffect(() => {
+    if (pages.length === 0) return;
+    setPageIdx(prev => (prev > pages.length - 1 ? pages.length - 1 : Math.max(0, prev)));
+  }, [pages.length]);
+
+  // Mobile Touch Handlers: pinch zoom, double-tap, swipe paging with strict boundary clamps
   const onTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (isWebtoon || zoom > 105 || e.touches.length !== 1) {
+    if (e.touches.length === 2) {
+      touchRef.current.active = false;
+      setDragX(0);
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      touchRefExtraRef.current = {
+        lastX: 0,
+        lastY: 0,
+        pinchActive: true,
+        pinchStartDist: Math.max(1, dist),
+        pinchStartZoom: zoomRef.current,
+      };
+      return;
+    }
+    if (isWebtoon || e.touches.length !== 1) {
       touchRef.current.active = false;
       return;
     }
+    touchRefExtraRef.current.pinchActive = false;
     const t = e.touches[0];
+    const now = Date.now();
+    const prevTap = lastTapRef.current;
+    if (prevTap && now - prevTap.time < 300 && Math.hypot(t.clientX - prevTap.x, t.clientY - prevTap.y) < 36) {
+      suppressNextClickRef.current = true;
+      window.setTimeout(() => {
+        suppressNextClickRef.current = false;
+      }, 320);
+      lastTapRef.current = null;
+      setZoom(prev => (prev > 100 ? 100 : 180));
+      return;
+    }
+    lastTapRef.current = { time: now, x: t.clientX, y: t.clientY };
     const w = window.innerWidth;
     if (t.clientX < 28 || t.clientX > w - 28) {
       touchRef.current.active = false;
+      return;
+    }
+    if (zoomRef.current > 100) {
+      // Drag-to-pan in zoomed state; paging is disabled while zoomed
+      const el = stageRef.current;
+      touchRef.current.active = true;
+      touchRef.current.startX = t.clientX;
+      touchRef.current.startY = t.clientY;
+      touchRef.current.startTime = now;
+      touchRef.current.lockedAxis = 'y';
+      touchRef.current.moved = false;
+      touchRefExtraRef.current.lastX = t.clientX;
+      touchRefExtraRef.current.lastY = t.clientY;
+      if (el) {
+        mousePanRef.current = {
+          active: false,
+          moved: false,
+          startX: t.clientX,
+          startY: t.clientY,
+          scrollLeft: el.scrollLeft,
+          scrollTop: el.scrollTop,
+        };
+      }
       return;
     }
     touchRef.current = {
       active: true,
       startX: t.clientX,
       startY: t.clientY,
-      startTime: Date.now(),
+      startTime: now,
       lockedAxis: '',
       moved: false,
     };
@@ -761,12 +1141,60 @@ export function MangaReaderModal({
   };
 
   const onTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (e.touches.length === 2) {
+      const pinch = touchRefExtraRef.current;
+      if (!pinch.pinchActive) {
+        touchRef.current.active = false;
+        setDragX(0);
+        const a = e.touches[0];
+        const b = e.touches[1];
+        pinch.pinchActive = true;
+        pinch.pinchStartDist = Math.max(1, Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY));
+        pinch.pinchStartZoom = zoomRef.current;
+        return;
+      }
+      const a = e.touches[0];
+      const b = e.touches[1];
+      const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
+      const ratio = dist / Math.max(1, pinch.pinchStartDist);
+      const nextZoom = Math.max(50, Math.min(300, Math.round(pinch.pinchStartZoom * ratio)));
+      setZoom(nextZoom);
+      return;
+    }
+    if (touchRefExtraRef.current.pinchActive) {
+      if (e.touches.length < 2) {
+        touchRefExtraRef.current.pinchActive = false;
+      }
+      touchRef.current.active = false;
+      setDragX(0);
+      return;
+    }
     if (!touchRef.current.active || e.touches.length !== 1) {
       touchRef.current.active = false;
       setDragX(0);
       return;
     }
     const t = e.touches[0];
+    if (zoomRef.current > 100) {
+      const el = stageRef.current;
+      if (el) {
+        const dx = t.clientX - touchRefExtraRef.current.lastX;
+        const dy = t.clientY - touchRefExtraRef.current.lastY;
+        touchRefExtraRef.current.lastX = t.clientX;
+        touchRefExtraRef.current.lastY = t.clientY;
+        if (Math.hypot(dx, dy) > 1) {
+          touchRef.current.moved = true;
+          const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          el.scrollLeft = Math.max(0, Math.min(maxLeft, el.scrollLeft - dx));
+          el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop - dy));
+          if (touchRef.current.moved) {
+            suppressNextClickRef.current = true;
+          }
+        }
+      }
+      return;
+    }
     const dx = t.clientX - touchRef.current.startX;
     const dy = t.clientY - touchRef.current.startY;
     if (!touchRef.current.lockedAxis) {
@@ -780,10 +1208,25 @@ export function MangaReaderModal({
   };
 
   const onTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    if (touchRefExtraRef.current.pinchActive) {
+      touchRefExtraRef.current.pinchActive = false;
+      touchRef.current.active = false;
+      setDragX(0);
+      return;
+    }
     if (!touchRef.current.active) return;
     const { startX, startTime, lockedAxis, moved } = touchRef.current;
     touchRef.current.active = false;
     setDragX(0);
+    if (zoomRef.current > 100) {
+      if (moved) {
+        suppressNextClickRef.current = true;
+        window.setTimeout(() => {
+          suppressNextClickRef.current = false;
+        }, 260);
+      }
+      return;
+    }
     if (lockedAxis !== 'x' || !moved) return;
     const endX = e.changedTouches[0]?.clientX ?? startX;
     const dx = endX - startX;
@@ -806,11 +1249,56 @@ export function MangaReaderModal({
 
   const handleWebtoonScroll = () => {
     if (!isWebtoon || !stageRef.current || pages.length === 0) return;
-    const el = stageRef.current;
-    const ratio = el.scrollTop / Math.max(1, el.scrollHeight - el.clientHeight);
-    const est = Math.min(pages.length - 1, Math.max(0, Math.round(ratio * (pages.length - 1))));
-    if (est !== pageIdx) setPageIdx(est);
+    if (webtoonRafRef.current !== null) return;
+    webtoonRafRef.current = window.requestAnimationFrame(() => {
+      webtoonRafRef.current = null;
+      const el = stageRef.current;
+      if (!el) return;
+      const nodes = el.querySelectorAll<HTMLElement>('[data-page-idx]');
+      if (nodes.length === 0) return;
+      const stageRect = el.getBoundingClientRect();
+      const probeY = stageRect.top + Math.min(stageRect.height * 0.42, 360);
+      let bestIdx = 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      nodes.forEach(node => {
+        const rect = node.getBoundingClientRect();
+        const idx = Number(node.dataset.pageIdx);
+        if (Number.isNaN(idx)) return;
+        if (probeY >= rect.top && probeY <= rect.bottom) {
+          bestIdx = idx;
+          bestDist = 0;
+          return;
+        }
+        const dist = Math.abs((rect.top + rect.bottom) / 2 - probeY);
+        if (dist < bestDist) {
+          bestDist = dist;
+          bestIdx = idx;
+        }
+      });
+      const clamped = Math.min(pages.length - 1, Math.max(0, bestIdx));
+      if (clamped !== pageIdx) setPageIdx(clamped);
+    });
   };
+
+  // Auto-scroll current chapter button into the middle of the TOC list when drawer opens
+  useEffect(() => {
+    if (drawerTab !== 'toc' || tocSubTab !== 'chapters') return;
+    const btn = currentChapterBtnRef.current;
+    const list = tocListRef.current;
+    if (!btn || !list) return;
+    const listRect = list.getBoundingClientRect();
+    const btnRect = btn.getBoundingClientRect();
+    const delta = btnRect.top + btnRect.height / 2 - (listRect.top + listRect.height / 2);
+    list.scrollTop = Math.max(0, list.scrollTop + delta);
+  }, [drawerTab, tocSubTab, chapterIdx]);
+
+  useEffect(() => {
+    return () => {
+      if (webtoonRafRef.current !== null) {
+        window.cancelAnimationFrame(webtoonRafRef.current);
+      }
+    };
+  }, []);
 
   if (!active || !session) return null;
 
@@ -866,8 +1354,8 @@ export function MangaReaderModal({
     }
     return {
       ...base,
-      maxHeight: 'calc(100vh - 126px)',
-      maxWidth: spreadSecond ? '47vw' : '95vw',
+      maxHeight: chromeVisible ? 'calc(100vh - 126px)' : '100dvh',
+      maxWidth: spreadSecond ? '47vw' : chromeVisible ? '95vw' : '100vw',
       width: 'auto',
       height: 'auto',
       objectFit: 'contain',
@@ -1036,7 +1524,9 @@ export function MangaReaderModal({
         }`}
       >
         {loading ? (
-          <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">正在加载页面...</div>
+          <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">
+            {isSolidChapter ? '正在解压固实归档...' : '正在加载页面...'}
+          </div>
         ) : pages.length === 0 ? (
           <div className="h-full grid place-items-center text-[13px] opacity-65">当前章节暂无图像页</div>
         ) : isWebtoon ? (
@@ -1049,7 +1539,7 @@ export function MangaReaderModal({
             }}
           >
             {pages.map(p => (
-              <div key={p.index} className="w-full relative">
+              <div key={p.index} data-page-idx={p.index} className="w-full relative min-h-[240px]">
                 {failedPages[p.index] === -1 ? (
                   <div
                     className="py-12 border flex flex-col items-center gap-2"
@@ -1072,6 +1562,9 @@ export function MangaReaderModal({
                     src={pageUrl(p)}
                     alt={`P${p.index + 1}`}
                     loading="lazy"
+                    onLoad={() => {
+                      if (p.index === 0) setFirstPageLoaded(true);
+                    }}
                     onError={() => setFailedPages(prev => ({ ...prev, [p.index]: -1 }))}
                     className="w-full h-auto block"
                   />
@@ -1080,9 +1573,22 @@ export function MangaReaderModal({
             ))}
           </div>
         ) : (
-          <div className="min-h-full min-w-full flex p-2 sm:p-4 pt-14 pb-20">
+          <div
+            className={`relative min-h-full min-w-full flex p-2 sm:p-4 ${
+              chromeVisible ? 'pt-14 pb-20' : 'pt-0 pb-0'
+            }`}
+          >
+            {pageLoading && (
+              <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center">
+                <div
+                  className="ef-mono text-[11.5px] font-bold px-3 py-1.5 border backdrop-blur-sm"
+                  style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
+                >
+                  {isSolidChapter && !firstPageLoaded ? '正在解压固实归档...' : '正在加载页面...'}
+                </div>
+              </div>
+            )}
             <div
-              key={`${chapterIdx}-${pageIdx}-${turnSeq}-${scaleMode}`}
               className={`m-auto flex items-center justify-center gap-1 ${isRtl ? 'flex-row-reverse' : 'flex-row'} ${pageAnimCls}`}
               style={{
                 transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
@@ -1117,6 +1623,7 @@ export function MangaReaderModal({
                     onLoad={e => {
                       const im = e.currentTarget;
                       const isWide = im.naturalWidth > im.naturalHeight * 1.15;
+                      setFirstPageLoaded(true);
                       setWidePages(prev => (prev[pageIdx] === isWide ? prev : { ...prev, [pageIdx]: isWide }));
                     }}
                   />
@@ -1197,6 +1704,36 @@ export function MangaReaderModal({
                 }}
                 onPointerCancel={() => setScrubPage(null)}
                 onLostPointerCapture={() => setScrubPage(null)}
+                onKeyDown={e => {
+                  if (pages.length <= 1) return;
+                  if (e.key === 'ArrowRight' || e.key === 'ArrowLeft') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    const dir = e.key === 'ArrowRight' ? 1 : -1;
+                    const nextVisible = dir > 0 && isRtl && !isWebtoon;
+                    const target = Math.max(
+                      0,
+                      Math.min(pages.length - 1, pageIdx + (nextVisible ? -dir : dir)),
+                    );
+                    jumpToPage(target);
+                  } else if (e.key === 'Home') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    jumpToPage(0);
+                  } else if (e.key === 'End') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    jumpToPage(pages.length - 1);
+                  } else if (e.key === 'PageDown') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    jumpToPage(pageIdx + 1);
+                  } else if (e.key === 'PageUp') {
+                    e.preventDefault();
+                    e.stopPropagation();
+                    jumpToPage(pageIdx - 1);
+                  }
+                }}
                 className="flex-1 h-[10px] border cursor-pointer touch-none overflow-hidden relative"
                 style={{
                   background: pal.isDark ? '#0e1014' : 'rgba(20,22,26,0.12)',
@@ -1399,6 +1936,22 @@ export function MangaReaderModal({
             />
           </div>
 
+          <div className="flex flex-col gap-1.5">
+            <span className="text-[11.5px] font-bold opacity-80">画质快捷切换</span>
+            <OptionGroup<ReaderQualityPreset>
+              value={qualityPreset}
+              onChange={v => {
+                setQualityPreset(v);
+                if (v === 'original') {
+                  setTranscodeOn(false);
+                } else {
+                  setTranscodeOn(true);
+                }
+              }}
+              options={QUALITY_PRESETS}
+            />
+          </div>
+
           {!isWebtoon && (
             <div className="flex flex-col gap-1.5">
               <span className="text-[11.5px] font-bold opacity-80">翻页方向</span>
@@ -1528,7 +2081,7 @@ export function MangaReaderModal({
           )}
 
           <div className="pt-2 border-t ef-mono text-[10.5px] opacity-65 leading-relaxed" style={{ borderColor: pal.border }}>
-            快捷键：← / → 翻页 · CTRL + 滚轮 缩放
+            快捷键：← / → / Space 翻页 · PageUp / PageDown · + / - / 0 缩放 · F 全屏 · B 书签
           </div>
         </div>
       )}
@@ -1572,11 +2125,16 @@ export function MangaReaderModal({
                   页码 ({pages.length})
                 </Button>
               </div>
-              <div key={`toc-${tocSubTab}`} className="ef-anim-fade flex-1 overflow-y-auto p-2 flex flex-col gap-1">
+              <div
+                key={`toc-${tocSubTab}`}
+                ref={tocListRef}
+                className="ef-anim-fade flex-1 overflow-y-auto p-2 flex flex-col gap-1"
+              >
                 {tocSubTab === 'chapters' ? (
                   (session.sourceType === 'local' ? session.chapters || [] : session.cloudChapters || []).map((ch, idx) => (
                     <button
                       key={idx}
+                      ref={idx === chapterIdx ? currentChapterBtnRef : undefined}
                       type="button"
                       onClick={() => {
                         pendingLandingRef.current = idx !== chapterIdx ? 0 : null;

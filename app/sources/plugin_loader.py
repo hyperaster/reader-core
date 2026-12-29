@@ -5,6 +5,9 @@ import json
 import os
 import re
 import shutil
+import sys
+import threading
+import types
 import zipfile
 from pathlib import Path
 from typing import Any
@@ -15,6 +18,68 @@ from .base import SourceAdapter
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,48}$")
 _MAX_PLUGIN_FILES = 200
 _MAX_PLUGIN_UNCOMPRESSED = 32 * 1024 * 1024  # 32 MB anti-zip-bomb guard
+_COPY_CHUNK_SIZE = 64 * 1024
+
+_plugin_module_cache: dict[str, tuple[int, types.ModuleType]] = {}
+_plugin_mod_lock = threading.RLock()
+
+
+def _is_hidden_or_macos_path(member: str) -> bool:
+    parts = [p for p in member.replace("\\", "/").split("/") if p]
+    return any(p == "__MACOSX" or p.startswith(".") for p in parts)
+
+
+def _pick_manifest_member(names: list[str]) -> str:
+    candidates = [
+        n
+        for n in names
+        if os.path.basename(n) == "manifest.json" and not _is_hidden_or_macos_path(n)
+    ]
+    if not candidates:
+        return ""
+    return min(candidates, key=lambda n: (len(Path(n.replace("\\", "/")).parts), len(n), n))
+
+
+def _invalidate_plugin_module_cache(plugin_id: str | None = None) -> None:
+    with _plugin_mod_lock:
+        if plugin_id is None:
+            for _, mod in _plugin_module_cache.values():
+                sys.modules.pop(getattr(mod, "__name__", ""), None)
+            _plugin_module_cache.clear()
+        else:
+            cached = _plugin_module_cache.pop(plugin_id, None)
+            if cached is not None:
+                sys.modules.pop(getattr(cached[1], "__name__", ""), None)
+
+
+def invalidate_plugin_module_cache(plugin_id: str | None = None) -> None:
+    _invalidate_plugin_module_cache(plugin_id)
+
+
+def _load_plugin_module(plugin_id: str, plugin_file: Path, stamp: int) -> types.ModuleType:
+    with _plugin_mod_lock:
+        cached = _plugin_module_cache.get(plugin_id)
+        if cached is not None and cached[0] == stamp and isinstance(cached[1], types.ModuleType):
+            return cached[1]
+
+        plugin_dir = str(plugin_file.parent)
+        if plugin_dir not in sys.path:
+            sys.path.insert(0, plugin_dir)
+
+        # Always include fresh module name tag so hot-reloading an updated plugin zip takes effect immediately
+        mod_name = f"rdhub_plugin_{plugin_id}_{stamp}"
+        spec = importlib.util.spec_from_file_location(mod_name, str(plugin_file))
+        if not spec or not spec.loader:
+            raise RuntimeError("无法加载 Python 插件模块")
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[mod_name] = mod
+        try:
+            spec.loader.exec_module(mod)
+        except Exception:
+            sys.modules.pop(mod_name, None)
+            raise
+        _plugin_module_cache[plugin_id] = (stamp, mod)
+        return mod
 
 
 def read_plugin_manifest(plugin_id: str) -> dict[str, Any]:
@@ -49,7 +114,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
                 raise ValueError("插件解压后体积超过 32 MB 安全限制")
 
             names = [i.filename for i in infos]
-            manifest_member = next((n for n in names if os.path.basename(n) == "manifest.json"), "")
+            manifest_member = _pick_manifest_member(names)
             if not manifest_member:
                 raise ValueError("插件压缩包缺少 manifest.json")
             manifest = json.loads(zf.read(manifest_member).decode("utf-8"))
@@ -71,7 +136,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
             staging_root = staging.resolve()
             written_bytes = 0
             for member in names:
-                if member.endswith("/") or "__MACOSX" in member:
+                if member.endswith("/") or _is_hidden_or_macos_path(member):
                     continue
                 rel = member[len(root_prefix):].lstrip("/") if root_prefix and member.startswith(root_prefix) else member
                 if not rel or rel.startswith("/") or ".." in Path(rel).parts:
@@ -79,12 +144,16 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
                 dst = (staging_root / rel).resolve()
                 if os.path.commonpath([str(staging_root), str(dst)]) != str(staging_root):
                     continue
-                raw_entry = zf.read(member)
-                written_bytes += len(raw_entry)
-                if written_bytes > _MAX_PLUGIN_UNCOMPRESSED:
-                    raise ValueError("插件解压后体积超过安全上限")
                 dst.parent.mkdir(parents=True, exist_ok=True)
-                dst.write_bytes(raw_entry)
+                with zf.open(member, "r") as src, open(dst, "wb") as out:
+                    while True:
+                        chunk = src.read(_COPY_CHUNK_SIZE)
+                        if not chunk:
+                            break
+                        written_bytes += len(chunk)
+                        if written_bytes > _MAX_PLUGIN_UNCOMPRESSED:
+                            raise ValueError("插件解压后体积超过安全上限")
+                        out.write(chunk)
 
             if not (staging_root / "source.py").is_file():
                 raise ValueError("插件压缩包缺少 source.py 入口文件")
@@ -95,6 +164,7 @@ def install_plugin_zip(zip_bytes: bytes) -> dict[str, Any]:
             os.replace(target, backup)
         os.replace(staging, target)
         staging = None
+        _invalidate_plugin_module_cache(pid)
         if backup is not None:
             shutil.rmtree(backup, ignore_errors=True)
             backup = None
@@ -135,14 +205,9 @@ class PluginSourceAdapter(SourceAdapter):
         plugin_file = (config.PLUGINS_DIR / self.id / "source.py").resolve()
         if not plugin_file.is_file():
             raise FileNotFoundError(f"插件文件不存在: {plugin_file}")
-        # Always include fresh module name tag so hot-reloading an updated plugin zip takes effect immediately
         st = plugin_file.stat()
-        mod_name = f"rdhub_plugin_{self.id}_{int(st.st_mtime_ns)}"
-        spec = importlib.util.spec_from_file_location(mod_name, str(plugin_file))
-        if not spec or not spec.loader:
-            raise RuntimeError("无法加载 Python 插件模块")
-        mod = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(mod)
+        stamp = int(st.st_mtime_ns)
+        mod = _load_plugin_module(self.id, plugin_file, stamp)
         cls = getattr(mod, "Source", None)
         if cls is None:
             raise RuntimeError("插件 source.py 必须导出 Source 类")

@@ -11,8 +11,10 @@ import { Button, Dropdown, HeroBanner, KpiCard, OptionGroup, SearchBar, useToast
 import { BookCard } from '../components/manga/BookCard';
 
 interface LibraryPageProps {
+  userId?: number;
   settings: Partial<AppSettings>;
   refreshTick: number;
+  hasOverlayAbove?: boolean;
   onSelectBook: (bookId: number) => void;
 }
 
@@ -40,11 +42,13 @@ const DEFAULT_FILTERS: FilterState = {
   sort: 'updated_desc',
 };
 
-const FILTER_STORAGE_KEY = 'rdhub_library_filters_v1';
+function filterStorageKey(userId?: number) {
+  return `rdhub_library_filters_u${userId || 0}_v1`;
+}
 
-function loadSavedFilters(): FilterState {
+function loadSavedFilters(userId?: number): FilterState {
   try {
-    const raw = sessionStorage.getItem(FILTER_STORAGE_KEY);
+    const raw = localStorage.getItem(filterStorageKey(userId));
     if (!raw) return DEFAULT_FILTERS;
     const parsed = JSON.parse(raw) as Partial<FilterState>;
     const merged = { ...DEFAULT_FILTERS, ...parsed };
@@ -85,16 +89,24 @@ const SORT_OPTIONS = [
   { value: 'title_desc', label: '书名：Z-A / 9-0' },
   { value: 'date_desc', label: '出版日期：降序' },
   { value: 'date_asc', label: '出版日期：升序' },
+  { value: 'recent', label: '最近阅读' },
+  { value: 'random', label: '随机推荐' },
 ];
 
-export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPageProps) {
+export function LibraryPage({
+  userId,
+  settings,
+  refreshTick,
+  hasOverlayAbove = false,
+  onSelectBook,
+}: LibraryPageProps) {
   const { toast } = useToast();
   const browseLayout = settings.browse_layout || 'pagination';
   const cardDensity = settings.card_density || 'standard';
   const pageSize = settings.page_size || 30;
 
-  const [filters, setFilters] = useState<FilterState>(loadSavedFilters);
-  const [searchDraft, setSearchDraft] = useState<string>(() => loadSavedFilters().q);
+  const [filters, setFilters] = useState<FilterState>(() => loadSavedFilters(userId));
+  const [searchDraft, setSearchDraft] = useState<string>(() => loadSavedFilters(userId).q);
 
   const [stats, setStats] = useState<LibraryStats | null>(null);
   const [facets, setFacets] = useState<LibraryFacets>({
@@ -111,17 +123,25 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
   const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(false);
   const [loadingMore, setLoadingMore] = useState(false);
+  const [batchMode, setBatchMode] = useState(false);
+  const [selectedIds, setSelectedIds] = useState<Set<number>>(new Set());
+  const [batchBusy, setBatchBusy] = useState(false);
+  const [dataRefreshSeq, setDataRefreshSeq] = useState(0);
 
   const booksAbortRef = useRef<AbortController | null>(null);
   const facetsAbortRef = useRef<AbortController | null>(null);
   const sentinelRef = useRef<HTMLDivElement>(null);
+  const lastRefreshTickRef = useRef(refreshTick);
+  const pendingRefreshRef = useRef(false);
+  const lastBooksRefreshSeqRef = useRef(dataRefreshSeq);
+  const busyStarIds = useRef<Set<number>>(new Set());
 
   // Persist filters across navigation
   useEffect(() => {
     try {
-      sessionStorage.setItem(FILTER_STORAGE_KEY, JSON.stringify(filters));
+      localStorage.setItem(filterStorageKey(userId), JSON.stringify(filters));
     } catch {}
-  }, [filters]);
+  }, [filters, userId]);
 
   // Debounce search typing
   useEffect(() => {
@@ -249,14 +269,14 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
 
   useEffect(() => {
     void loadStats();
-  }, [loadStats, refreshTick]);
+  }, [loadStats]);
 
   useEffect(() => {
     void loadFacets();
     return () => {
       facetsAbortRef.current?.abort();
     };
-  }, [loadFacets, refreshTick]);
+  }, [loadFacets]);
 
   useEffect(() => {
     void loadBooks(1, false);
@@ -265,68 +285,40 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
     };
   }, [loadBooks]);
 
-  const lastRefreshTickRef = useRef(refreshTick);
+  // When refreshTick advances while an overlay is open, defer until the overlay closes.
   useEffect(() => {
     if (lastRefreshTickRef.current === refreshTick) return;
     lastRefreshTickRef.current = refreshTick;
-    let cancelled = false;
-    const ac = new AbortController();
-    booksAbortRef.current?.abort();
-    booksAbortRef.current = ac;
-    const pages = Math.max(1, page);
-    void (async () => {
-      try {
-        const results = await Promise.all(
-          Array.from({ length: pages }, (_, i) =>
-            api.listBooks(
-              {
-                q: filters.q,
-                kind: filters.kind,
-                category: filters.category,
-                author: filters.author,
-                lang: filters.lang,
-                format: filters.fmt,
-                rating: filters.rating,
-                status: filters.readStatus,
-                sort: filters.sort,
-                page: i + 1,
-                page_size: pageSize,
-              },
-              ac.signal,
-            ),
-          ),
-        );
-        if (cancelled || ac.signal.aborted) return;
-        const merged: BookItem[] = [];
-        const seen = new Set<number>();
-        for (const res of results) {
-          for (const b of res.items || []) {
-            if (!seen.has(b.id)) {
-              seen.add(b.id);
-              merged.push(b);
-            }
-          }
-        }
-        const last = results[results.length - 1];
-        setBooks(merged);
-        setTotal(last.total);
-        setTotalPages(last.total_pages);
-        if (last.page && last.page !== page) setPage(last.page);
-      } catch (e) {
-        if ((e as Error)?.name === 'AbortError' || cancelled) return;
-        toast(e instanceof Error ? e.message : String(e));
-      } finally {
-        if (!cancelled) {
-          setLoading(false);
-          setLoadingMore(false);
-        }
-      }
-    })();
-    return () => {
-      cancelled = true;
-      ac.abort();
-    };
-  }, [refreshTick]);
+    if (hasOverlayAbove) {
+      pendingRefreshRef.current = true;
+      return;
+    }
+    pendingRefreshRef.current = false;
+    void loadStats();
+    void loadFacets();
+    setDataRefreshSeq(v => v + 1);
+  }, [refreshTick, hasOverlayAbove, loadFacets, loadStats]);
+
+  // Deferred data refresh after overlay closes: re-fetch only the current page for pagination.
+  useEffect(() => {
+    if (hasOverlayAbove || !pendingRefreshRef.current) return;
+    pendingRefreshRef.current = false;
+    void loadStats();
+    void loadFacets();
+    setDataRefreshSeq(v => v + 1);
+  }, [hasOverlayAbove, loadFacets, loadStats]);
+
+  useEffect(() => {
+    if (lastBooksRefreshSeqRef.current === dataRefreshSeq) return;
+    lastBooksRefreshSeqRef.current = dataRefreshSeq;
+    void loadBooks(browseLayout === 'waterfall' ? 1 : page, false);
+    // Only re-fetch when an explicit refresh sequence increments.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [dataRefreshSeq]);
+
+  const handleRefreshCurrentPage = useCallback(() => {
+    setDataRefreshSeq(v => v + 1);
+  }, []);
 
   // Waterfall infinite scroll observer
   useEffect(() => {
@@ -347,6 +339,8 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
 
   const handleToggleFavorite = useCallback(
     async (book: BookItem) => {
+      if (busyStarIds.current.has(book.id)) return;
+      busyStarIds.current.add(book.id);
       try {
         if (book.in_shelf && book.shelf_item_id) {
           await api.removeShelfItem(book.shelf_item_id);
@@ -357,12 +351,95 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
           setBooks(prev => prev.map(b => (b.id === book.id ? { ...b, in_shelf: true, shelf_item_id: res.id } : b)));
           toast('已加入默认书架');
         }
+        await loadStats();
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e));
+      } finally {
+        busyStarIds.current.delete(book.id);
       }
     },
-    [toast],
+    [loadStats, toast],
   );
+
+  useEffect(() => {
+    setSelectedIds(prev => {
+      const visible = new Set(books.map(b => b.id));
+      const next = new Set<number>();
+      for (const id of prev) if (visible.has(id)) next.add(id);
+      return next.size === prev.size ? prev : next;
+    });
+  }, [books]);
+
+  const toggleBatchMode = useCallback(() => {
+    setBatchMode(prev => {
+      if (prev) setSelectedIds(new Set());
+      return !prev;
+    });
+  }, []);
+
+  const toggleSelectedId = useCallback((id: number) => {
+    setSelectedIds(prev => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }, []);
+
+  const handleBatchShelf = useCallback(async () => {
+    if (batchBusy) return;
+    const ids = Array.from(selectedIds);
+    if (!ids.length) return;
+    setBatchBusy(true);
+    try {
+      const results = await Promise.all(ids.map(id => api.addShelfItem({ item_type: 'local', book_id: id })));
+      const shelfIdByBook = new Map<number, number>();
+      ids.forEach((id, idx) => {
+        if (results[idx]?.id) shelfIdByBook.set(id, results[idx].id);
+      });
+      setBooks(prev =>
+        prev.map(b =>
+          shelfIdByBook.has(b.id)
+            ? { ...b, in_shelf: true, shelf_item_id: shelfIdByBook.get(b.id) ?? b.shelf_item_id }
+            : b,
+        ),
+      );
+      await loadStats();
+      toast(`已将 ${ids.length} 部作品加入默认书架`);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setBatchBusy(false);
+    }
+  }, [batchBusy, loadStats, selectedIds, toast]);
+
+  const handleBatchStatus = useCallback(
+    async (status: 'unread' | 'completed') => {
+      if (batchBusy) return;
+      const ids = Array.from(selectedIds);
+      if (!ids.length) return;
+      setBatchBusy(true);
+      try {
+        await Promise.all(ids.map(id => api.updateBookStatus(id, status)));
+        await loadStats();
+        handleRefreshCurrentPage();
+        toast(
+          status === 'completed'
+            ? `已将 ${ids.length} 部作品标为已读`
+            : `已将 ${ids.length} 部作品标为未读`,
+        );
+      } catch (e) {
+        toast(e instanceof Error ? e.message : String(e));
+      } finally {
+        setBatchBusy(false);
+      }
+    },
+    [batchBusy, handleRefreshCurrentPage, loadStats, selectedIds, toast],
+  );
+
+  const handleRandomRefresh = useCallback(() => {
+    handleRefreshCurrentPage();
+  }, [handleRefreshCurrentPage]);
 
   const hasActiveFilter = Boolean(
     filters.q ||
@@ -580,13 +657,70 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
             options={SORT_OPTIONS}
           />
 
-          <div className="ml-auto shrink-0">
+          {filters.sort === 'random' && (
+            <Button size="sm" variant="outline" disabled={loading} onClick={handleRandomRefresh}>
+              ↻ 换一批
+            </Button>
+          )}
+
+          <div className="ml-auto shrink-0 flex items-center gap-1.5">
+            <Button
+              size="sm"
+              variant={batchMode ? 'accent' : 'outline'}
+              onClick={toggleBatchMode}
+            >
+              {batchMode ? '退出批量管理' : '批量管理'}
+            </Button>
             <Button size="sm" variant="outline" onClick={resetFilters}>
               重置筛选
             </Button>
           </div>
         </div>
       </div>
+
+      {batchMode && (
+        <div className="ef-anim-page flex items-center justify-between gap-2 flex-wrap px-3 py-2 bg-[var(--surface-2)] border border-[var(--border-strong)]">
+          <span className="ef-mono text-[11.5px] font-extrabold text-[var(--accent-tag-fg)]">
+            已选 {selectedIds.size} 部
+          </span>
+          <div className="flex flex-wrap items-center gap-1.5">
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => void handleBatchShelf()}
+            >
+              批量加入书架
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => void handleBatchStatus('completed')}
+            >
+              批量标为已读
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => void handleBatchStatus('unread')}
+            >
+              批量标为未读
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              onClick={() => {
+                setBatchMode(false);
+                setSelectedIds(new Set());
+              }}
+            >
+              取消
+            </Button>
+          </div>
+        </div>
+      )}
 
       {/* Poster Grid */}
       {loading && books.length === 0 ? (
@@ -607,14 +741,39 @@ export function LibraryPage({ settings, refreshTick, onSelectBook }: LibraryPage
           <div
             className={`mg-poster-grid density-${cardDensity} transition-opacity duration-150 ${loading ? 'opacity-60' : 'opacity-100'}`}
           >
-            {books.map(b => (
-              <BookCard
-                key={b.id}
-                book={b}
-                onClick={() => onSelectBook(b.id)}
-                onToggleFavorite={handleToggleFavorite}
-              />
-            ))}
+            {books.map(b => {
+              const selected = selectedIds.has(b.id);
+              return (
+                <div
+                  key={b.id}
+                  className={`relative h-full [&>article]:h-full ${
+                    batchMode && selected
+                      ? '[&>article]:!border-[var(--accent-ui)] [&>article]:ring-1 [&>article]:ring-[var(--accent-ui)]'
+                      : ''
+                  }`}
+                >
+                  <BookCard
+                    book={b}
+                    onClick={() => {
+                      if (batchMode) toggleSelectedId(b.id);
+                      else onSelectBook(b.id);
+                    }}
+                    onToggleFavorite={batchMode ? undefined : handleToggleFavorite}
+                  />
+                  {batchMode && (
+                    <span
+                      className={`pointer-events-none absolute top-[6px] right-[6px] z-10 w-[22px] h-[22px] grid place-items-center ef-mono text-[12px] font-extrabold border ${
+                        selected
+                          ? 'bg-[#f3c704] border-[#f3c704] text-[#181a1f]'
+                          : 'bg-[rgba(24,26,31,0.82)] border-white/40 text-white'
+                      }`}
+                    >
+                      {selected ? '✓' : ''}
+                    </span>
+                  )}
+                </div>
+              );
+            })}
           </div>
 
           {browseLayout === 'waterfall' ? (

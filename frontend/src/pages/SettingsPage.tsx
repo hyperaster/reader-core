@@ -89,6 +89,65 @@ const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
   ntfy: ['ntfy_enabled', 'ntfy_host', 'ntfy_base', 'ntfy_topic', 'ntfy_token'],
 };
 
+type DiagnosticsSnapshot = {
+  tools: Record<string, boolean | string>;
+  disk: { total_mb: number; free_mb: number; used_pct: number };
+  roots: Array<{ path: string; exists: boolean; readable: boolean }>;
+  counts?: Record<string, number>;
+  cache?: Record<string, number>;
+};
+
+const DIAGNOSTIC_TOOLS: Array<{ key: string; aliases: string[]; label: string }> = [
+  { key: '7z', aliases: ['7z', '7zz', 'sevenzip'], label: '7Z' },
+  { key: 'bsdtar', aliases: ['bsdtar', 'libarchive'], label: 'BSDTAR' },
+  { key: 'pypdfium2', aliases: ['pypdfium2', 'pdfium'], label: 'PYPDFIUM2' },
+  { key: 'avif', aliases: ['avif', 'pillow_avif'], label: 'AVIF' },
+  { key: 'fts5', aliases: ['fts5', 'sqlite_fts5'], label: 'FTS5' },
+];
+
+const IMPORT_COUNT_LABELS: Record<string, string> = {
+  shelves: '书架',
+  shelf_items: '书架条目',
+  items: '条目',
+  progress: '阅读进度',
+  bookmarks: '书签',
+  history: '阅读历史',
+};
+
+function resolveDiagnosticTool(
+  tools: Record<string, boolean | string>,
+  aliases: string[],
+): boolean | string | undefined {
+  for (const key of aliases) {
+    if (key in tools) return tools[key];
+  }
+  const normalizedAliases = aliases.map(alias => alias.toLowerCase().replace(/[^a-z0-9]/g, ''));
+  for (const [name, value] of Object.entries(tools)) {
+    const normalized = name.toLowerCase().replace(/[^a-z0-9]/g, '');
+    if (normalizedAliases.some(alias => normalized === alias || (alias.length >= 3 && normalized.includes(alias)))) {
+      return value;
+    }
+  }
+  return undefined;
+}
+
+function formatDiagnosticTool(value?: boolean | string): { text: string; ok: boolean | null } {
+  if (value === undefined) return { text: 'UNKNOWN', ok: null };
+  if (typeof value === 'boolean') return { text: value ? 'READY' : 'MISSING', ok: value };
+  const text = value.trim();
+  if (!text) return { text: 'MISSING', ok: false };
+  const unavailable =
+    /^(false|0|no|off|none|missing|unavailable)$/i.test(text) ||
+    /\b(not\s*found|not\s*installed|unavailable|missing)\b/i.test(text) ||
+    /未检测|不可用|未安装|缺失/.test(text);
+  return { text, ok: !unavailable };
+}
+
+function formatMegabytes(mb: number): string {
+  const value = Number.isFinite(mb) ? Math.max(0, mb) : 0;
+  return formatBytes(value * 1024 * 1024);
+}
+
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
@@ -112,6 +171,11 @@ export function SettingsPage({
   const [users, setUsers] = useState<User[]>([]);
   const [savingPanel, setSavingPanel] = useState<string | null>(null);
   const [ntfyTest, setNtfyTest] = useState<{ kind: '' | 'ok' | 'err'; text: string } | null>(null);
+  const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
+  const [diagLoading, setDiagLoading] = useState(false);
+  const [resettingScrape, setResettingScrape] = useState(false);
+  const [exportingUserData, setExportingUserData] = useState(false);
+  const [importingUserData, setImportingUserData] = useState(false);
 
   // Admin create / edit user state
   const [newUsername, setNewUsername] = useState('');
@@ -134,6 +198,10 @@ export function SettingsPage({
   }, []);
 
   const pollRef = useRef<number | null>(null);
+  const pollingRef = useRef(false);
+  const prefSeqRef = useRef(0);
+  const prefDraftRef = useRef<Partial<AppSettings>>({});
+  const importInputRef = useRef<HTMLInputElement>(null);
   const dirtyPanelRef = useRef<Record<string, boolean>>(dirtyPanel);
   dirtyPanelRef.current = dirtyPanel;
   const hasDirty = Object.values(dirtyPanel).some(Boolean);
@@ -148,7 +216,7 @@ export function SettingsPage({
     return () => window.removeEventListener('beforeunload', onBeforeUnload);
   }, [hasDirty]);
 
-  const load = useCallback(async () => {
+  const load = useCallback(async (skipUsers = false) => {
     try {
       const res = await api.getSettings();
       const s = res.settings;
@@ -172,12 +240,15 @@ export function SettingsPage({
             }
           }
         }
+        if (Object.keys(prefDraftRef.current).length > 0) {
+          Object.assign(merged, prefDraftRef.current);
+        }
         return merged;
       });
       if (res.cache) setCacheStats(res.cache);
       if (res.scan) setScanStatus(res.scan);
       if (res.scrape) setScrapeStatus(res.scrape);
-      if (isAdmin) {
+      if (isAdmin && !skipUsers) {
         const uRes = await api.listUsers();
         setUsers(uRes.items);
       }
@@ -198,6 +269,8 @@ export function SettingsPage({
       return;
     }
     pollRef.current = window.setInterval(async () => {
+      if (pollingRef.current) return;
+      pollingRef.current = true;
       try {
         const [st, sc] = await Promise.all([api.scanStatus(), api.scrapeStatus()]);
         setScanStatus(st);
@@ -206,21 +279,119 @@ export function SettingsPage({
           onLibraryChanged();
           void load();
         }
-      } catch {}
-    }, 1500);
+      } catch {
+      } finally {
+        pollingRef.current = false;
+      }
+    }, 3000);
     return () => {
-      if (pollRef.current) window.clearInterval(pollRef.current);
+      if (pollRef.current) {
+        window.clearInterval(pollRef.current);
+        pollRef.current = null;
+      }
     };
   }, [isAdmin, anyJobRunning, load, onLibraryChanged]);
 
   const updatePersonalPref = async (patch: Partial<AppSettings>) => {
+    const seq = ++prefSeqRef.current;
+    prefDraftRef.current = { ...prefDraftRef.current, ...patch };
+    setForm(prev => ({ ...prev, ...patch }));
     try {
       const res = await api.updatePrefs(patch as Record<string, unknown>);
-      setForm(prev => ({ ...prev, ...patch, ...(res.settings || {}) }));
-      onSettingsUpdated(res.settings);
+      if (seq !== prefSeqRef.current) return;
+      const latestDraft = prefDraftRef.current;
+      const mergedSettings = { ...(res.settings || {}), ...latestDraft };
+      prefDraftRef.current = {};
+      setForm(prev => ({ ...prev, ...mergedSettings }));
+      onSettingsUpdated(mergedSettings);
       toast('偏好设置已保存');
     } catch (e) {
+      if (seq !== prefSeqRef.current) return;
+      prefDraftRef.current = {};
       toast(e instanceof Error ? e.message : String(e));
+      void load();
+    }
+  };
+
+  const handleResetScrape = async () => {
+    const ok = await confirm({
+      title: '重置刮削状态',
+      message: '将清空全部作品的刮削完成标记与元数据状态，下次刮削会重新处理所有作品，确认继续？',
+      confirmLabel: '确认重置',
+      danger: true,
+    });
+    if (!ok) return;
+    setResettingScrape(true);
+    try {
+      const res = await api.resetScrape();
+      toast(`刮削状态已重置：${res.reset} 条记录`);
+      await load();
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setResettingScrape(false);
+    }
+  };
+
+  const handleDiagnostics = async () => {
+    setDiagLoading(true);
+    try {
+      const res = await api.getDiagnostics();
+      setDiagnostics(res);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDiagLoading(false);
+    }
+  };
+
+  const handleExportUserData = async () => {
+    setExportingUserData(true);
+    try {
+      const payload = await api.exportUserData();
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = 'readerhub-backup.json';
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast('已导出书架与进度');
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setExportingUserData(false);
+    }
+  };
+
+  const handleImportUserData = async (file: File) => {
+    setImportingUserData(true);
+    try {
+      const text = await file.text();
+      const parsed: unknown = JSON.parse(text);
+      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+        throw new Error('备份文件内容无效，请选择 readerhub-backup.json。');
+      }
+      const res = await api.importUserData(parsed as Record<string, unknown>);
+      const counts = Object.entries(res.imported || {})
+        .filter(([, value]) => typeof value === 'number')
+        .map(([key, value]) => `${IMPORT_COUNT_LABELS[key] || key} ${value}`);
+      toast(counts.length > 0 ? `导入完成：${counts.join(' · ')}` : '个人数据已导入');
+      onLibraryChanged();
+      await load();
+    } catch (e) {
+      const message =
+        e instanceof SyntaxError
+          ? '备份文件不是有效的 JSON 文件。'
+          : e instanceof Error
+            ? e.message
+            : String(e);
+      toast(message);
+    } finally {
+      setImportingUserData(false);
+      if (importInputRef.current) importInputRef.current.value = '';
     }
   };
 
@@ -432,12 +603,21 @@ export function SettingsPage({
           }
           tone={tcMode !== 'off' ? 'ok' : 'default'}
         />
-        <KpiCard
-          label="PROXY // 网络代理"
-          value={form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
-          sub={form.proxy_enabled ? '出站刮削与云端源走代理' : '当前使用直连网络出口'}
-          tone={form.proxy_enabled ? 'ok' : 'default'}
-        />
+        {isAdmin ? (
+          <KpiCard
+            label="PROXY // 网络代理"
+            value={form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
+            sub={form.proxy_enabled ? '出站刮削与云端源走代理' : '当前使用直连网络出口'}
+            tone={form.proxy_enabled ? 'ok' : 'default'}
+          />
+        ) : (
+          <KpiCard
+            label="READER MODE // 默认阅读模式"
+            value={IMAGE_MODE_OPTIONS.find(opt => opt.value === localMangaMode)?.label || '单页翻阅'}
+            sub={`默认翻页 · ${readerDir === 'rtl' ? '从右至左' : '从左至右'}`}
+            tone="default"
+          />
+        )}
         <KpiCard
           label="ACCOUNTS // 账号权限"
           value={isAdmin ? users.length || 1 : 'USER'}
@@ -709,6 +889,44 @@ export function SettingsPage({
               />
             }
           />
+          <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-2">
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+                PERSONAL DATA // 书架与进度
+              </span>
+              <div className="flex items-center gap-2 flex-wrap">
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={exportingUserData}
+                  onClick={() => void handleExportUserData()}
+                >
+                  {exportingUserData ? '导出中...' : '导出书架与进度'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={importingUserData}
+                  onClick={() => importInputRef.current?.click()}
+                >
+                  {importingUserData ? '导入中...' : '导入恢复'}
+                </Button>
+                <input
+                  ref={importInputRef}
+                  type="file"
+                  accept=".json,application/json"
+                  className="hidden"
+                  onChange={e => {
+                    const file = e.target.files?.[0];
+                    if (file) void handleImportUserData(file);
+                  }}
+                />
+              </div>
+            </div>
+            <div className="text-[11.5px] text-[var(--text-2)]">
+              导出当前账号书架、书签与阅读进度，或从备份 JSON 恢复。
+            </div>
+          </div>
         </Panel>
         );
 
@@ -778,17 +996,33 @@ export function SettingsPage({
             </div>
             <div className="flex items-center gap-2 flex-wrap">
               <label
-                title="解压与图像转码磁盘缓存容量上限（MB），超出后自动按最久未用淘汰"
+                title="解压缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
                 className="inline-flex items-center gap-1.5 h-[32px] px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
               >
-                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">缓存容量上限</span>
+                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">解压缓存上限</span>
                 <input
                   type="number"
-                  min={128}
-                  max={65536}
+                  min={32}
+                  max={131072}
                   step={64}
                   value={String(form.extract_cache_max_mb ?? 1024)}
                   onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
+                  className="w-[64px] bg-transparent border-0 text-right ef-mono text-[12px] font-bold text-[var(--text)] outline-none"
+                />
+                <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">MB</span>
+              </label>
+              <label
+                title="图像转码缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
+                className="inline-flex items-center gap-1.5 h-[32px] px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
+              >
+                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">图像转码缓存上限</span>
+                <input
+                  type="number"
+                  min={32}
+                  max={65536}
+                  step={64}
+                  value={String(form.thumb_cache_max_mb ?? 512)}
+                  onChange={e => patchAdminField('library', 'thumb_cache_max_mb', Number(e.target.value) || 512)}
                   className="w-[64px] bg-transparent border-0 text-right ef-mono text-[12px] font-bold text-[var(--text)] outline-none"
                 />
                 <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">MB</span>
@@ -801,6 +1035,18 @@ export function SettingsPage({
               </Button>
               <Button size="sm" variant="outline" onClick={() => void clearCaches(false, true)}>
                 清理压缩缓存
+              </Button>
+              <Button size="sm" variant="outline" disabled={diagLoading} onClick={() => void handleDiagnostics()}>
+                {diagLoading ? '诊断中...' : '系统诊断'}
+              </Button>
+              <Button
+                size="sm"
+                variant="outline"
+                onClick={() => {
+                  window.location.href = api.backupUrl();
+                }}
+              >
+                下载数据库备份
               </Button>
             </div>
           </div>
@@ -965,8 +1211,18 @@ export function SettingsPage({
 
           {/* 5 Distinct Online Scraper Source Rows */}
           <div className="flex flex-col gap-2">
-            <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
-              SCRAPERS // 在线元数据刮削接口 (5 SOURCES)
+            <div className="flex items-center justify-between gap-2 flex-wrap">
+              <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+                SCRAPERS // 在线元数据刮削接口 (5 SOURCES)
+              </div>
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={anyJobRunning || resettingScrape}
+                onClick={() => void handleResetScrape()}
+              >
+                {resettingScrape ? '重置中...' : '重置刮削状态'}
+              </Button>
             </div>
             <div className="flex flex-col gap-2">
               {SCRAPER_ROWS.map(row => (
@@ -1190,9 +1446,10 @@ export function SettingsPage({
                       onCheckedChange={async checked => {
                         try {
                           const res = await api.updateUser(u.id, { is_admin: checked });
+                          const selfDemoted = isMe && !res.user.is_admin;
                           if (isMe) onUserUpdated(res.user);
                           toast('账号权限已更新');
-                          await load();
+                          await load(selfDemoted);
                         } catch (err) {
                           toast(err instanceof Error ? err.message : String(err));
                         }
@@ -1333,6 +1590,98 @@ export function SettingsPage({
           )}
           {editErr && <div className="text-[12px] font-bold text-[var(--danger)]">{editErr}</div>}
         </form>
+      </Modal>
+
+      <Modal
+        open={diagnostics !== null}
+        onClose={() => setDiagnostics(null)}
+        title="DIAGNOSTICS // 系统诊断"
+        size="md"
+        footer={
+          <Button variant="outline" onClick={() => setDiagnostics(null)}>
+            关闭
+          </Button>
+        }
+      >
+        {diagnostics && (
+          <>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <div className="p-3 bg-[var(--surface-2)] border border-[var(--border)] flex flex-col gap-2">
+                <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">TOOLS // 运行环境</div>
+                <div className="grid grid-cols-2 gap-1.5">
+                  {DIAGNOSTIC_TOOLS.map(tool => {
+                    const status = formatDiagnosticTool(
+                      resolveDiagnosticTool(diagnostics.tools || {}, tool.aliases),
+                    );
+                    return (
+                      <div key={tool.key} className="flex items-center justify-between gap-2 min-w-0 text-[12px]">
+                        <span className="font-bold text-[var(--text-2)] shrink-0">{tool.label}</span>
+                        <span
+                          title={status.text}
+                          className={`ef-mono font-bold truncate ${
+                            status.ok === false
+                              ? 'text-[var(--danger)]'
+                              : status.ok
+                                ? 'text-[var(--ok)]'
+                                : 'text-[var(--text-3)]'
+                          }`}
+                        >
+                          {status.text}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              </div>
+              <div className="p-3 bg-[var(--surface-2)] border border-[var(--border)] flex flex-col gap-2">
+                <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">DISK // 磁盘空间</div>
+                <div className="ef-mono text-[18px] font-extrabold text-[var(--text)] leading-tight">
+                  {formatMegabytes(Number(diagnostics.disk.free_mb) || 0)} FREE
+                </div>
+                <div className="h-1.5 bg-[var(--surface)] border border-[var(--border)] overflow-hidden">
+                  <div
+                    className="h-full bg-[var(--accent-ui)]"
+                    style={{ width: `${Math.max(0, Math.min(100, Number(diagnostics.disk.used_pct) || 0))}%` }}
+                  />
+                </div>
+                <div className="text-[11.5px] text-[var(--text-2)]">
+                  已用 {Number(diagnostics.disk.used_pct || 0).toFixed(1)}% · 总量{' '}
+                  {formatMegabytes(Number(diagnostics.disk.total_mb) || 0)}
+                </div>
+              </div>
+            </div>
+
+            <div className="p-3 bg-[var(--surface-2)] border border-[var(--border)] flex flex-col gap-2">
+              <div className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+                ROOTS // 书库挂载健康 ({(diagnostics.roots || []).length})
+              </div>
+              {(diagnostics.roots || []).length === 0 ? (
+                <div className="text-[12px] text-[var(--text-2)]">尚未配置书库挂载目录。</div>
+              ) : (
+                <div className="flex flex-col gap-1.5">
+                  {(diagnostics.roots || []).map(root => {
+                    const healthy = root.exists && root.readable;
+                    return (
+                      <div
+                        key={root.path}
+                        className="flex items-center justify-between gap-2 px-2.5 py-1.5 bg-[var(--surface)] border border-[var(--border)]"
+                      >
+                        <span className="ef-mono text-[11.5px] text-[var(--text)] truncate">{root.path}</span>
+                        <span
+                          className={`ef-mono text-[10.5px] font-bold shrink-0 ${
+                            healthy ? 'text-[var(--ok)]' : 'text-[var(--danger)]'
+                          }`}
+                        >
+                          {root.exists ? (root.readable ? 'READABLE' : 'NO ACCESS') : 'MISSING'}
+                        </span>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
+          </>
+        )}
       </Modal>
     </section>
   );

@@ -32,11 +32,22 @@ def _hydrate_source(row: Any, include_secrets: bool = True) -> dict[str, Any]:
     d["config_schema"] = schema
     if include_secrets:
         schema_keys = {str(f.get("key") or "") for f in schema if isinstance(f, dict) and f.get("key")}
+        password_keys = {
+            str(f.get("key") or "")
+            for f in schema
+            if isinstance(f, dict)
+            and f.get("key")
+            and str(f.get("type") or "").strip().lower() == "password"
+        }
         exposed: dict[str, Any] = {}
         for k, v in cfg.items():
             if schema_keys and k not in schema_keys:
                 continue
-            exposed[k] = "" if v is None else str(v)
+            raw_val = "" if v is None else str(v)
+            if raw_val and (k in password_keys or _SECRET_KEY_RE.search(str(k))):
+                exposed[k] = "__KEEP__"
+            else:
+                exposed[k] = raw_val
         d["config"] = exposed
     else:
         d["config"] = {}
@@ -57,10 +68,24 @@ def get_source_row(source_id: str) -> dict[str, Any] | None:
     return dict(row)
 
 
-def build_adapter(source_id: str) -> SourceAdapter:
+def get_source_raw(source_id: str) -> dict[str, Any] | None:
+    """Return the raw DB row (including real plugin credentials) for internal runtime use."""
+    return get_source_row(source_id)
+
+
+def get_source_for_api(source_id: str, include_secrets: bool = True) -> dict[str, Any] | None:
+    row = get_source_row(source_id)
+    if not row:
+        return None
+    return _hydrate_source(row, include_secrets=include_secrets)
+
+
+def build_adapter(source_id: str, *, allow_disabled: bool = False) -> SourceAdapter:
     row = get_source_row(source_id)
     if not row:
         raise KeyError(f"扩展书源不存在: {source_id}")
+    if not allow_disabled and not bool(row.get("enabled")):
+        raise PermissionError("书源已禁用")
     atype = str(row.get("adapter_type") or "plugin").lower()
     if atype == "plugin":
         return PluginSourceAdapter(row)
@@ -209,6 +234,9 @@ def delete_source(source_id: str) -> None:
     if row and row.get("adapter_type") == "plugin":
         pdir = config.PLUGINS_DIR / source_id
         shutil.rmtree(pdir, ignore_errors=True)
+        from .plugin_loader import invalidate_plugin_module_cache
+
+        invalidate_plugin_module_cache(source_id)
 
 
 def reload_plugins_dir() -> dict[str, Any]:
@@ -249,7 +277,7 @@ def reload_plugins_dir() -> dict[str, Any]:
 
 
 def test_source(source_id: str) -> dict[str, Any]:
-    adapter = build_adapter(source_id)
+    adapter = build_adapter(source_id, allow_disabled=True)
     ok, msg, ms = adapter.test()
     now = int(time.time())
     with db.write_tx() as conn:
@@ -329,6 +357,7 @@ def fetch_proxied_image(source_id: str, target_url: str, sig: str) -> tuple[byte
             timeout=25.0,
             use_proxy=ad.use_proxy,
             allow_private=False,
+            max_bytes=25 * 1024 * 1024,
         )
         last_st = st
         if 200 <= st < 300 and data:

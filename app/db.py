@@ -102,8 +102,20 @@ def get_conn() -> sqlite3.Connection:
     conn = getattr(_local, "conn", None)
     if conn is None:
         conn = _connect()
+        conn.execute("PRAGMA temp_store=MEMORY")
+        conn.execute("PRAGMA cache_size=-32000")
         _local.conn = conn
     return conn
+
+
+def _has_books_fts(conn: sqlite3.Connection) -> bool:
+    try:
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'books_fts'"
+        ).fetchone()
+        return bool(row)
+    except sqlite3.Error:
+        return False
 
 
 def close_thread_conn() -> None:
@@ -282,6 +294,22 @@ def init_db() -> None:
             CREATE INDEX IF NOT EXISTS idx_shelf_items_user ON shelf_items(user_id, shelf_id);
             CREATE INDEX IF NOT EXISTS idx_shelf_items_local_book ON shelf_items(user_id, item_type, book_id);
 
+            CREATE TABLE IF NOT EXISTS cloud_progress (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                source_id TEXT NOT NULL,
+                remote_id TEXT NOT NULL,
+                title TEXT NOT NULL DEFAULT '',
+                cover_url TEXT NOT NULL DEFAULT '',
+                chapter_id TEXT NOT NULL DEFAULT '',
+                chapter_index INTEGER NOT NULL DEFAULT 0,
+                chapter_title TEXT NOT NULL DEFAULT '',
+                page_index INTEGER NOT NULL DEFAULT 0,
+                total_pages INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(user_id, source_id, remote_id)
+            );
+
             CREATE TABLE IF NOT EXISTS sources (
                 id TEXT PRIMARY KEY,
                 name TEXT NOT NULL,
@@ -329,6 +357,16 @@ def init_db() -> None:
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_author ON books(author)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_lang ON books(lang)")
         conn.execute("CREATE INDEX IF NOT EXISTS idx_books_pub ON books(publish_date DESC)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_rating_age ON books(rating_age)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_source_type ON books(source_type)")
+        conn.execute("CREATE INDEX IF NOT EXISTS idx_books_scraped_at ON books(scraped_at)")
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shelf_items_track ON shelf_items(item_type, track_updates)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_shelf_items_cloud "
+            "ON shelf_items(user_id, item_type, cloud_source_id, cloud_remote_id)"
+        )
 
         # Safe migration for user_bookmarks.paragraph_index
         bm_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(user_bookmarks)").fetchall()}
@@ -369,6 +407,114 @@ def init_db() -> None:
                 (k, json.dumps(v, ensure_ascii=False)),
             )
 
+        # FTS5 is optional; silently keep the library usable on SQLite builds without it.
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS books_fts USING fts5(
+                    title,
+                    original_title,
+                    author,
+                    tags,
+                    collection,
+                    category,
+                    description
+                )
+                """
+            )
+        except sqlite3.Error:
+            pass
+        else:
+            try:
+                fts_cnt = int(conn.execute("SELECT COUNT(1) AS c FROM books_fts").fetchone()["c"])
+                book_cnt = int(conn.execute("SELECT COUNT(1) AS c FROM books").fetchone()["c"])
+                if fts_cnt == 0 and book_cnt > 0:
+                    rebuild_books_fts(conn)
+            except sqlite3.Error:
+                pass
+
+
+def fts_enabled() -> bool:
+    """Return True when the books_fts FTS5 virtual table is available."""
+    return _has_books_fts(get_conn())
+
+
+def _books_fts_row_values(row: sqlite3.Row) -> tuple[Any, ...]:
+    tags_raw = row["tags_json"]
+    try:
+        tags = json.loads(tags_raw or "[]")
+        if isinstance(tags, list):
+            tags_text = " ".join(str(t) for t in tags if t not in (None, ""))
+        elif isinstance(tags, str):
+            tags_text = tags
+        else:
+            tags_text = str(tags or "")
+    except Exception:
+        tags_text = str(tags_raw or "")
+    return (
+        row["title"] or "",
+        row["original_title"] or "",
+        row["author"] or "",
+        tags_text,
+        row["collection"] or "",
+        row["category"] or "",
+        row["description"] or "",
+    )
+
+
+def sync_book_fts(conn: sqlite3.Connection, book_id: int) -> None:
+    """Insert or replace one book's row in books_fts; no-op without FTS5."""
+    if not _has_books_fts(conn):
+        return
+    try:
+        row = conn.execute(
+            "SELECT title, original_title, author, tags_json, collection, category, description "
+            "FROM books WHERE id = ?",
+            (int(book_id),),
+        ).fetchone()
+        if not row:
+            conn.execute("DELETE FROM books_fts WHERE rowid = ?", (int(book_id),))
+            return
+        values = _books_fts_row_values(row)
+        conn.execute("DELETE FROM books_fts WHERE rowid = ?", (int(book_id),))
+        conn.execute(
+            "INSERT INTO books_fts(rowid, title, original_title, author, tags, collection, category, description) "
+            "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+            (int(book_id), *values),
+        )
+    except sqlite3.Error:
+        pass
+
+
+def delete_book_fts(conn: sqlite3.Connection, book_id: int) -> None:
+    """Remove one book's row from books_fts; no-op without FTS5."""
+    if not _has_books_fts(conn):
+        return
+    try:
+        conn.execute("DELETE FROM books_fts WHERE rowid = ?", (int(book_id),))
+    except sqlite3.Error:
+        pass
+
+
+def rebuild_books_fts(conn: sqlite3.Connection) -> None:
+    """Rebuild books_fts from the books table; no-op without FTS5."""
+    if not _has_books_fts(conn):
+        return
+    try:
+        conn.execute("DELETE FROM books_fts")
+        rows = conn.execute(
+            "SELECT id, title, original_title, author, tags_json, collection, category, description "
+            "FROM books ORDER BY id"
+        ).fetchall()
+        for row in rows:
+            conn.execute(
+                "INSERT INTO books_fts(rowid, title, original_title, author, tags, collection, category, description) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                (int(row["id"]), *_books_fts_row_values(row)),
+            )
+    except sqlite3.Error:
+        pass
+
 
 def get_meta(key: str, default: str = "") -> str:
     row = get_conn().execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
@@ -383,9 +529,9 @@ def set_meta(key: str, value: str) -> None:
         )
 
 
-def get_settings() -> dict[str, Any]:
+def _load_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     out = dict(DEFAULT_SETTINGS)
-    rows = get_conn().execute("SELECT key, value_json FROM settings").fetchall()
+    rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
     legacy_ntfy_url = ""
     for r in rows:
         try:
@@ -404,9 +550,13 @@ def get_settings() -> dict[str, Any]:
     return out
 
 
+def get_settings() -> dict[str, Any]:
+    return _load_settings(get_conn())
+
+
 def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
-    cur = get_settings()
     with write_tx() as conn:
+        cur = _load_settings(conn)
         for k, v in patch.items():
             if k not in DEFAULT_SETTINGS:
                 continue

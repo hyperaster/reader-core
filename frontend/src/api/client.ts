@@ -165,6 +165,38 @@ export interface CloudBookItem {
   tags?: string[];
 }
 
+export type CloudBook = CloudBookItem;
+
+export interface CloudProgressItem {
+  id?: number;
+  source_id: string;
+  remote_id: string;
+  title: string;
+  cover_url: string;
+  chapter_id: string;
+  chapter_index: number;
+  chapter_title: string;
+  page_index: number;
+  total_pages: number;
+  updated_at: number;
+}
+
+export interface AggregateSourceResult {
+  source_id: string;
+  source_name: string;
+  ok: boolean;
+  items: CloudBook[];
+  error?: string;
+}
+
+export interface DiagnosticsInfo {
+  tools: Record<string, boolean | string>;
+  disk: { total_mb: number; free_mb: number; used_pct: number };
+  roots: Array<{ path: string; exists: boolean; readable: boolean }>;
+  counts?: Record<string, number>;
+  cache?: Record<string, number>;
+}
+
 export interface CloudChapterItem {
   remote_chapter_id: string;
   title: string;
@@ -256,7 +288,7 @@ export interface AppSettings {
   transcode_format: TranscodeFormat;
   transcode_quality: TranscodeQuality;
   webp_transcode: boolean;
-  thumb_cache_max_mb: number;
+  thumb_cache_max_mb?: number;
   extract_cache_max_mb: number;
   proxy_enabled: boolean;
   proxy_url: string;
@@ -300,6 +332,12 @@ export interface ReaderSession {
   volumes?: ChapterItem[];
 }
 
+let onAuthRequired: (() => void) | null = null;
+
+export function setOnAuthRequired(cb: (() => void) | null) {
+  onAuthRequired = cb;
+}
+
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {};
   if (init?.body !== undefined) {
@@ -310,6 +348,14 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     ...init,
     headers: { ...headers, ...(init?.headers as Record<string, string> | undefined) },
   });
+  const pathname = url.split(/[?#]/)[0];
+  if (
+    resp.status === 401 &&
+    pathname !== '/api/auth/login' &&
+    pathname !== '/api/auth/setup'
+  ) {
+    onAuthRequired?.();
+  }
   const text = await resp.text();
   let data: Record<string, unknown> = {};
   try {
@@ -368,7 +414,10 @@ export const api = {
       { signal },
     );
   },
-  bookDetail: (id: number) => req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`),
+  bookDetail: (id: number, signal?: AbortSignal) =>
+    req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`, { signal }),
+  getBook: (id: number, signal?: AbortSignal) =>
+    req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`, { signal }),
   updateBookStatus: (id: number, status: 'unread' | 'reading' | 'completed') =>
     req<{ ok: boolean; progress: ProgressInfo | null }>(`/api/library/books/${id}/status`, {
       method: 'PUT',
@@ -400,32 +449,45 @@ export const api = {
     }),
   deleteBookmark: (bookId: number, bmId: number) =>
     req<{ ok: boolean }>(`/api/reader/bookmarks/${bookId}/${bmId}`, { method: 'DELETE' }),
-  chapterPages: (chapterId: number) =>
+  chapterPages: (chapterId: number, signal?: AbortSignal) =>
     req<{ ok: boolean; chapter_id: number; format: string; is_solid: boolean; pages: { index: number; name: string; url: string }[] }>(
       `/api/reader/chapters/${chapterId}/pages`,
+      { signal },
     ),
-  ebookToc: (bookId: number, chapterId?: number) =>
+  ebookToc: (bookId: number, chapterId?: number, signal?: AbortSignal) =>
     req<{ ok: boolean; book_id: number; chapter_id?: number; format: string; title: string; toc: { index: number; title: string }[] }>(
       `/api/reader/ebook/${bookId}/toc${chapterId ? `?chapter_id=${chapterId}` : ''}`,
+      { signal },
     ),
-  ebookChapter: (bookId: number, idx: number, chapterId?: number) =>
+  ebookChapter: (bookId: number, idx: number, chapterId?: number, signal?: AbortSignal) =>
     req<{ ok: boolean; index: number; total: number; title: string; html: string }>(
       `/api/reader/ebook/${bookId}/chapter/${idx}${chapterId ? `?chapter_id=${chapterId}` : ''}`,
+      { signal },
     ),
-  ebookSearch: (bookId: number, q: string, chapterId?: number) => {
+  ebookSearch: (bookId: number, q: string, chapterId?: number, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ q });
     if (chapterId) sp.set('chapter_id', String(chapterId));
     return req<{
       ok: boolean;
       hits: { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[];
-    }>(`/api/reader/ebook/${bookId}/search?${sp.toString()}`);
+    }>(`/api/reader/ebook/${bookId}/search?${sp.toString()}`, { signal });
+  },
+  searchEbook: (bookId: number, q: string, chapterId?: number, signal?: AbortSignal) => {
+    const sp = new URLSearchParams({ q });
+    if (chapterId) sp.set('chapter_id', String(chapterId));
+    return req<{
+      ok: boolean;
+      hits: { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[];
+    }>(`/api/reader/ebook/${bookId}/search?${sp.toString()}`, { signal });
   },
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
   // Shelves
-  shelves: () =>
-    req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves'),
+  shelves: (signal?: AbortSignal) =>
+    req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves', { signal }),
+  listShelves: (signal?: AbortSignal) =>
+    req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves', { signal }),
   createShelf: (name: string) =>
     req<{ ok: boolean; shelf: ShelfGroup }>('/api/shelves', { method: 'POST', body: JSON.stringify({ name }) }),
   renameShelf: (id: number, name: string) =>
@@ -433,12 +495,40 @@ export const api = {
   deleteShelf: (id: number) => req<{ ok: boolean }>(`/api/shelves/${id}`, { method: 'DELETE' }),
   addShelfItem: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; id: number }>('/api/shelves/items', { method: 'POST', body: JSON.stringify(payload) }),
+  updateShelfItem: (
+    itemId: number,
+    payload: { shelf_id?: number; track_updates?: boolean; mark_read?: boolean; unread_count?: number },
+  ) =>
+    req<{ ok: boolean; item?: ShelfItem }>(`/api/shelves/items/${itemId}`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
   removeShelfItem: (id: number) => req<{ ok: boolean }>(`/api/shelves/items/${id}`, { method: 'DELETE' }),
   checkShelfUpdates: () =>
     req<{ ok: boolean; checked: number; updated: number; details: string[]; errors: string[] }>(
       '/api/shelves/check-updates',
       { method: 'POST', body: '{}' },
     ),
+  getCloudProgress: (
+    params: { source_id?: string; remote_id?: string } = {},
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.source_id) sp.set('source_id', params.source_id);
+    if (params.remote_id) sp.set('remote_id', params.remote_id);
+    const qs = sp.toString();
+    return req<{ items: CloudProgressItem[] }>(
+      `/api/cloud/progress${qs ? `?${qs}` : ''}`,
+      { signal },
+    );
+  },
+  saveCloudProgress: (
+    payload: Partial<CloudProgressItem> & { source_id: string; remote_id: string },
+  ) =>
+    req<{ ok: boolean; item?: CloudProgressItem }>('/api/cloud/progress', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
 
   // Cloud Sources (Plugin ZIP packages only; no external repo subscriptions)
   listSources: () => req<{ ok: boolean; items: SourceItem[] }>('/api/sources'),
@@ -447,8 +537,6 @@ export const api = {
       method: 'POST',
       body: '{}',
     }),
-  createSource: (payload: Record<string, unknown>) =>
-    req<{ ok: boolean; item: SourceItem }>('/api/admin/sources', { method: 'POST', body: JSON.stringify(payload) }),
   updateSource: (id: string, payload: Record<string, unknown>) =>
     req<{ ok: boolean; item: SourceItem }>(`/api/admin/sources/${encodeURIComponent(id)}`, {
       method: 'PUT',
@@ -479,6 +567,7 @@ export const api = {
     page = 1,
     q = '',
     extra: Record<string, string> = {},
+    signal?: AbortSignal,
   ) => {
     const sp = new URLSearchParams({ page: String(page) });
     if (q) sp.set('q', q);
@@ -487,20 +576,88 @@ export const api = {
     });
     return req<{ ok: boolean; items: CloudBookItem[] }>(
       `/api/sources/${encodeURIComponent(id)}/${tab}?${sp.toString()}`,
+      { signal },
     );
   },
-  sourceDetail: (id: string, remoteId: string) =>
+  sourceSearch: (
+    id: string,
+    q: string,
+    pageOrSignal: number | AbortSignal = 1,
+    extraOrSignal: Record<string, string> | AbortSignal = {},
+    signal?: AbortSignal,
+  ) => {
+    let page = 1;
+    let extra: Record<string, string> = {};
+    let resolvedSignal = signal;
+    if (typeof pageOrSignal === 'number') {
+      page = pageOrSignal;
+    } else {
+      resolvedSignal = pageOrSignal;
+    }
+    if (
+      typeof extraOrSignal === 'object' &&
+      extraOrSignal !== null &&
+      typeof (extraOrSignal as AbortSignal).aborted === 'boolean'
+    ) {
+      resolvedSignal = extraOrSignal as AbortSignal;
+    } else {
+      extra = extraOrSignal as Record<string, string>;
+    }
+    const sp = new URLSearchParams({ page: String(page) });
+    if (q) sp.set('q', q);
+    Object.entries(extra).forEach(([k, v]) => {
+      if (v) sp.set(k, v);
+    });
+    return req<{ ok: boolean; items: CloudBookItem[] }>(
+      `/api/sources/${encodeURIComponent(id)}/search?${sp.toString()}`,
+      { signal: resolvedSignal },
+    );
+  },
+  sourceDetail: (id: string, remoteId: string, signal?: AbortSignal) =>
     req<{ ok: boolean; detail: CloudBookItem }>(
       `/api/sources/${encodeURIComponent(id)}/detail?remote_id=${encodeURIComponent(remoteId)}`,
+      { signal },
     ),
-  sourceChapters: (id: string, remoteId: string) =>
+  sourceChapters: (id: string, remoteId: string, signal?: AbortSignal) =>
     req<{ ok: boolean; chapters: CloudChapterItem[] }>(
       `/api/sources/${encodeURIComponent(id)}/chapters?remote_id=${encodeURIComponent(remoteId)}`,
+      { signal },
     ),
-  sourcePages: (id: string, chapterId: string) =>
+  sourcePages: (id: string, chapterId: string, signal?: AbortSignal) =>
     req<{ ok: boolean; pages: { index: number; raw_url: string; url: string }[] }>(
       `/api/sources/${encodeURIComponent(id)}/pages?chapter_id=${encodeURIComponent(chapterId)}`,
+      { signal },
     ),
+  searchAllSources: (q: string, signal?: AbortSignal) => {
+    const sp = new URLSearchParams({ q });
+    return req<{ query: string; results: AggregateSourceResult[] }>(
+      `/api/sources/search-all?${sp.toString()}`,
+      { signal },
+    );
+  },
+
+  // Downloads & Admin Tools
+  bookDownloadUrl: (bookId: number, chapterId?: number): string =>
+    `/api/library/books/${bookId}/download${chapterId ? `?chapter_id=${chapterId}` : ''}`,
+  getDiagnostics: () => req<DiagnosticsInfo>('/api/admin/diagnostics'),
+  backupUrl: (): string => '/api/admin/backup',
+  exportUserData: () => req<Record<string, unknown>>('/api/auth/export'),
+  importUserData: (payload: Record<string, unknown>) =>
+    req<{ ok: boolean; imported?: Record<string, number> }>('/api/auth/import', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+  resetScrape: (bookId?: number) =>
+    req<{ ok: boolean; reset: number }>('/api/admin/scrape/reset', {
+      method: 'POST',
+      body: JSON.stringify(bookId !== undefined ? { book_id: bookId } : {}),
+    }),
+  uploadBookCover: (bookId: number, file: File) =>
+    req<{ ok: boolean }>(`/api/admin/books/${bookId}/cover`, {
+      method: 'POST',
+      body: file,
+      headers: { 'Content-Type': file.type || 'application/octet-stream' },
+    }),
 
   // Settings & Admin
   getSettings: () =>
