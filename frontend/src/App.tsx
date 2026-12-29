@@ -19,14 +19,14 @@ import { SettingsPage } from './pages/SettingsPage';
 import { ShelfPage } from './pages/ShelfPage';
 import { SourcesPage } from './pages/SourcesPage';
 
-const NAV_ITEMS: NavItem[] = [
+const ALL_NAV_ITEMS: NavItem[] = [
   { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 / 本地漫画与文书总书库' },
   { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 / 云端扩展书源与在线浏览' },
   { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 / 个人订阅架与追更管理' },
   { id: 'settings', idx: '04', cn: '系统设置', mobileCn: '设置', en: 'SETTINGS', crumb: '04 / 系统配置与权限管理' },
 ];
 
-const VALID_TABS = new Set(NAV_ITEMS.map(n => n.id));
+const VALID_TABS = new Set(ALL_NAV_ITEMS.map(n => n.id));
 const BOOK_HASH_RE = /^#?\/?book\/(\d+)(?:\/)?$/;
 
 function parseHashTab(hash: string): string | null {
@@ -52,7 +52,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.2.5');
+  const [version, setVersion] = useState('0.2.6');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -72,6 +72,7 @@ function ReaderHubApp() {
     transcode_quality: 'standard',
     webp_transcode: true,
     stream_mode: 'NONE',
+    cloud_enabled: false,
   });
 
   const [activeTab, setActiveTab] = useState<string>(parseInitialTab);
@@ -81,12 +82,21 @@ function ReaderHubApp() {
   const [refreshTick, setRefreshTick] = useState(0);
   const readerDirtyRef = useRef(false);
 
+  const navItems = useMemo<NavItem[]>(() => {
+    if (Boolean(settings.cloud_enabled)) return ALL_NAV_ITEMS;
+    return [
+      ALL_NAV_ITEMS[0],
+      { ...ALL_NAV_ITEMS[2], idx: '02', crumb: '02 / 个人订阅架与追更管理' },
+      { ...ALL_NAV_ITEMS[3], idx: '03', crumb: '03 / 系统配置与权限管理' },
+    ];
+  }, [settings.cloud_enabled]);
+
   const bumpRefresh = useCallback(() => setRefreshTick(t => t + 1), []);
 
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.2.5');
+      setVersion(res.version || '0.2.6');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -119,6 +129,12 @@ function ReaderHubApp() {
     return () => setOnAuthRequired(null);
   }, []);
 
+  useEffect(() => {
+    if (!settings.cloud_enabled && activeTab === 'sources') {
+      setActiveTab('library');
+    }
+  }, [activeTab, settings.cloud_enabled]);
+
   // Dynamic browser document.title synced with active tab / open book / reader
   useEffect(() => {
     if (readerSession) {
@@ -129,9 +145,9 @@ function ReaderHubApp() {
       document.title = `${selectedBookTitle} · READER HUB`;
       return;
     }
-    const nav = NAV_ITEMS.find(n => n.id === activeTab);
+    const nav = navItems.find(n => n.id === activeTab);
     document.title = nav ? `${nav.cn} · READER HUB` : 'READER HUB';
-  }, [activeTab, selectedBookId, selectedBookTitle, readerSession]);
+  }, [activeTab, navItems, selectedBookId, selectedBookTitle, readerSession]);
 
   const handleLogout = useCallback(async () => {
     await api.logout();
@@ -204,12 +220,14 @@ function ReaderHubApp() {
         version={version}
         theme={theme}
         onSuccess={u => {
-          setUser(u);
           setSetupRequired(false);
           void api
             .getSettings()
-            .then(r => setSettings(r.settings))
-            .catch(() => {});
+            .then(r => {
+              setSettings(r.settings);
+              setUser(u);
+            })
+            .catch(() => setUser(u));
         }}
       />
     );
@@ -223,7 +241,7 @@ function ReaderHubApp() {
         brandSub="UNIFIED MANGA & DOCUMENT READER"
         brandIconLight={`/icons/icon-light-256.png?v=${version}`}
         brandIconDark={`/icons/icon-dark-256.png?v=${version}`}
-        navItems={NAV_ITEMS}
+        navItems={navItems}
         activeTab={activeTab}
         onSelectTab={setActiveTab}
         theme={theme}
@@ -268,12 +286,14 @@ function ReaderHubApp() {
             isAdmin={user.is_admin}
             onOpenReader={setReaderSession}
             onShelfChanged={bumpRefresh}
+            onNavigateSettings={() => setActiveTab('settings')}
           />
         )}
         {activeTab === 'shelf' && (
           <ShelfPage
             userId={user.id}
             settings={settings}
+            cloudEnabled={Boolean(settings.cloud_enabled)}
             refreshTick={refreshTick}
             onSelectLocalBook={id => {
               setSelectedBookTitle('');

@@ -22,7 +22,8 @@ from .. import APP_NAME, APP_VERSION, auth, config, db
 from ..core import http_client, notify, scheduler, thumb_cache
 from ..library import archive_engine, ebook_engine, scanner
 from ..metadata import scraper as meta_scraper
-from ..sources import plugin_loader, registry
+from ..suwayomi import client as suwayomi_client, manager as suwayomi_manager
+from . import suwayomi_routes
 
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
 _scan_notify_lock = threading.Lock()
@@ -263,72 +264,6 @@ def _save_cached_page_compat(
         return False
 
 
-def _clear_cloud_shelf_unread(
-    uid: int,
-    source_id: str,
-    *,
-    remote_id: str = "",
-    chapter_id: str = "",
-) -> None:
-    """Best-effort clear unread badges when the user opens cloud chapters/pages."""
-    exact_ids: set[str] = set()
-    rid = str(remote_id or "").strip()
-    cid = str(chapter_id or "").strip()
-    if rid:
-        exact_ids.add(rid)
-    if cid:
-        exact_ids.add(cid)
-        if "|" in cid:
-            head = cid.split("|", 1)[0].strip()
-            if head:
-                exact_ids.add(head)
-    if exact_ids:
-        try:
-            with db.write_tx() as conn:
-                for match_rid in exact_ids:
-                    conn.execute(
-                        "UPDATE shelf_items SET unread_count = 0 "
-                        "WHERE user_id = ? AND item_type = 'cloud' "
-                        "AND cloud_source_id = ? AND cloud_remote_id = ?",
-                        (uid, source_id, match_rid),
-                    )
-        except Exception:
-            pass
-    if not cid:
-        return
-    # Some plugins encode a work id inside a chapter URL (e.g. /comic/123/chapter/...).
-    try:
-        rows = db.get_conn().execute(
-            "SELECT id, cloud_remote_id FROM shelf_items "
-            "WHERE user_id = ? AND item_type = 'cloud' AND cloud_source_id = ? AND unread_count != 0",
-            (uid, source_id),
-        ).fetchall()
-        matched: list[int] = []
-        for row in rows:
-            item_rid = str(row["cloud_remote_id"] or "").strip()
-            if not item_rid:
-                continue
-            item_rid_trim = item_rid.rstrip("/")
-            hit = (
-                cid == item_rid_trim
-                or cid.startswith(item_rid_trim + "|")
-                or cid.startswith(item_rid_trim + "/")
-                or (item_rid_trim.startswith("/") and (item_rid_trim + "/") in cid)
-            )
-            if hit:
-                matched.append(int(row["id"]))
-        if matched:
-            with db.write_tx() as conn:
-                placeholders = ",".join("?" for _ in matched)
-                conn.execute(
-                    f"UPDATE shelf_items SET unread_count = 0 "
-                    f"WHERE user_id = ? AND id IN ({placeholders})",
-                    (uid, *matched),
-                )
-    except Exception:
-        pass
-
-
 def _current_user(req_headers: dict[str, str]) -> dict[str, Any] | None:
     cookie = req_headers.get("cookie", "")
     tok = auth.parse_cookie_token(cookie)
@@ -401,6 +336,7 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
                 "webp_transcode",
             )
         }
+        merged["cloud_enabled"] = bool(global_s.get("cloud_enabled"))
     for k in _USER_PREF_KEYS:
         if k in user_prefs and user_prefs[k] is not None:
             merged[k] = user_prefs[k]
@@ -555,16 +491,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 auth.revoke_user_sessions(int(cur_u["id"]))
             return json_resp({"ok": True}, headers={"Set-Cookie": auth.make_clear_cookie()})
 
-        # HMAC-signed cloud image proxy (allows <img> tags reliably even in strict WebView/cookie contexts;
-        # registry.fetch_proxied_image strictly enforces HMAC-SHA256 signature verification)
-        m_img = re.fullmatch(r"/api/sources/([^/]+)/image", path)
-        if m_img and method == "GET":
-            sid = unquote(m_img.group(1))
-            target = _q1(qs, "url")
-            sig = _q1(qs, "sig")
-            raw, ctype = registry.fetch_proxied_image(sid, target, sig)
-            return bin_resp(raw, ctype, cache_max_age=3600)
-
         # All remaining /api/* require valid session
         user = _current_user(req_headers)
         if not user:
@@ -580,6 +506,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         from . import cloud_routes
 
         res = cloud_routes.handle_cloud_and_download(
+            method, path, qs, req_headers, body, user
+        )
+        if res is not None:
+            return res
+
+        res = suwayomi_routes.handle_suwayomi_routes(
             method, path, qs, req_headers, body, user
         )
         if res is not None:
@@ -1411,8 +1343,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 elif d["item_type"] == "cloud":
                     d["format_badge"] = "CLOUD"
                     raw_cov = str(d.get("cover_url") or "")
-                    if raw_cov and d.get("cloud_source_id"):
-                        d["cover_url"] = registry.make_signed_image_url(str(d["cloud_source_id"]), raw_cov)
+                    if raw_cov.startswith("/api/suwayomi/image"):
+                        d["cover_url"] = raw_cov
+                    elif raw_cov.startswith("/api/"):
+                        d["cover_url"] = suwayomi_client.make_proxy_image_url(raw_cov)
+                    else:
+                        d["cover_url"] = raw_cov
                 items.append(d)
             return json_resp({"ok": True, "default_shelf_id": default_sid, "shelves": shelves, "items": items})
 
@@ -1673,64 +1609,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 {"ok": True, "running": True, "message": "正在后台检查更新"}
             )
 
-        # 7. Cloud Source Browsing & Reading Endpoints (HMAC-signed SSRF-safe image proxy)
-        if method == "GET" and path == "/api/sources":
-            return json_resp({"ok": True, "items": registry.list_sources(include_secrets=is_admin)})
-
-        m = re.fullmatch(r"/api/sources/([^/]+)/(filters|popular|latest|search|detail|chapters|pages)", path)
-        if m and method == "GET":
-            sid, action = unquote(m.group(1)), m.group(2)
-            ad = registry.build_adapter(sid)
-            if action == "filters":
-                return json_resp({"ok": True, **ad.filters()})
-            page = max(1, int(_q1(qs, "page", "1") or 1))
-            extra_kw: dict[str, Any] = {}
-            for k in ("category", "sort", "order", "time", "tag"):
-                v = _q1(qs, k).strip()
-                if v:
-                    extra_kw[k] = v
-            if action == "popular":
-                raw_items = ad.popular(page=page, **extra_kw) if extra_kw else ad.popular(page=page)
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
-            if action == "latest":
-                raw_items = ad.latest(page=page, **extra_kw) if extra_kw else ad.latest(page=page)
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
-            if action == "search":
-                raw_items = ad.search(_q1(qs, "q"), page=page, **extra_kw) if extra_kw else ad.search(_q1(qs, "q"), page=page)
-                return json_resp({"ok": True, "items": registry.attach_signed_covers(sid, raw_items, ad.base_url)})
-            if action == "detail":
-                rid = _q1(qs, "remote_id")
-                det = ad.detail(rid)
-                raw_cov = str(det.get("cover_url") or det.get("cover") or "").strip()
-                if raw_cov:
-                    det["cover_url"] = registry.normalize_image_url(raw_cov, ad.base_url)
-                    det["proxied_cover_url"] = registry.make_signed_image_url(sid, raw_cov, ad.base_url)
-                return json_resp({"ok": True, "detail": det})
-            if action == "chapters":
-                rid = _q1(qs, "remote_id")
-                chapters = ad.chapters(rid)
-                _clear_cloud_shelf_unread(uid, sid, remote_id=rid)
-                return json_resp({"ok": True, "chapters": chapters})
-            if action == "pages":
-                cid = _q1(qs, "chapter_id")
-                urls = ad.pages(cid)
-                _clear_cloud_shelf_unread(uid, sid, chapter_id=cid)
-                proxied = [
-                    {
-                        "index": i,
-                        "raw_url": u,
-                        "url": registry.make_signed_image_url(sid, u, ad.base_url),
-                    }
-                    for i, u in enumerate(urls)
-                ]
-                return json_resp({"ok": True, "pages": proxied})
-
         # 8. Settings (read — merges per-user display/reader prefs!)
         if method == "GET" and path == "/api/settings":
             s = db.get_settings()
             merged = _merge_user_settings(s, user.get("prefs") or {}, is_admin)
             if not is_admin:
                 return json_resp({"ok": True, "settings": merged, "is_admin": False})
+            merged["suwayomi_has_auth_pass"] = bool(s.get("suwayomi_auth_pass"))
+            merged["suwayomi_auth_pass"] = ""
             return json_resp(
                 {
                     "ok": True,
@@ -1738,6 +1624,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     "cache": thumb_cache.get_cache_stats(),
                     "scan": scanner.get_scan_status(),
                     "scrape": meta_scraper.get_scrape_status(),
+                    "suwayomi": suwayomi_manager.get_status(),
                     "is_admin": True,
                 }
             )
@@ -1826,6 +1713,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "PUT" and path == "/api/admin/settings":
             data = _parse_json(body)
+            if data.get("suwayomi_auth_pass") == "__KEEP__":
+                data["suwayomi_auth_pass"] = str(db.get_settings().get("suwayomi_auth_pass") or "")
             if "proxy_url" in data and str(data["proxy_url"]).strip():
                 http_client.validate_proxy_url(str(data["proxy_url"]))
             if "page_size" in data:
@@ -1859,8 +1748,32 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     )
                 data["library_roots"] = cleaned_roots
             updated = db.update_settings(data)
+            reconcile_keys = (
+                "cloud_enabled",
+                "suwayomi_auto_download",
+                "suwayomi_port",
+                "suwayomi_external_url",
+                "suwayomi_auth_user",
+                "suwayomi_auth_pass",
+                "suwayomi_github_mirror",
+                "proxy_enabled",
+                "proxy_url",
+            )
+            if any(k in data for k in reconcile_keys):
+                try:
+                    suwayomi_manager.reconcile_with_settings(updated)
+                except Exception:
+                    pass
             merged = _merge_user_settings(updated, user.get("prefs") or {}, True)
-            return json_resp({"ok": True, "settings": merged})
+            merged["suwayomi_has_auth_pass"] = bool(updated.get("suwayomi_auth_pass"))
+            merged["suwayomi_auth_pass"] = ""
+            return json_resp(
+                {
+                    "ok": True,
+                    "settings": merged,
+                    "suwayomi": suwayomi_manager.get_status(),
+                }
+            )
 
         if method == "POST" and path == "/api/admin/ntfy/test":
             data = _parse_json(body)
@@ -1914,73 +1827,6 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             target_id = int(m.group(1))
             auth.admin_delete_user(target_id, uid)
             return json_resp({"ok": True})
-
-        # Admin Cloud Source Plugins Management (pure plugin packages; no repo subscriptions)
-        if method == "POST" and path == "/api/admin/sources":
-            data = _parse_json(body)
-            item = registry.save_source(data, is_update=False)
-            return json_resp({"ok": True, "item": item})
-
-        if method == "POST" and path == "/api/admin/sources/reload":
-            res = registry.reload_plugins_dir()
-            return json_resp({"ok": True, **res, "items": registry.list_sources(include_secrets=True)})
-
-        if method == "POST" and path == "/api/admin/sources/test-all":
-            results = registry.test_all_sources()
-            return json_resp({"ok": True, "results": results})
-
-        if method == "POST" and path == "/api/admin/sources/plugin-upload":
-            data = _parse_json(body)
-            b64 = str(data.get("zip_base64") or "")
-            if not b64:
-                return err_resp("缺少插件 zip_base64 内容")
-            raw_zip = base64.b64decode(b64)
-            meta = plugin_loader.install_plugin_zip(raw_zip)
-            existing = registry.get_source_row(str(meta["id"]))
-            payload = {
-                "id": meta["id"],
-                "name": meta["name"],
-                "adapter_type": "plugin",
-                "base_url": meta["base_url"],
-                "lang": meta["lang"],
-                "nsfw": meta["nsfw"],
-                "version": meta["version"],
-                "use_proxy": bool(existing["use_proxy"]) if existing else bool(meta.get("use_proxy", False)),
-                "enabled": bool(existing["enabled"]) if existing else True,
-            }
-            item = registry.save_source(payload)
-            return json_resp({"ok": True, "item": item})
-
-        m = re.fullmatch(r"/api/admin/sources/([^/]+)", path)
-        if m and method == "PUT":
-            sid = unquote(m.group(1))
-            data = _parse_json(body)
-            data["id"] = sid
-            item = registry.save_source(data, is_update=True)
-            return json_resp({"ok": True, "item": item})
-
-        if m and method == "DELETE":
-            sid = unquote(m.group(1))
-            registry.delete_source(sid)
-            return json_resp({"ok": True})
-
-        m = re.fullmatch(r"/api/admin/sources/([^/]+)/test", path)
-        if m and method == "POST":
-            sid = unquote(m.group(1))
-            try:
-                adapter = registry.build_adapter(sid, allow_disabled=True)
-            except TypeError:
-                adapter = registry.build_adapter(sid)
-            ok, msg, ms = adapter.test()
-            now = int(time.time())
-            with db.write_tx() as conn:
-                conn.execute(
-                    "UPDATE sources SET last_status = ?, last_error = ?, last_latency_ms = ?, "
-                    "last_checked_at = ? WHERE id = ?",
-                    ("ok" if ok else "error", "" if ok else msg[:300], ms, now, sid),
-                )
-            res = {"id": sid, "ok": ok, "message": msg, "latency_ms": ms}
-            return json_resp({"ok": res["ok"], **res})
 
         return err_resp(f"未找到接口: {method} {path}", 404)
 

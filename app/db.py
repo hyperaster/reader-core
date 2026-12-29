@@ -38,6 +38,13 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ntfy_topic": "",
     "ntfy_token": "",
     "cloud_poll_hours": 4,
+    "cloud_enabled": False,
+    "suwayomi_auto_download": True,
+    "suwayomi_port": 14567,
+    "suwayomi_external_url": "",
+    "suwayomi_auth_user": "",
+    "suwayomi_auth_pass": "",
+    "suwayomi_github_mirror": "",
     # Metadata scraper toggles
     "auto_scrape": False,
     "scrape_douban": True,
@@ -56,6 +63,7 @@ _INT_SETTING_SPECS: dict[str, tuple[int, int, int]] = {
     "thumb_cache_max_mb": (512, 32, 65536),
     "extract_cache_max_mb": (1024, 32, 131072),
     "cloud_poll_hours": (4, 0, 168),
+    "suwayomi_port": (14567, 1024, 65535),
 }
 
 
@@ -81,6 +89,15 @@ def _sanitize_setting_value(key: str, value: Any) -> Any:
         return value if value in ("comfortable", "standard", "compact") else "standard"
     if key == "transcode_quality":
         return value if value in ("standard", "high", "lossless") else "standard"
+    if key in ("cloud_enabled", "suwayomi_auto_download"):
+        return bool(value)
+    if key in (
+        "suwayomi_external_url",
+        "suwayomi_github_mirror",
+        "suwayomi_auth_user",
+        "suwayomi_auth_pass",
+    ):
+        return str(value).strip() if value is not None else ""
     return value
 
 

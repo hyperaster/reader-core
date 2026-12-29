@@ -10,6 +10,7 @@ import {
   type LibraryRootConfig,
   type ScanStatus,
   type ScrapeStatus,
+  type SuwayomiKernelStatus,
   type TranscodeFormat,
   type TranscodeMode,
   type TranscodeQuality,
@@ -70,7 +71,17 @@ const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = 
 ];
 
 const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
-  net: ['proxy_enabled', 'proxy_url', 'cloud_poll_hours'],
+  net: ['proxy_enabled', 'proxy_url'],
+  cloud: [
+    'cloud_enabled',
+    'suwayomi_auto_download',
+    'suwayomi_port',
+    'suwayomi_external_url',
+    'suwayomi_auth_user',
+    'suwayomi_auth_pass',
+    'suwayomi_github_mirror',
+    'cloud_poll_hours',
+  ],
   library: [
     'library_roots',
     'library_root',
@@ -103,6 +114,8 @@ const DIAGNOSTIC_TOOLS: Array<{ key: string; aliases: string[]; label: string }>
   { key: 'pypdfium2', aliases: ['pypdfium2', 'pdfium'], label: 'PYPDFIUM2' },
   { key: 'avif', aliases: ['avif', 'pillow_avif'], label: 'AVIF' },
   { key: 'fts5', aliases: ['fts5', 'sqlite_fts5'], label: 'FTS5' },
+  { key: 'java21', aliases: ['java21', 'java'], label: 'JAVA 21' },
+  { key: 'suwayomi', aliases: ['suwayomi'], label: 'SUWAYOMI' },
 ];
 
 const IMPORT_COUNT_LABELS: Record<string, string> = {
@@ -148,6 +161,17 @@ function formatMegabytes(mb: number): string {
   return formatBytes(value * 1024 * 1024);
 }
 
+function formatSuwayomiStage(stage?: string): string {
+  const text = String(stage || '').toLowerCase();
+  if (text.includes('jre') || text.includes('java') || text.includes('temurin')) return '正在下载 JRE 21';
+  return '正在下载 Suwayomi 内核';
+}
+
+function formatSuwayomiMb(bytes?: number): string {
+  const mb = Math.max(0, Number(bytes) || 0) / (1024 * 1024);
+  return mb.toFixed(mb >= 100 ? 0 : 1);
+}
+
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
@@ -168,6 +192,9 @@ export function SettingsPage({
   });
   const [scanStatus, setScanStatus] = useState<ScanStatus | null>(null);
   const [scrapeStatus, setScrapeStatus] = useState<ScrapeStatus | null>(null);
+  const [suwayomiStatus, setSuwayomiStatus] = useState<SuwayomiKernelStatus | null>(null);
+  const [suwayomiBusy, setSuwayomiBusy] = useState<string | null>(null);
+  const [suwayomiTestMsg, setSuwayomiTestMsg] = useState<{ kind: '' | 'ok' | 'err'; text: string } | null>(null);
   const [users, setUsers] = useState<User[]>([]);
   const [savingPanel, setSavingPanel] = useState<string | null>(null);
   const [ntfyTest, setNtfyTest] = useState<{ kind: '' | 'ok' | 'err'; text: string } | null>(null);
@@ -199,6 +226,8 @@ export function SettingsPage({
 
   const pollRef = useRef<number | null>(null);
   const pollingRef = useRef(false);
+  const suwayomiPollRef = useRef<number | null>(null);
+  const suwayomiPollingRef = useRef(false);
   const prefSeqRef = useRef(0);
   const prefDraftRef = useRef<Partial<AppSettings>>({});
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -248,6 +277,7 @@ export function SettingsPage({
       if (res.cache) setCacheStats(res.cache);
       if (res.scan) setScanStatus(res.scan);
       if (res.scrape) setScrapeStatus(res.scrape);
+      if (res.suwayomi) setSuwayomiStatus(res.suwayomi);
       if (isAdmin && !skipUsers) {
         const uRes = await api.listUsers();
         setUsers(uRes.items);
@@ -260,6 +290,33 @@ export function SettingsPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const suwayomiLive =
+    suwayomiStatus?.state === 'downloading' || suwayomiStatus?.state === 'starting';
+  useEffect(() => {
+    if (!isAdmin || !suwayomiStatus || !suwayomiLive) {
+      if (suwayomiPollRef.current) window.clearInterval(suwayomiPollRef.current);
+      suwayomiPollRef.current = null;
+      return;
+    }
+    suwayomiPollRef.current = window.setInterval(async () => {
+      if (suwayomiPollingRef.current) return;
+      suwayomiPollingRef.current = true;
+      try {
+        const res = await api.suwayomiStatus();
+        if (res.status) setSuwayomiStatus(res.status);
+      } catch {
+      } finally {
+        suwayomiPollingRef.current = false;
+      }
+    }, 1500);
+    return () => {
+      if (suwayomiPollRef.current) {
+        window.clearInterval(suwayomiPollRef.current);
+        suwayomiPollRef.current = null;
+      }
+    };
+  }, [isAdmin, suwayomiLive]);
 
   const anyJobRunning = Boolean(scanStatus?.running || scrapeStatus?.running);
   useEffect(() => {
@@ -418,6 +475,13 @@ export function SettingsPage({
           payload.library_root = cleanRoots[0].path;
         }
       }
+      if (
+        panelKey === 'cloud' &&
+        !String(form.suwayomi_auth_pass || '').trim() &&
+        form.suwayomi_has_auth_pass
+      ) {
+        payload.suwayomi_auth_pass = '__KEEP__';
+      }
       const res = await api.saveSettings(payload);
       const s = res.settings;
       const roots: LibraryRootConfig[] =
@@ -441,16 +505,80 @@ export function SettingsPage({
           next.library_roots = roots;
           next.library_root = roots[0]?.path || s.library_root;
         }
+        if ('suwayomi_has_auth_pass' in s) {
+          next.suwayomi_has_auth_pass = s.suwayomi_has_auth_pass;
+        }
         return next;
       });
       setDirtyPanel(prev => ({ ...prev, [panelKey]: false }));
       onSettingsUpdated(s);
+      if (panelKey === 'cloud') {
+        try {
+          const statusRes = await api.suwayomiStatus();
+          if (statusRes.status) setSuwayomiStatus(statusRes.status);
+        } catch {
+        }
+      }
       toast('配置已保存');
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     } finally {
       setSavingPanel(null);
     }
+  };
+
+  const runSuwayomiAction = async (
+    action: string,
+    fn: () => Promise<{ ok: boolean; status: SuwayomiKernelStatus }>,
+    successMsg?: string,
+  ) => {
+    if (suwayomiBusy !== null) return;
+    setSuwayomiBusy(action);
+    try {
+      const res = await fn();
+      if (res.status) setSuwayomiStatus(res.status);
+      if (successMsg) toast(successMsg);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setSuwayomiBusy(null);
+    }
+  };
+
+  const handleSuwayomiTest = async (payload?: { url?: string; auth_user?: string; auth_pass?: string }) => {
+    if (suwayomiBusy !== null) return;
+    setSuwayomiBusy('test');
+    setSuwayomiTestMsg({ kind: '', text: '正在测试 Suwayomi 连接...' });
+    try {
+      const res = await api.suwayomiTest(payload);
+      const detail = [
+        res.version ? `版本 ${res.version}` : '',
+        typeof res.latency_ms === 'number' ? `${res.latency_ms}ms` : '',
+      ]
+        .filter(Boolean)
+        .join(' · ');
+      const base = res.message || (res.ok ? '连接正常' : '连接失败');
+      setSuwayomiTestMsg({
+        kind: res.ok ? 'ok' : 'err',
+        text: detail ? `${base} · ${detail}` : base,
+      });
+    } catch (e) {
+      setSuwayomiTestMsg({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
+    } finally {
+      setSuwayomiBusy(null);
+    }
+  };
+
+  const handleSuwayomiUninstall = async () => {
+    if (suwayomiBusy !== null) return;
+    const ok = await confirm({
+      title: '卸载 Suwayomi 内核',
+      message: '确认卸载内置 Suwayomi 内核与 JRE 21 运行时？云端书库收藏与阅读进度将保留。',
+      confirmLabel: '确认卸载',
+      danger: true,
+    });
+    if (!ok) return;
+    await runSuwayomiAction('uninstall', () => api.suwayomiUninstall(false), 'Suwayomi 内核已卸载');
   };
 
   const triggerScan = async (force: boolean, scrape = false) => {
@@ -632,7 +760,7 @@ export function SettingsPage({
         />
       </div>
 
-      {/* 01-06 Settings Panels: single sequential column on half-screen, balanced shortest-column 2-col on fullscreen */}
+      {/* 01-07 Settings Panels: single sequential column on half-screen, balanced shortest-column 2-col on fullscreen */}
       {(() => {
         const panelDisplay = (
           <Panel
@@ -720,15 +848,6 @@ export function SettingsPage({
                   onChange={e => patchAdminField('net', 'proxy_url', e.target.value)}
                   hint="支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。"
                 />
-                <Field
-                  label="追更轮询周期"
-                  type="number"
-                  min={0}
-                  max={168}
-                  value={String(form.cloud_poll_hours ?? 4)}
-                  onChange={e => patchAdminField('net', 'cloud_poll_hours', Number(e.target.value) || 0)}
-                  hint="单位为小时，填 0 停用自动追更。"
-                />
               </div>
               <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
                 {dirtyPanel.net ? (
@@ -739,12 +858,341 @@ export function SettingsPage({
                 <Button
                   variant="accent"
                   disabled={savingPanel === 'net' || !dirtyPanel.net}
-                  onClick={() => void saveAdminPanel('net', ['proxy_enabled', 'proxy_url', 'cloud_poll_hours'])}
+                  onClick={() => void saveAdminPanel('net', ['proxy_enabled', 'proxy_url'])}
                 >
                   {savingPanel === 'net' ? '保存中...' : 'APPLY // 保存'}
                 </Button>
               </div>
             </Panel>
+        ) : null;
+
+        const panelCloud = isAdmin ? (
+          <Panel
+            idx="04"
+            title="CLOUD // 云端书库设置"
+            tag={
+              dirtyPanel.cloud
+                ? 'UNSAVED'
+                : form.cloud_enabled
+                  ? suwayomiStatus?.state === 'running'
+                    ? 'RUNNING'
+                    : suwayomiStatus?.state === 'downloading'
+                      ? 'DOWNLOADING'
+                      : suwayomiStatus?.state === 'external'
+                        ? 'EXTERNAL'
+                        : 'ENABLED'
+                  : 'OFF'
+            }
+            tagTone={
+              dirtyPanel.cloud
+                ? 'warn'
+                : form.cloud_enabled &&
+                    (suwayomiStatus?.state === 'running' ||
+                      suwayomiStatus?.state === 'downloading' ||
+                      suwayomiStatus?.state === 'external')
+                  ? 'ok'
+                  : ''
+            }
+            bodyClassName="p-4 flex flex-col gap-3.5"
+          >
+            <PrefRow
+              title="开启云端书库功能"
+              desc={
+                <>
+                  <div>开启：启用 Suwayomi 云端书库内核、扩展仓库与云端追更功能，顶部显示「云端书源」入口。</div>
+                  <div>关闭：停用云端书库并自动停止内置 Suwayomi 内核进程，仅保留本地书库。</div>
+                </>
+              }
+              control={
+                <Switch
+                  checked={Boolean(form.cloud_enabled)}
+                  onCheckedChange={v => patchAdminField('cloud', 'cloud_enabled', v)}
+                />
+              }
+            />
+
+            {Boolean(form.cloud_enabled) && (
+              <>
+                <PrefRow
+                  title="下载并托管 Suwayomi 内核"
+                  desc={
+                    <>
+                      <div>开启：自动拉取最新 Suwayomi-Server 内核（缺失 Java 21 时一并拉取 Temurin JRE 21）并在本容器内自动托管运行。</div>
+                      <div>关闭：不下载内置内核，直接连接已部署的外部 Suwayomi 服务。</div>
+                    </>
+                  }
+                  control={
+                    <Switch
+                      checked={form.suwayomi_auto_download !== false}
+                      onCheckedChange={v => patchAdminField('cloud', 'suwayomi_auto_download', v)}
+                    />
+                  }
+                />
+
+                {form.suwayomi_auto_download !== false ? (
+                  <>
+                    {suwayomiStatus?.state === 'downloading' ? (
+                      (() => {
+                        const pct = Math.max(
+                          0,
+                          Math.min(100, Math.round(Number(suwayomiStatus.progress_pct) || 0)),
+                        );
+                        return (
+                          <div className="ef-telemetry flex flex-col gap-2">
+                            <div className="flex items-center justify-between gap-2 flex-wrap ef-mono text-[11.5px] font-bold">
+                              <span>{formatSuwayomiStage(suwayomiStatus.stage)}</span>
+                              <span className="tabular-nums">
+                                {pct}% · {formatSuwayomiMb(suwayomiStatus.downloaded_bytes)} /{' '}
+                                {formatSuwayomiMb(suwayomiStatus.total_bytes)} MB
+                              </span>
+                            </div>
+                            <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">
+                              <div
+                                className="h-full bg-[var(--accent-ui)] transition-all"
+                                style={{ width: `${pct}%` }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })()
+                    ) : suwayomiStatus?.state === 'running' ? (
+                      <div className="ef-telemetry ok">
+                        {`SUWAYOMI RUNNING · ${suwayomiStatus.version || 'READY'} · JAVA ${
+                          suwayomiStatus.java_version || '21'
+                        } · PID ${suwayomiStatus.pid ?? '-'}`}
+                      </div>
+                    ) : suwayomiStatus?.state === 'starting' ? (
+                      <div className="ef-telemetry run">SUWAYOMI STARTING · 正在启动内核并加载扩展...</div>
+                    ) : suwayomiStatus?.state === 'not_installed' ? (
+                      <div className="ef-telemetry">
+                        未安装内核 · 点击「APPLY // 保存」或「立即下载内核」自动拉取。
+                      </div>
+                    ) : suwayomiStatus?.state === 'error' ? (
+                      <div className="ef-telemetry err">
+                        {`异常：${suwayomiStatus.error || '未知错误'}`}
+                      </div>
+                    ) : suwayomiStatus?.state === 'stopped' ? (
+                      <div className="ef-telemetry">
+                        {`内核已停止 (${suwayomiStatus.version || '已安装'})`}
+                      </div>
+                    ) : suwayomiStatus?.state === 'external' ? (
+                      <div className="ef-telemetry ok">
+                        {`EXTERNAL · ${suwayomiStatus.endpoint || '外部 Suwayomi 服务'}`}
+                      </div>
+                    ) : suwayomiStatus?.state === 'disabled' ? (
+                      <div className="ef-telemetry">内核已停用 · 开启云端书库后自动启用。</div>
+                    ) : (
+                      <div className="ef-telemetry">正在读取 Suwayomi 内核状态...</div>
+                    )}
+
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <Field
+                        label="内置监听端口"
+                        type="number"
+                        min={1024}
+                        max={65535}
+                        value={String(form.suwayomi_port ?? 14567)}
+                        onChange={e =>
+                          patchAdminField('cloud', 'suwayomi_port', Number(e.target.value) || 14567)
+                        }
+                        hint="仅监听 127.0.0.1 回环地址，默认 14567。"
+                      />
+                      <Field
+                        label="追更轮询周期"
+                        type="number"
+                        min={0}
+                        max={168}
+                        value={String(form.cloud_poll_hours ?? 4)}
+                        onChange={e =>
+                          patchAdminField('cloud', 'cloud_poll_hours', Number(e.target.value) || 0)
+                        }
+                        hint="单位小时，填 0 停用自动追更。"
+                      />
+                      <div className="md:col-span-2">
+                        <Field
+                          label="GitHub 下载镜像"
+                          optional
+                          value={form.suwayomi_github_mirror || ''}
+                          onChange={e =>
+                            patchAdminField('cloud', 'suwayomi_github_mirror', e.target.value)
+                          }
+                          hint="可选加速前缀，留空走直连或网络代理设置。"
+                        />
+                      </div>
+                    </div>
+
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={suwayomiBusy !== null}
+                        onClick={() =>
+                          void runSuwayomiAction(
+                            'download',
+                            () => api.suwayomiDownload(),
+                            '已开始下载 Suwayomi 内核',
+                          )
+                        }
+                      >
+                        {suwayomiBusy === 'download' ? '下载中...' : '立即下载 / 更新内核'}
+                      </Button>
+                      {suwayomiStatus?.installed &&
+                        (suwayomiStatus.state === 'running' || suwayomiStatus.state === 'starting' ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={suwayomiBusy !== null}
+                              onClick={() =>
+                                void runSuwayomiAction(
+                                  'restart',
+                                  () => api.suwayomiRestart(),
+                                  '正在重启 Suwayomi 内核',
+                                )
+                              }
+                            >
+                              {suwayomiBusy === 'restart' ? '重启中...' : '重启'}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={suwayomiBusy !== null}
+                              onClick={() =>
+                                void runSuwayomiAction(
+                                  'stop',
+                                  () => api.suwayomiStop(),
+                                  'Suwayomi 内核已停止',
+                                )
+                              }
+                            >
+                              {suwayomiBusy === 'stop' ? '停止中...' : '停止'}
+                            </Button>
+                          </>
+                        ) : suwayomiStatus.state === 'stopped' || suwayomiStatus.state === 'error' ? (
+                          <Button
+                            size="sm"
+                            variant="outline"
+                            disabled={suwayomiBusy !== null}
+                            onClick={() =>
+                              void runSuwayomiAction(
+                                'start',
+                                () => api.suwayomiStart(),
+                                '正在启动 Suwayomi 内核',
+                              )
+                            }
+                          >
+                            {suwayomiBusy === 'start' ? '启动中...' : '启动'}
+                          </Button>
+                        ) : null)}
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={suwayomiBusy !== null}
+                        onClick={() => void handleSuwayomiTest()}
+                      >
+                        {suwayomiBusy === 'test' ? '测试中...' : '测试连接'}
+                      </Button>
+                      {suwayomiStatus?.installed && (
+                        <Button
+                          size="sm"
+                          variant="danger"
+                          disabled={suwayomiBusy !== null}
+                          onClick={() => void handleSuwayomiUninstall()}
+                        >
+                          {suwayomiBusy === 'uninstall' ? '卸载中...' : '卸载内核'}
+                        </Button>
+                      )}
+                    </div>
+                  </>
+                ) : (
+                  <>
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <div className="md:col-span-2">
+                        <Field
+                          label="外部 Suwayomi 地址"
+                          value={form.suwayomi_external_url || ''}
+                          onChange={e =>
+                            patchAdminField('cloud', 'suwayomi_external_url', e.target.value)
+                          }
+                          hint="填写外部 Suwayomi 服务根地址，如 http://127.0.0.1:4567。"
+                        />
+                      </div>
+                      <Field
+                        label="Basic Auth 用户名"
+                        optional
+                        value={form.suwayomi_auth_user || ''}
+                        onChange={e =>
+                          patchAdminField('cloud', 'suwayomi_auth_user', e.target.value)
+                        }
+                      />
+                      <Field
+                        label="Basic Auth 密码"
+                        optional
+                        passwordToggle
+                        value={form.suwayomi_auth_pass || ''}
+                        placeholder={
+                          form.suwayomi_has_auth_pass
+                            ? '已保存密码，留空保持不变'
+                            : '未启用认证可留空'
+                        }
+                        onChange={e =>
+                          patchAdminField('cloud', 'suwayomi_auth_pass', e.target.value)
+                        }
+                      />
+                      <Field
+                        label="追更轮询周期"
+                        type="number"
+                        min={0}
+                        max={168}
+                        value={String(form.cloud_poll_hours ?? 4)}
+                        onChange={e =>
+                          patchAdminField('cloud', 'cloud_poll_hours', Number(e.target.value) || 0)
+                        }
+                        hint="单位小时，填 0 停用自动追更。"
+                      />
+                    </div>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={suwayomiBusy !== null}
+                        onClick={() =>
+                          void handleSuwayomiTest({
+                            url: form.suwayomi_external_url,
+                            auth_user: form.suwayomi_auth_user,
+                            auth_pass:
+                              form.suwayomi_auth_pass ||
+                              (form.suwayomi_has_auth_pass ? '__KEEP__' : ''),
+                          })
+                        }
+                      >
+                        {suwayomiBusy === 'test' ? '测试中...' : '测试连接'}
+                      </Button>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
+
+            {suwayomiTestMsg && (
+              <div className={`ef-telemetry ${suwayomiTestMsg.kind}`}>{suwayomiTestMsg.text}</div>
+            )}
+
+            <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
+              {dirtyPanel.cloud ? (
+                <span className="ef-mono text-[11px] font-bold text-[var(--warn)]">存在未保存修改</span>
+              ) : (
+                <span className="ef-mono text-[11px] text-[var(--text-3)]">配置已同步</span>
+              )}
+              <Button
+                variant="accent"
+                disabled={savingPanel === 'cloud' || !dirtyPanel.cloud}
+                onClick={() => void saveAdminPanel('cloud', ADMIN_PANEL_KEYS.cloud)}
+              >
+                {savingPanel === 'cloud' ? '保存中...' : 'APPLY // 保存'}
+              </Button>
+            </div>
+          </Panel>
         ) : null;
 
         const panelReader = (
@@ -932,7 +1380,7 @@ export function SettingsPage({
 
         const panelScanner = isAdmin ? (
         <Panel
-          idx="04"
+          idx="05"
           title="SCANNER // 扫盘刮削设置"
           tag={dirtyPanel.library ? 'UNSAVED' : `${(form.library_roots || []).length} ROOTS`}
           tagTone={dirtyPanel.library ? 'warn' : ''}
@@ -1275,7 +1723,7 @@ export function SettingsPage({
 
         const panelNtfy = isAdmin ? (
         <Panel
-          idx="05"
+          idx="06"
           title="NTFY // 通知推送设置"
           tag={dirtyPanel.ntfy ? 'UNSAVED' : form.ntfy_enabled ? 'ENABLED' : 'OFF'}
           tagTone={dirtyPanel.ntfy ? 'warn' : form.ntfy_enabled ? 'ok' : ''}
@@ -1368,7 +1816,7 @@ export function SettingsPage({
 
         const panelAccount = isAdmin ? (
         <Panel
-          idx="06"
+          idx="07"
           title="ACCOUNT // 账号权限管理"
           tag={`${users.length} USERS`}
           bodyClassName="p-4 flex flex-col gap-3"
@@ -1515,6 +1963,7 @@ export function SettingsPage({
               {panelDisplay}
               {panelReader}
               {panelProxy}
+              {panelCloud}
               {panelScanner}
               {panelNtfy}
               {panelAccount}
@@ -1527,6 +1976,7 @@ export function SettingsPage({
             <div className="flex flex-col gap-4 min-w-0">
               {panelDisplay}
               {panelProxy}
+              {panelCloud}
               {panelScanner}
             </div>
             <div className="flex flex-col gap-4 min-w-0">

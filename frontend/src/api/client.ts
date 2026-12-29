@@ -136,21 +136,68 @@ export interface SourceConfigField {
 export interface SourceItem {
   id: string;
   name: string;
-  adapter_type: 'plugin';
-  enabled: boolean;
-  base_url: string;
+  display_name?: string;
   lang: string;
+  icon_url?: string;
+  supports_latest?: boolean;
+  is_configurable?: boolean;
   nsfw: boolean;
-  description?: string;
-  config: Record<string, string>;
-  config_schema?: SourceConfigField[];
-  use_proxy: boolean;
-  repo_url: string;
+  enabled: boolean;
+}
+
+export interface SuwayomiKernelStatus {
+  cloud_enabled: boolean;
+  managed: boolean;
+  state: 'disabled' | 'not_installed' | 'downloading' | 'starting' | 'running' | 'stopped' | 'error' | 'external';
+  stage: string;
+  progress_pct: number;
+  downloaded_bytes: number;
+  total_bytes: number;
+  installed: boolean;
   version: string;
-  last_status: string;
-  last_error: string;
-  last_latency_ms: number;
-  last_checked_at: number;
+  java_ready: boolean;
+  java_version: string;
+  pid: number | null;
+  endpoint: string;
+  uptime_sec: number;
+  error: string;
+  recent_logs: string[];
+}
+
+export interface SuwayomiRepo {
+  indexUrl: string;
+  name?: string;
+  badgeLabel?: string;
+  extensionListUrl?: string;
+  isLegacy?: boolean;
+  contactWebsite?: string;
+}
+
+export interface SuwayomiExtension {
+  pkg_name: string;
+  name: string;
+  lang: string;
+  version_name: string;
+  version_code: number;
+  icon_url: string;
+  is_nsfw: boolean;
+  is_installed: boolean;
+  has_update: boolean;
+  is_obsolete: boolean;
+  apk_name?: string;
+  repo?: string;
+}
+
+export interface SuwayomiSourcePref {
+  position: number;
+  type: string;
+  key?: string;
+  title?: string;
+  summary?: string;
+  value?: unknown;
+  default?: unknown;
+  entries?: string[];
+  entry_values?: string[];
 }
 
 export interface CloudBookItem {
@@ -184,6 +231,7 @@ export interface CloudProgressItem {
 export interface AggregateSourceResult {
   source_id: string;
   source_name: string;
+  lang?: string;
   ok: boolean;
   items: CloudBook[];
   error?: string;
@@ -298,6 +346,14 @@ export interface AppSettings {
   ntfy_topic: string;
   ntfy_token: string;
   cloud_poll_hours: number;
+  cloud_enabled: boolean;
+  suwayomi_auto_download: boolean;
+  suwayomi_port: number;
+  suwayomi_external_url: string;
+  suwayomi_auth_user: string;
+  suwayomi_auth_pass: string;
+  suwayomi_has_auth_pass?: boolean;
+  suwayomi_github_mirror: string;
   auto_scrape: boolean;
   scrape_douban: boolean;
   scrape_bangumi: boolean;
@@ -530,53 +586,39 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
-  // Cloud Sources (Plugin ZIP packages only; no external repo subscriptions)
-  listSources: () => req<{ ok: boolean; items: SourceItem[] }>('/api/sources'),
-  reloadSources: () =>
-    req<{ ok: boolean; loaded: number; errors: string[]; items: SourceItem[] }>('/api/admin/sources/reload', {
-      method: 'POST',
-      body: '{}',
-    }),
-  updateSource: (id: string, payload: Record<string, unknown>) =>
-    req<{ ok: boolean; item: SourceItem }>(`/api/admin/sources/${encodeURIComponent(id)}`, {
-      method: 'PUT',
-      body: JSON.stringify(payload),
-    }),
-  deleteSource: (id: string) =>
-    req<{ ok: boolean }>(`/api/admin/sources/${encodeURIComponent(id)}`, { method: 'DELETE' }),
-  testSource: (id: string) =>
-    req<{ ok: boolean; id: string; message: string; latency_ms: number }>(
-      `/api/admin/sources/${encodeURIComponent(id)}/test`,
-      { method: 'POST', body: '{}' },
+  // Cloud Sources (Suwayomi kernel)
+  listSources: (signal?: AbortSignal) =>
+    req<{ ok: boolean; enabled: boolean; kernel?: SuwayomiKernelStatus; items: SourceItem[]; warning?: string }>(
+      '/api/sources',
+      { signal },
     ),
-  testAllSources: () =>
-    req<{ ok: boolean; results: { id: string; ok: boolean; message: string; latency_ms: number }[] }>(
-      '/api/admin/sources/test-all',
-      { method: 'POST', body: '{}' },
-    ),
-  uploadPluginZip: (zip_base64: string) =>
-    req<{ ok: boolean; item: SourceItem }>('/api/admin/sources/plugin-upload', {
-      method: 'POST',
-      body: JSON.stringify({ zip_base64 }),
-    }),
-  sourceFilters: (id: string) =>
-    req<{ ok: boolean } & SourceFiltersMeta>(`/api/sources/${encodeURIComponent(id)}/filters`),
   sourceBrowse: (
     id: string,
-    tab: 'popular' | 'latest' | 'search',
+    kind: 'popular' | 'latest' | 'search',
     page = 1,
     q = '',
-    extra: Record<string, string> = {},
+    extraOrSignal: Record<string, string> | AbortSignal = {},
     signal?: AbortSignal,
   ) => {
+    let extra: Record<string, string> = {};
+    let resolvedSignal = signal;
+    if (
+      typeof extraOrSignal === 'object' &&
+      extraOrSignal !== null &&
+      typeof (extraOrSignal as AbortSignal).aborted === 'boolean'
+    ) {
+      resolvedSignal = extraOrSignal as AbortSignal;
+    } else {
+      extra = extraOrSignal as Record<string, string>;
+    }
     const sp = new URLSearchParams({ page: String(page) });
     if (q) sp.set('q', q);
     Object.entries(extra).forEach(([k, v]) => {
       if (v) sp.set(k, v);
     });
-    return req<{ ok: boolean; items: CloudBookItem[] }>(
-      `/api/sources/${encodeURIComponent(id)}/${tab}?${sp.toString()}`,
-      { signal },
+    return req<{ ok: boolean; items: CloudBookItem[]; has_more?: boolean }>(
+      `/api/sources/${encodeURIComponent(id)}/${kind}?${sp.toString()}`,
+      { signal: resolvedSignal },
     );
   },
   sourceSearch: (
@@ -608,7 +650,7 @@ export const api = {
     Object.entries(extra).forEach(([k, v]) => {
       if (v) sp.set(k, v);
     });
-    return req<{ ok: boolean; items: CloudBookItem[] }>(
+    return req<{ ok: boolean; items: CloudBookItem[]; has_more?: boolean }>(
       `/api/sources/${encodeURIComponent(id)}/search?${sp.toString()}`,
       { signal: resolvedSignal },
     );
@@ -623,18 +665,92 @@ export const api = {
       `/api/sources/${encodeURIComponent(id)}/chapters?remote_id=${encodeURIComponent(remoteId)}`,
       { signal },
     ),
-  sourcePages: (id: string, chapterId: string, signal?: AbortSignal) =>
+  sourcePages: (id: string, chapterId: string, signal?: AbortSignal, remoteId?: string) =>
     req<{ ok: boolean; pages: { index: number; raw_url: string; url: string }[] }>(
-      `/api/sources/${encodeURIComponent(id)}/pages?chapter_id=${encodeURIComponent(chapterId)}`,
+      `/api/sources/${encodeURIComponent(id)}/pages?chapter_id=${encodeURIComponent(chapterId)}${remoteId ? `&remote_id=${encodeURIComponent(remoteId)}` : ''}`,
       { signal },
     ),
-  searchAllSources: (q: string, signal?: AbortSignal) => {
+  searchAllSources: (q: string, langOrSignal?: string | AbortSignal, signal?: AbortSignal) => {
+    let lang = '';
+    let resolvedSignal = signal;
+    if (
+      typeof langOrSignal === 'object' &&
+      langOrSignal !== null &&
+      typeof (langOrSignal as AbortSignal).aborted === 'boolean'
+    ) {
+      resolvedSignal = langOrSignal as AbortSignal;
+    } else if (typeof langOrSignal === 'string') {
+      lang = langOrSignal;
+    }
     const sp = new URLSearchParams({ q });
+    if (lang) sp.set('lang', lang);
     return req<{ query: string; results: AggregateSourceResult[] }>(
       `/api/sources/search-all?${sp.toString()}`,
-      { signal },
+      { signal: resolvedSignal },
     );
   },
+
+  // Suwayomi Admin API
+  suwayomiStatus: (signal?: AbortSignal) =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/status', { signal }),
+  suwayomiDownload: () =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/download', { method: 'POST', body: '{}' }),
+  suwayomiStart: () =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/start', { method: 'POST', body: '{}' }),
+  suwayomiStop: () =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/stop', { method: 'POST', body: '{}' }),
+  suwayomiRestart: () =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/restart', { method: 'POST', body: '{}' }),
+  suwayomiUninstall: (purgeData = false) =>
+    req<{ ok: boolean; status: SuwayomiKernelStatus }>('/api/admin/suwayomi/uninstall', {
+      method: 'POST',
+      body: JSON.stringify({ purge_data: purgeData }),
+    }),
+  suwayomiTest: (payload?: { url?: string; auth_user?: string; auth_pass?: string }) =>
+    req<{ ok: boolean; version?: string; revision?: string; name?: string; latency_ms?: number; message: string }>(
+      '/api/admin/suwayomi/test',
+      { method: 'POST', body: JSON.stringify(payload || {}) },
+    ),
+  suwayomiRepos: (signal?: AbortSignal) =>
+    req<{ ok: boolean; repos: SuwayomiRepo[] }>('/api/admin/suwayomi/repos', { signal }),
+  suwayomiAddRepo: (url: string) =>
+    req<{ ok: boolean; repos: SuwayomiRepo[] }>('/api/admin/suwayomi/repos', {
+      method: 'POST',
+      body: JSON.stringify({ url }),
+    }),
+  suwayomiRemoveRepo: (url: string) =>
+    req<{ ok: boolean; repos: SuwayomiRepo[] }>(
+      `/api/admin/suwayomi/repos?url=${encodeURIComponent(url)}`,
+      { method: 'DELETE' },
+    ),
+  suwayomiExtensions: (refresh = false, signal?: AbortSignal) =>
+    req<{ ok: boolean; items: SuwayomiExtension[] }>(
+      `/api/admin/suwayomi/extensions${refresh ? '?refresh=1' : ''}`,
+      { signal },
+    ),
+  suwayomiExtensionAction: (pkgName: string, action: 'install' | 'update' | 'uninstall') =>
+    req<{ ok: boolean; extension?: SuwayomiExtension }>('/api/admin/suwayomi/extensions/action', {
+      method: 'POST',
+      body: JSON.stringify({ pkg_name: pkgName, action }),
+    }),
+  suwayomiUploadApk: (file: File) =>
+    req<{ ok: boolean; extension?: SuwayomiExtension }>('/api/admin/suwayomi/extensions/upload', {
+      method: 'POST',
+      body: file,
+      headers: {
+        'Content-Type': 'application/vnd.android.package-archive',
+        'X-Filename': encodeURIComponent(file.name),
+      },
+    }),
+  suwayomiSourcePrefs: (sourceId: string) =>
+    req<{ ok: boolean; items: SuwayomiSourcePref[] }>(
+      `/api/admin/suwayomi/sources/${encodeURIComponent(sourceId)}/preferences`,
+    ),
+  suwayomiUpdateSourcePref: (sourceId: string, position: number, change: Record<string, unknown>) =>
+    req<{ ok: boolean; items: SuwayomiSourcePref[] }>(
+      `/api/admin/suwayomi/sources/${encodeURIComponent(sourceId)}/preferences`,
+      { method: 'PUT', body: JSON.stringify({ position, change }) },
+    ),
 
   // Downloads & Admin Tools
   bookDownloadUrl: (bookId: number, chapterId?: number): string =>
@@ -664,6 +780,7 @@ export const api = {
     req<{
       ok: boolean;
       settings: Partial<AppSettings>;
+      suwayomi?: SuwayomiKernelStatus;
       cache?: { thumb_bytes: number; thumb_files: number; extracted_bytes: number; extracted_files: number };
       scan?: ScanStatus;
       scrape?: ScrapeStatus;

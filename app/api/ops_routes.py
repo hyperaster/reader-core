@@ -329,6 +329,16 @@ def _diagnostics() -> dict[str, Any]:
         "avif_supported": bool(getattr(thumb_cache, "_AVIF_SUPPORTED", False)),
         "fts_enabled": False,
     }
+    suwayomi_manager = None
+    try:
+        from ..suwayomi import manager as suwayomi_manager
+        tools["java21"] = bool(suwayomi_manager.find_java_21()[0])
+        tools["suwayomi"] = str(
+            suwayomi_manager.get_status().get("state") or "disabled"
+        )
+    except Exception:
+        tools["java21"] = False
+        tools["suwayomi"] = "disabled"
     try:
         tools["pypdfium2"] = importlib.util.find_spec("pypdfium2") is not None
     except Exception:
@@ -362,9 +372,21 @@ def _diagnostics() -> dict[str, Any]:
 
     conn = db.get_conn()
     counts = {}
-    for table in ("books", "chapters", "users", "sources"):
+    for table in ("books", "chapters", "users"):
         row = conn.execute(f"SELECT COUNT(1) AS c FROM {table}").fetchone()
         counts[table] = int(row["c"]) if row else 0
+    suwayomi_sources = 0
+    try:
+        if suwayomi_manager is not None and str(
+            suwayomi_manager.get_status().get("state") or ""
+        ) == "running":
+            from ..suwayomi import client as suwayomi_client
+            listed = suwayomi_client.list_sources()
+            if isinstance(listed, list):
+                suwayomi_sources = len(listed)
+    except Exception:
+        suwayomi_sources = 0
+    counts["sources"] = suwayomi_sources
     cache_stats = thumb_cache.get_cache_stats()
     cache = {
         "thumbs_mb": round(int(cache_stats.get("thumb_bytes") or 0) / (1024 * 1024), 2),

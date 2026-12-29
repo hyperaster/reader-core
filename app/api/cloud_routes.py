@@ -1,13 +1,11 @@
 from __future__ import annotations
-import concurrent.futures, json, mimetypes, re, time
+import json, mimetypes, re, time
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from .. import config, db
 from ..library import scanner
-from ..sources import registry
-
-_SEARCH_TIMEOUT = 8.0
+from ..suwayomi import client as suwayomi_client
 
 def _as_int(value: Any) -> int:
     try: return int(value or 0)
@@ -39,19 +37,6 @@ def _content_disposition(filename: str) -> str:
     clean = "".join(ch for ch in filename if ch not in '\r\n"\\')
     ascii_name = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in clean) or "download"
     return f"attachment; filename=\"{ascii_name}\"; filename*=UTF-8''{quote(clean, safe='')}"
-
-def _search_source(source_id: str, source_name: str, query: str) -> dict[str, Any]:
-    try:
-        adapter = registry.build_adapter(source_id)
-        raw_items = list(adapter.search(query, page=1) or [])
-        items = registry.attach_signed_covers(source_id, raw_items, adapter.base_url)
-        for item in items:
-            if isinstance(item, dict):
-                item.setdefault("source_id", source_id)
-                item.setdefault("source_name", source_name)
-        return {"source_id": source_id, "source_name": source_name, "ok": True, "items": items, "error": ""}
-    except Exception as exc:
-        return {"source_id": source_id, "source_name": source_name, "ok": False, "items": [], "error": str(exc)}
 
 def handle_cloud_and_download(
     method: str, path: str, qs: dict[str, list[str]],
@@ -98,26 +83,15 @@ def handle_cloud_and_download(
     if method == "GET" and path == "/api/sources/search-all":
         query = (qs.get("q") or [""])[0].strip()
         if not query: return json_resp({"query": "", "results": []})
-        rows = db.get_conn().execute(
-            "SELECT id, name FROM sources WHERE enabled = 1 ORDER BY created_at DESC, id ASC"
-        ).fetchall()
-        sources = [(str(row["id"]), str(row["name"] or row["id"])) for row in rows]
-        results: list[dict[str, Any]] = []
-        executor = concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(sources) or 1))
+        if not db.get_settings().get("cloud_enabled"):
+            return json_resp({"query": query, "results": []})
+        lang = (qs.get("lang") or [""])[0].strip()
         try:
-            futures = {executor.submit(_search_source, sid, name, query): (sid, name) for sid, name in sources}
-            done, pending = concurrent.futures.wait(futures, timeout=_SEARCH_TIMEOUT)
-            for future in done:
-                try: results.append(future.result())
-                except Exception as exc:
-                    sid, name = futures[future]
-                    results.append({"source_id": sid, "source_name": name, "ok": False, "items": [], "error": str(exc)})
-            for future in pending:
-                future.cancel(); sid, name = futures[future]
-                results.append({"source_id": sid, "source_name": name, "ok": False, "items": [], "error": "请求超时"})
-        finally: executor.shutdown(wait=False, cancel_futures=True)
-        order = {sid: index for index, (sid, _name) in enumerate(sources)}
-        results.sort(key=lambda item: order.get(item["source_id"], 0))
+            results = suwayomi_client.search_all_sources(query, lang=lang)
+        except suwayomi_client.SuwayomiError as exc:
+            return err_resp(str(exc), exc.status_code)
+        except Exception as exc:
+            return err_resp(f"全源搜索失败: {exc}", 502)
         return json_resp({"query": query, "results": results})
     match = re.fullmatch(r"/api/library/books/(\d+)/download", path)
     if not match or method != "GET": return None

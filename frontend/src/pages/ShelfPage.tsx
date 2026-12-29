@@ -26,6 +26,7 @@ import {
 interface ShelfPageProps {
   userId?: number;
   settings: Partial<AppSettings>;
+  cloudEnabled?: boolean;
   refreshTick: number;
   onSelectLocalBook: (bookId: number) => void;
   onOpenReader: (session: ReaderSession) => void;
@@ -56,7 +57,14 @@ const BUILTIN_TITLES: Record<'default' | 'reading' | 'completed', string> = {
   completed: 'COMPLETED // 已读书籍',
 };
 
-export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, onOpenReader }: ShelfPageProps) {
+export function ShelfPage({
+  userId,
+  settings,
+  cloudEnabled = true,
+  refreshTick,
+  onSelectLocalBook,
+  onOpenReader,
+}: ShelfPageProps) {
   const { toast } = useToast();
   const { confirm } = useDialog();
   const cardDensity = settings.card_density || 'standard';
@@ -165,6 +173,12 @@ export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, on
     // Reset page-local state whenever the active user changes.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [userId]);
+
+  useEffect(() => {
+    if (!cloudEnabled && (sourceFilter === 'cloud' || sourceFilter === 'updated')) {
+      setSourceFilter('all');
+    }
+  }, [cloudEnabled, sourceFilter]);
 
   const loadMoreProgress = async () => {
     if (loadingMoreProgress) return;
@@ -341,6 +355,10 @@ export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, on
   };
 
   const checkUpdates = async () => {
+    if (!cloudEnabled) {
+      toast('云端书库功能未开启，请在系统设置中开启 Suwayomi 内核');
+      return;
+    }
     setChecking(true);
     try {
       const res = await api.checkShelfUpdates();
@@ -401,6 +419,10 @@ export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, on
   };
 
   const openCloudItem = async (it: ShelfItem) => {
+    if (!cloudEnabled) {
+      toast('云端书库功能未开启，请在系统设置中开启 Suwayomi 内核');
+      return;
+    }
     const seq = ++cloudModalSeqRef.current;
     setCloudModalItem(it);
     setCloudModalChapters([]);
@@ -619,7 +641,7 @@ export function ShelfPage({ userId, settings, refreshTick, onSelectLocalBook, on
         title={panelTitle}
         headRight={
           <div className="flex items-center gap-2">
-            {!isProgressTab && activeShelfHasCloud && (
+            {!isProgressTab && cloudEnabled && activeShelfHasCloud && (
               <Button size="sm" variant="topbar" disabled={checking} onClick={() => void checkUpdates()}>
                 {checking ? '检查中...' : '↻ 检查更新'}
               </Button>

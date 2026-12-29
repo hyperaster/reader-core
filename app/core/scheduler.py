@@ -5,7 +5,7 @@ from typing import Any
 
 from .. import db
 from ..library import archive_engine, scanner
-from ..sources import registry
+from ..suwayomi import client as suwayomi_client
 from . import notify, thumb_cache
 
 logger = logging.getLogger(__name__)
@@ -45,6 +45,10 @@ def check_cloud_shelf_updates(user_id: int | None = None) -> dict[str, Any]:
 
 
 def _check_cloud_shelf_updates_locked(user_id: int | None = None) -> dict[str, Any]:
+    s = db.get_settings()
+    if not s.get("cloud_enabled"):
+        return {"checked": 0, "updated": 0, "details": [], "errors": []}
+
     conn = db.get_conn()
     if user_id is not None:
         rows = conn.execute(
@@ -73,17 +77,15 @@ def _check_cloud_shelf_updates_locked(user_id: int | None = None) -> dict[str, A
     notified_keys: set[tuple[str, str, str]] = set()
     errors: list[str] = []
     now = int(time.time())
-    adapters: dict[str, Any] = {}
 
     for (sid, rid), items in groups.items():
+        tip = items[0].get("title", rid) if items else rid
+        if not rid.isdigit():
+            errors.append(f"{tip}: 无效的云端漫画 ID: {rid}")
+            continue
         try:
-            ad = adapters.get(sid)
-            if ad is None:
-                ad = registry.build_adapter(sid)
-                adapters[sid] = ad
-            chs = ad.chapters(rid)
+            chs = suwayomi_client.get_manga_chapters(rid)
         except Exception as exc:
-            tip = items[0].get("title", rid) if items else rid
             errors.append(f"{tip}: {exc}")
             continue
 
@@ -148,7 +150,7 @@ def _loop() -> None:
                     archive_engine.trim_extracted_cache()
                     thumb_cache.trim_thumb_cache()
                 poll_hrs = max(0, int(s.get("cloud_poll_hours") or 0))
-                if poll_hrs > 0 and (now - last_poll) >= poll_hrs * 3600:
+                if bool(s.get("cloud_enabled")) and poll_hrs > 0 and (now - last_poll) >= poll_hrs * 3600:
                     last_poll = now
                     _write_meta_timestamp(_LAST_CLOUD_POLL_KEY, last_poll)
                     check_cloud_shelf_updates(user_id=None)

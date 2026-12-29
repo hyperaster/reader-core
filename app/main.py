@@ -21,16 +21,16 @@ logger = logging.getLogger(__name__)
 from . import APP_NAME, APP_VERSION, config, db
 from .api.router import handle_api
 from .core import scheduler
-from .sources import registry
+from .suwayomi import manager as suwayomi_manager
 
 mimetypes.add_type("image/webp", ".webp")
 mimetypes.add_type("application/javascript", ".js")
 mimetypes.add_type("text/css", ".css")
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
-_LARGE_BODY_BYTES = 32 * 1024 * 1024
+_LARGE_BODY_BYTES = 52 * 1024 * 1024
 _LARGE_BODY_PATHS = {
-    "/api/admin/sources/plugin-upload",
+    "/api/admin/suwayomi/extensions/upload",
     "/cover",
     "/api/auth/import",
 }
@@ -566,8 +566,19 @@ class ReaderHubServer(ThreadingHTTPServer):
 
 def main() -> None:
     db.init_db()
-    registry.reload_plugins_dir()
     scheduler.start()
+
+    def _reconcile_suwayomi() -> None:
+        try:
+            suwayomi_manager.reconcile_with_settings(db.get_settings())
+        except Exception:
+            logger.warning("Suwayomi 后台启动/同步失败", exc_info=True)
+
+    threading.Thread(
+        target=_reconcile_suwayomi,
+        daemon=True,
+        name="rdhub-suwayomi-reconcile",
+    ).start()
 
     server = ReaderHubServer((config.HOST, config.PORT), ReaderHubHandler)
     shutdown_called = threading.Event()
@@ -588,6 +599,10 @@ def main() -> None:
         server.serve_forever(poll_interval=0.5)
     finally:
         scheduler.stop()
+        try:
+            suwayomi_manager.stop_managed()
+        except Exception:
+            logger.warning("停止 Suwayomi 托管进程失败", exc_info=True)
         server.server_close()
     sys.exit(0)
 

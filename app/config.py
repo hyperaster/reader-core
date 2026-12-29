@@ -11,7 +11,7 @@ DB_PATH = DATA_DIR / "reader_hub.db"
 LEGACY_DB_PATH = DATA_DIR / "manga_hub.db"
 THUMBS_DIR = DATA_DIR / "thumbs"
 EXTRACTED_CACHE_DIR = DATA_DIR / "cache" / "extracted"
-PLUGINS_DIR = DATA_DIR / "sources" / "plugins"
+SUWAYOMI_DIR = DATA_DIR / "suwayomi"
 
 IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".avif"}
 ZIP_EXTS = {".cbz", ".zip"}
@@ -22,7 +22,7 @@ EBOOK_EXTS = {".epub", ".pdf", ".txt"}
 
 
 def ensure_dirs() -> None:
-    for d in (DATA_DIR, THUMBS_DIR, EXTRACTED_CACHE_DIR, PLUGINS_DIR):
+    for d in (DATA_DIR, THUMBS_DIR, EXTRACTED_CACHE_DIR, SUWAYOMI_DIR):
         d.mkdir(parents=True, exist_ok=True)
     # Seamless migration from legacy manga_hub.db if present
     if not DB_PATH.exists() and LEGACY_DB_PATH.exists():
