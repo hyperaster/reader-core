@@ -111,9 +111,9 @@ def handle_cloud_and_download(
         fpath = Path(raw_path).expanduser().resolve(strict=False)
         in_library = any(fpath == root or fpath.is_relative_to(root) for root in _library_roots())
     except (OSError, RuntimeError, ValueError): return err_resp("文件路径非法", 403)
+    if not in_library: return err_resp("禁止访问书库目录之外的文件", 403)
     if fpath.is_dir() or fmt in ("dir", "directory", "folder"):
         return err_resp("文件夹漫画暂不支持直接单文件下载", 400)
-    if not in_library: return err_resp("禁止访问书库目录之外的文件", 403)
     try: st = fpath.stat()
     except (FileNotFoundError, NotADirectoryError): return err_resp("文件不存在", 404)
     except OSError: return err_resp("文件不存在", 404)

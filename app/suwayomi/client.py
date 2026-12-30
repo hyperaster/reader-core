@@ -2,10 +2,11 @@ from __future__ import annotations
 
 import time
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import PurePosixPath
 from typing import Any
-from urllib.parse import urlparse
 
-from .gql import SuwayomiError, graphql, graphql_multipart, make_proxy_image_url, proxy_image, rest_upload_apk, test_connection
+from . import normalize_http_url
+from .gql import SuwayomiError, graphql, graphql_multipart, is_missing_graphql_feature, make_proxy_image_url, proxy_image, rest_upload_apk, test_connection
 
 _APK_MAX = 50 * 1024 * 1024
 _EXT_FIELDS = "pkgName name lang versionName versionCode iconUrl isNsfw isInstalled hasUpdate isObsolete apkName storeIndexUrl repo"
@@ -18,8 +19,8 @@ def _dict(v: Any) -> dict[str, Any]: return v if isinstance(v, dict) else {}
 def _nodes(data: dict[str, Any], key: str, field: str = "nodes") -> list[dict[str, Any]]:
     rows = _dict(data.get(key)).get(field) or []
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
-def _url_ok(url: str) -> bool:
-    p = urlparse(url); return p.scheme in ("http", "https") and bool(p.netloc) and not any(c.isspace() for c in url)
+def _repo_url(url: str) -> str:
+    return normalize_http_url(url, label="index_url", allow_query=True)
 
 def _legacy_repos() -> list[str]:
     repos = _dict(graphql("query { settings { extensionRepos } }").get("settings")).get("extensionRepos") or []
@@ -33,25 +34,30 @@ def list_repos() -> list[dict[str, Any]]:
         data = graphql("query { extensionStores { nodes { name badgeLabel indexUrl extensionListUrl isLegacy contactWebsite } } }")
         if not isinstance(data.get("extensionStores"), dict): raise SuwayomiError("extensionStores 不可用")
         return _nodes(data, "extensionStores")
-    except SuwayomiError:
+    except SuwayomiError as exc:
+        if not is_missing_graphql_feature(exc):
+            raise
         return [{"indexUrl": u, "name": "", "badgeLabel": "", "isLegacy": True} for u in _legacy_repos()]
 
 def add_repo(index_url: str) -> list[dict[str, Any]]:
-    url = str(index_url or "").strip()
-    if not _url_ok(url): raise ValueError("index_url 必须是有效的 http:// 或 https:// 地址")
+    url = _repo_url(index_url)
     try:
         graphql("mutation($input: AddExtensionStoreInput!) { addExtensionStore(input: $input) { extensionStore { indexUrl } } }", {"input": {"indexUrl": url}})
-    except SuwayomiError:
+    except SuwayomiError as exc:
+        if not is_missing_graphql_feature(exc):
+            raise
         repos = _legacy_repos()
         if url not in repos: repos.append(url)
         _save_legacy_repos(repos)
     return list_repos()
 
 def remove_repo(index_url: str) -> list[dict[str, Any]]:
-    url = str(index_url or "").strip()
+    url = _repo_url(index_url)
     try:
         graphql("mutation($input: RemoveExtensionStoreInput!) { removeExtensionStore(input: $input) { extensionStore { indexUrl } } }", {"input": {"indexUrl": url}})
-    except SuwayomiError:
+    except SuwayomiError as exc:
+        if not is_missing_graphql_feature(exc):
+            raise
         _save_legacy_repos([u for u in _legacy_repos() if u != url])
     return list_repos()
 
@@ -76,15 +82,26 @@ def update_extension(pkg_name: str, action: str) -> dict[str, Any]:
 
 def install_external_apk(filename: str, apk_bytes: bytes) -> dict[str, Any]:
     name = str(filename or "").strip()
+    name = PurePosixPath(name.replace("\\", "/")).name
     if not name.lower().endswith(".apk"): raise ValueError("仅支持上传 .apk 扩展包")
     raw = bytes(apk_bytes) if isinstance(apk_bytes, (bytes, bytearray, memoryview)) else b""
     if not raw or len(raw) > _APK_MAX: raise ValueError("APK 大小必须在 1 字节到 50MB 之间")
     try:
         data = graphql_multipart(_EXT_UPLOAD_QUERY, {"file": None}, "variables.file", name, raw)
-    except SuwayomiError:
-        rest_upload_apk(name, raw); return {"ok": True, "filename": filename}
+    except SuwayomiError as exc:
+        if not (
+            is_missing_graphql_feature(exc)
+            or exc.upstream_status in (400, 404, 405, 415, 501)
+        ):
+            raise
+        rest_upload_apk(name, raw)
+        return _norm_ext({
+            "pkgName": "", "name": "", "lang": "", "versionName": "", "versionCode": 0,
+            "iconUrl": "", "isInstalled": True, "hasUpdate": False, "isObsolete": False,
+            "apkName": name, "storeIndexUrl": "",
+        })
     ext = _dict(_dict(data.get("installExternalExtension")).get("extension"))
-    return _norm_ext(ext) if ext else {"ok": True, "filename": filename}
+    return _norm_ext(ext)
 
 def list_sources() -> list[dict[str, Any]]:
     data = graphql("query { sources { nodes { id name lang iconUrl supportsLatest isConfigurable isNsfw displayName } } }")
@@ -115,13 +132,14 @@ def get_source_preferences(source_id: str) -> list[dict[str, Any]]:
 
 def update_source_preference(source_id: str, position: int, change: dict[str, Any]) -> list[dict[str, Any]]:
     q = f"mutation($input: UpdateSourcePreferenceInput!) {{ updateSourcePreference(input: $input) {{ preferences {{ {_PREF_FIELDS} }} }} }}"
-    p = _dict(graphql(q, {"input": {"source": str(source_id), "change": {"position": int(position), **(change or {})}}}).get("updateSourcePreference"))
+    payload = {**(change or {}), "position": int(position)}
+    p = _dict(graphql(q, {"input": {"source": str(source_id), "change": payload}}).get("updateSourcePreference"))
     return _norm_prefs(p.get("preferences") or _dict(p.get("source")).get("preferences"))
 
-def fetch_source_manga(source_id: str, mode: str, page: int = 1, query: str = "") -> dict[str, Any]:
+def fetch_source_manga(source_id: str, mode: str, page: int = 1, query: str = "", timeout: float = 30.0) -> dict[str, Any]:
     if mode not in ("POPULAR", "LATEST", "SEARCH"): raise ValueError("mode 必须是 POPULAR、LATEST 或 SEARCH")
     q = "mutation($input: FetchSourceMangaInput!) { fetchSourceManga(input: $input) { hasNextPage mangas { id sourceId title author thumbnailUrl status genre } } }"
-    p = _dict(graphql(q, {"input": {"source": str(source_id), "type": mode, "page": int(page), "query": str(query or "")}}).get("fetchSourceManga"))
+    p = _dict(graphql(q, {"input": {"source": str(source_id), "type": mode, "page": int(page), "query": str(query or "")}}, timeout=timeout).get("fetchSourceManga"))
     items = []
     for m in (p.get("mangas") or []) if isinstance(p.get("mangas"), list) else []:
         if not isinstance(m, dict): continue
@@ -139,7 +157,7 @@ def search_all_sources(query: str, lang: str = "", limit_sources: int = 12) -> l
     if not selected: return []
     def _one(src: dict[str, Any]) -> dict[str, Any]:
         sid = str(src.get("id") or ""); name = str(src.get("display_name") or src.get("name") or sid); sl = str(src.get("lang") or "")
-        try: return {"source_id": sid, "source_name": name, "lang": sl, "ok": True, "items": fetch_source_manga(sid, "SEARCH", query=query).get("items") or [], "error": ""}
+        try: return {"source_id": sid, "source_name": name, "lang": sl, "ok": True, "items": fetch_source_manga(sid, "SEARCH", query=query, timeout=12.0).get("items") or [], "error": ""}
         except Exception as exc: return {"source_id": sid, "source_name": name, "lang": sl, "ok": False, "items": [], "error": str(exc)}
     pool = ThreadPoolExecutor(max_workers=6); jobs = [(pool.submit(_one, src), src) for src in selected]
     out = []; deadline = time.monotonic() + 12.0

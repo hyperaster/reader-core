@@ -276,14 +276,13 @@ export function ShelfPage({
   const visibleProgressBooks = useMemo(
     () =>
       baseProgressBooks.filter(b => {
-        if (!matchesSourceFilter('local', 0)) return false;
         if (!normalizedSearch) return true;
         return (
           b.title.toLowerCase().includes(normalizedSearch) ||
           (b.author || '').toLowerCase().includes(normalizedSearch)
         );
       }),
-    [baseProgressBooks, matchesSourceFilter, normalizedSearch],
+    [baseProgressBooks, normalizedSearch],
   );
 
   const activeShelfHasCloud = useMemo(
@@ -362,7 +361,8 @@ export function ShelfPage({
     setChecking(true);
     try {
       const res = await api.checkShelfUpdates();
-      toast(`已检查 ${res.checked} 部云端追更，发现 ${res.updated} 部有新章节`);
+      const base = `已检查 ${res.checked} 部云端追更，发现 ${res.updated} 部有新章节`;
+      toast(res.errors?.length ? `${base}，${res.errors.length} 项失败` : base);
       await load();
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -423,6 +423,10 @@ export function ShelfPage({
       toast('云端书库功能未开启，请在系统设置中开启 Suwayomi 内核');
       return;
     }
+    if (!it.cloud_source_id || !it.cloud_remote_id) {
+      toast('云端书架条目缺少来源或作品标识');
+      return;
+    }
     const seq = ++cloudModalSeqRef.current;
     setCloudModalItem(it);
     setCloudModalChapters([]);
@@ -469,14 +473,15 @@ export function ShelfPage({
 
   const openCloudChapter = (it: ShelfItem, chapters: CloudChapterItem[], chapterIndex: number) => {
     const chapter = chapters[chapterIndex];
-    if (!chapter) return;
+    if (!chapter || !it.cloud_source_id || !it.cloud_remote_id) return;
     const prev = cloudModalProgress;
     const sameChapter =
       prev &&
-      (prev.chapter_id === chapter.remote_chapter_id ||
-        prev.chapter_index === chapterIndex ||
-        prev.chapter_title === chapter.title);
-    const initialPage = sameChapter && chapterIndex === prev?.chapter_index ? prev.page_index || 0 : 0;
+      (prev.chapter_id
+        ? prev.chapter_id === chapter.remote_chapter_id
+        : prev.chapter_index === chapterIndex &&
+          (!prev.chapter_title || prev.chapter_title === chapter.title));
+    const initialPage = sameChapter ? prev.page_index || 0 : 0;
     closeCloudModal();
     void api
       .saveCloudProgress({
@@ -561,6 +566,20 @@ export function ShelfPage({
 
   const curBatchTotalIds =
     isProgressTab ? visibleProgressBooks.map(b => b.id) : visibleShelfItems.map(i => i.id);
+  const cloudResumeIndex = cloudModalProgress
+    ? (() => {
+        const matchedIndex = cloudModalProgress.chapter_id
+          ? cloudModalChapters.findIndex(ch => ch.remote_chapter_id === cloudModalProgress.chapter_id)
+          : -1;
+        return Math.max(
+          0,
+          Math.min(
+            Math.max(0, cloudModalChapters.length - 1),
+            matchedIndex >= 0 ? matchedIndex : cloudModalProgress.chapter_index || 0,
+          ),
+        );
+      })()
+    : 0;
 
   return (
     <section className="ef-anim-page w-full flex flex-col gap-4">
@@ -623,7 +642,7 @@ export function ShelfPage({
           placeholder="在当前书架中搜索书名或作者..."
           prefix="SHELF >"
         />
-        {cloudEnabled && (
+        {cloudEnabled && !isProgressTab && (
           <OptionGroup<'all' | 'local' | 'cloud' | 'updated'>
             size="md"
             value={sourceFilter}
@@ -1026,21 +1045,9 @@ export function ShelfPage({
                       <Button
                         size="sm"
                         variant="accent"
-                        onClick={() =>
-                          openCloudChapter(
-                            cloudModalItem,
-                            cloudModalChapters,
-                            Math.max(
-                              0,
-                              Math.min(
-                                cloudModalChapters.length - 1,
-                                cloudModalProgress.chapter_index || 0,
-                              ),
-                            ),
-                          )
-                        }
+                        onClick={() => openCloudChapter(cloudModalItem, cloudModalChapters, cloudResumeIndex)}
                       >
-                        继续上次阅读（第 {(cloudModalProgress.chapter_index || 0) + 1} 话）
+                        继续上次阅读（第 {cloudResumeIndex + 1} 话）
                       </Button>
                     )}
                   </div>
@@ -1049,8 +1056,11 @@ export function ShelfPage({
                   {cloudModalChapters.map((ch, idx) => {
                     const isLastRead =
                       Boolean(cloudModalProgress) &&
-                      (cloudModalProgress?.chapter_index === idx ||
-                        cloudModalProgress?.chapter_id === ch.remote_chapter_id);
+                      (cloudModalProgress?.chapter_id
+                        ? cloudModalProgress.chapter_id === ch.remote_chapter_id
+                        : cloudModalProgress?.chapter_index === idx &&
+                          (!cloudModalProgress?.chapter_title ||
+                            cloudModalProgress.chapter_title === ch.title));
                     return (
                       <button
                         key={`${ch.remote_chapter_id}-${idx}`}

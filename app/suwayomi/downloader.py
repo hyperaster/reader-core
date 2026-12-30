@@ -1,9 +1,10 @@
 """Suwayomi server and Temurin JRE 21 downloader."""
 from __future__ import annotations
-import fnmatch, hashlib, json, os, platform, re, shutil, subprocess, tarfile, time
+import fnmatch, hashlib, json, os, platform, re, shutil, stat, subprocess, tarfile, time, zipfile
 import urllib.request
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable
+from . import normalize_http_url
 _UA = "ReaderHub-Suwayomi/1.0"
 _RELEASE = "https://api.github.com/repos/Suwayomi/Suwayomi-Server/releases/latest"
 _CHUNK = 64 * 1024
@@ -38,6 +39,7 @@ def _apply_mirror(url: str, mirror: str) -> str:
 def _stream_download(url: str, dst: Path, proxy_url: str,
                      on_progress: Callable[[int, int], None] | None = None,
                      timeout: int = 300) -> str:
+    url = normalize_http_url(url, label="下载地址", allow_query=False, allow_private=False)
     dst.parent.mkdir(parents=True, exist_ok=True)
     proxy = (proxy_url or "").strip()
     if proxy.lower().startswith("socks"):
@@ -64,6 +66,7 @@ def _stream_download(url: str, dst: Path, proxy_url: str,
     return digest.hexdigest()
 
 def _fetch_bytes(url: str, proxy_url: str, timeout: int = 30) -> bytes:
+    url = normalize_http_url(url, label="下载地址", allow_query=False, allow_private=False)
     proxy = (proxy_url or "").strip()
     if proxy.lower().startswith("socks"):
         return subprocess.run(["curl", "-fsSL", "--proxy", proxy, url],
@@ -81,6 +84,20 @@ def _remove_path(path: Path) -> None:
 def _safe_extract(archive: Path, dest: Path) -> None:
     dest.mkdir(parents=True, exist_ok=True)
     root = dest.resolve()
+    if zipfile.is_zipfile(archive):
+        with zipfile.ZipFile(archive) as zf:
+            members = zf.infolist()
+            for m in members:
+                if "\\" in m.filename or "\x00" in m.filename:
+                    raise RuntimeError(f"Unsafe path in ZIP archive: {m.filename}")
+                name = PurePosixPath(m.filename)
+                target = (root / m.filename).resolve()
+                if name.is_absolute() or ".." in name.parts or not target.is_relative_to(root):
+                    raise RuntimeError(f"Unsafe path in ZIP archive: {m.filename}")
+                if stat.S_ISLNK((m.external_attr >> 16) & 0xFFFF):
+                    raise RuntimeError(f"Unsafe link in ZIP archive: {m.filename}")
+            zf.extractall(dest, members=members)
+        return
     with tarfile.open(archive, "r:*") as tar:
         members = tar.getmembers()
         for m in members:
@@ -158,18 +175,22 @@ def download_suwayomi_jar(bin_dir: Path, proxy_url: str = "", github_mirror: str
         raise RuntimeError(f"Missing download URL for release asset: {name}")
     tmp = bin_dir / ".tmp_suwayomi.jar"
     try:
-        asset_url = _apply_mirror(url, github_mirror)
+        source_url = normalize_http_url(url, label="Suwayomi 资产地址", allow_query=False, allow_private=False)
+        asset_url = _apply_mirror(source_url, github_mirror)
+        asset_url = normalize_http_url(asset_url, label="Suwayomi 下载地址", allow_query=False, allow_private=False)
         sha = _stream_download(asset_url, tmp, proxy_url, on_progress)
         sums = next((a for a in assets if a.get("name") == "Checksums.sha256"), None)
-        if sums:
-            try:
-                surl = _apply_mirror(str(sums.get("browser_download_url") or ""), github_mirror)
-                expected = _checksum_for(
-                    _fetch_bytes(surl, proxy_url).decode("utf-8", "replace"), name) if surl else None
-            except Exception:
-                expected = None
-            if expected and expected.lower() != sha.lower():
-                raise ValueError(f"SHA-256 mismatch for {name}")
+        checksum_url = str((sums or {}).get("browser_download_url") or "")
+        if not checksum_url:
+            raise RuntimeError(f"Checksums.sha256 asset missing for {name}")
+        checksum_url = normalize_http_url(checksum_url, label="校验和地址", allow_query=False, allow_private=False)
+        checksum_url = _apply_mirror(checksum_url, github_mirror)
+        checksum_url = normalize_http_url(checksum_url, label="校验和下载地址", allow_query=False, allow_private=False)
+        expected = _checksum_for(_fetch_bytes(checksum_url, proxy_url).decode("utf-8", "replace"), name)
+        if not expected:
+            raise RuntimeError(f"SHA-256 checksum missing for {name}")
+        if expected.lower() != sha.lower():
+            raise ValueError(f"SHA-256 mismatch for {name}")
         os.replace(tmp, bin_dir / "suwayomi-server.jar")
     finally:
         tmp.unlink(missing_ok=True)

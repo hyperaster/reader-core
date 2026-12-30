@@ -63,8 +63,10 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
     const trimmed = newName.trim();
     if (!trimmed || !book || busy) return;
     setBusy(true);
+    let createdShelf: ShelfGroup | null = null;
     try {
       const res = await api.createShelf(trimmed);
+      createdShelf = res.shelf;
       await api.addShelfItem({ item_type: 'local', book_id: book.id, shelf_id: res.shelf.id });
       setNewName('');
       toast(`已创建并加入「${trimmed}」`);
@@ -72,6 +74,14 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
       onChanged();
     } catch (err) {
       toast(err instanceof Error ? err.message : String(err));
+      if (createdShelf) {
+        setNewName('');
+        setShelves(prev =>
+          prev.some(shelf => shelf.id === createdShelf!.id) ? prev : [...prev, createdShelf!],
+        );
+        await refresh();
+        onChanged();
+      }
     } finally {
       setBusy(false);
     }
@@ -102,7 +112,7 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
                 type="button"
                 disabled={busy}
                 onClick={() => void toggleShelf(shelf)}
-                className={`ef-pressable flex items-center justify-between gap-2.5 px-3 py-2.5 border text-left cursor-pointer disabled:opacity-60 ${
+                className={`ef-pressable flex items-center justify-between gap-2.5 px-3 py-2.5 min-h-[42px] sm:min-h-0 border text-left cursor-pointer disabled:opacity-60 ${
                   checked
                     ? 'ef-active-accent border-[var(--accent-ui)] bg-[var(--accent-dim)] text-[var(--text)]'
                     : 'border-[var(--border)] bg-[var(--surface-2)] text-[var(--text)] hover:border-[var(--border-strong)]'
@@ -125,9 +135,9 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
           placeholder="快速新建书架名称..."
           maxLength={40}
           required
-          className="flex-1 min-w-0 h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
+          className="flex-1 min-w-0 h-[36px] min-h-[42px] sm:min-h-0 px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
         />
-        <Button type="submit" variant="accent" size="md" disabled={busy}>
+        <Button type="submit" variant="accent" size="md" disabled={busy} className="min-h-[42px] sm:min-h-0">
           + 创建并加入
         </Button>
       </form>

@@ -18,6 +18,14 @@ function multiValues(pref: SuwayomiSourcePref): string[] {
   return text.split(/[,\n]/).map(s => s.trim()).filter(Boolean);
 }
 
+function prefBoolean(pref: SuwayomiSourcePref): boolean {
+  const raw = pref.value ?? pref.default;
+  if (typeof raw === 'boolean') return raw;
+  if (typeof raw === 'number') return raw !== 0;
+  const text = String(raw ?? '').trim().toLowerCase();
+  return text === 'true' || text === '1' || text === 'yes' || text === 'on';
+}
+
 export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePrefsModalProps) {
   const { toast } = useToast();
   const [prefs, setPrefs] = useState<SuwayomiSourcePref[]>([]);
@@ -52,7 +60,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
 
   const savePref = useCallback(
     async (position: number, change: Record<string, unknown>) => {
-      if (!source) return;
+      if (!source || savingPos !== null) return;
       setSavingPos(position);
       try {
         const res = await api.suwayomiUpdateSourcePref(source.id, position, change);
@@ -69,7 +77,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
         setSavingPos(null);
       }
     },
-    [source, toast],
+    [savingPos, source, toast],
   );
 
   return (
@@ -89,7 +97,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
           {prefs.map(pref => {
             const type = pref.type || '';
             const title = pref.title || pref.key || '配置项';
-            const saving = savingPos === pref.position;
+            const saving = savingPos !== null;
             if (type.includes('CheckBox') || type.includes('Switch')) {
               const changeKey = type.includes('CheckBox') ? 'checkBoxState' : 'switchState';
               return (
@@ -99,7 +107,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
                   desc={pref.summary}
                   control={
                     <Switch
-                      checked={Boolean(pref.value ?? pref.default)}
+                      checked={prefBoolean(pref)}
                       disabled={saving}
                       onCheckedChange={v => void savePref(pref.position, { [changeKey]: v })}
                     />

@@ -28,7 +28,6 @@ from . import suwayomi_routes
 _ARCHIVE_FMT_SET = ("zip", "cbz", "rar", "cbr", "7z", "cb7")
 _scan_notify_lock = threading.Lock()
 _scan_notify_watched: set[int] = set()
-_shelf_check_lock = threading.Lock()
 _USER_PREF_KEYS = (
     "browse_layout",
     "card_density",
@@ -457,7 +456,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 user = auth.create_first_admin(str(data.get("username") or ""), str(data.get("password") or ""))
             except RuntimeError as exc:
                 if str(exc) == "ALREADY_INITIALIZED":
-                    return err_resp("系统已初始化管理员，请直接登录", 409)
+                    return err_resp("系统已初始化管理员，请直接登录", 403)
                 raise
             tok = auth.issue_token(user)
             return json_resp(
@@ -1595,38 +1594,8 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             return json_resp({"ok": True})
 
         if method == "POST" and path == "/api/shelves/check-updates":
-            if not _shelf_check_lock.acquire(blocking=False):
-                return json_resp(
-                    {"ok": True, "running": True, "message": "正在后台检查更新"}
-                )
-
-            def _run_shelf_check() -> None:
-                try:
-                    scheduler.check_cloud_shelf_updates(user_id=uid)
-                except Exception:
-                    pass
-                finally:
-                    _shelf_check_lock.release()
-                    close_conn = getattr(db, "close_thread_conn", None)
-                    if callable(close_conn):
-                        try:
-                            close_conn()
-                        except Exception:
-                            pass
-
-            try:
-                thread = threading.Thread(
-                    target=_run_shelf_check,
-                    daemon=True,
-                    name="rdhub-shelf-check",
-                )
-                thread.start()
-            except Exception:
-                _shelf_check_lock.release()
-                raise
-            return json_resp(
-                {"ok": True, "running": True, "message": "正在后台检查更新"}
-            )
+            result = scheduler.check_cloud_shelf_updates(user_id=uid)
+            return json_resp({"ok": True, **result})
 
         # 8. Settings (read — merges per-user display/reader prefs!)
         if method == "GET" and path == "/api/settings":
@@ -1727,6 +1696,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                         book_id,
                     ),
                 )
+                db.sync_book_fts(wconn, book_id)
             updated = db.get_conn().execute("SELECT * FROM books WHERE id = ?", (book_id,)).fetchone()
             return json_resp({"ok": True, "book": _format_book_row(updated)})
 

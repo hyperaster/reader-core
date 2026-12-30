@@ -5,6 +5,7 @@ from collections import deque; from pathlib import Path; from typing import Any
 from urllib.parse import unquote, urlparse
 from .. import config, db
 from . import downloader
+from . import normalize_http_url
 _lock = threading.RLock()
 _logs: deque[str] = deque(maxlen=80); _proc: subprocess.Popen[str] | None = None
 _downloading, _download_thread = False, None
@@ -30,7 +31,8 @@ def _write_server_conf(settings: dict[str, Any]) -> list[str]:
     if settings.get("proxy_enabled") and proxy_url:
         p = urlparse(proxy_url); scheme, host = p.scheme.lower(), p.hostname or ""
         if scheme.startswith("socks") and host:
-            m.update({"server.socksProxyEnabled": "true", "server.socksProxyVersion": "5",
+            version = "4" if scheme in ("socks4", "socks4a") else "5"
+            m.update({"server.socksProxyEnabled": "true", "server.socksProxyVersion": version,
                 "server.socksProxyHost": _q(host), "server.socksProxyPort": _q(p.port or 1080)})
             if p.username is not None: m["server.socksProxyUsername"] = _q(unquote(p.username))
             if p.password is not None: m["server.socksProxyPassword"] = _q(unquote(p.password))
@@ -86,6 +88,10 @@ def get_active_endpoint() -> tuple[str, dict[str, str]]:
     if s.get("suwayomi_auto_download", True): return f"http://127.0.0.1:{_port(s)}", {}
     url = str(s.get("suwayomi_external_url") or "").strip().rstrip("/")
     if not url: raise RuntimeError("未配置外部 Suwayomi 服务地址")
+    try:
+        url = normalize_http_url(url, label="外部 Suwayomi 地址", allow_query=False).rstrip("/")
+    except ValueError as exc:
+        raise RuntimeError(str(exc)) from exc
     user, password = str(s.get("suwayomi_auth_user") or ""), str(s.get("suwayomi_auth_pass") or "")
     auth = base64.b64encode(f"{user}:{password}".encode()).decode()
     return url, {"Authorization": f"Basic {auth}"} if user or password else {}
@@ -198,10 +204,13 @@ def trigger_download(auto_start: bool = True) -> dict[str, Any]:
             name="suwayomi-download"); _download_thread.start()
     return get_status()
 def uninstall_kernel(purge_data: bool = False) -> dict[str, Any]:
-    stop_managed()
-    for path in (_bin_dir(), _jre_dir()): shutil.rmtree(path, ignore_errors=True)
-    if purge_data: shutil.rmtree(_data_dir(), ignore_errors=True)
-    with _lock: _info.update(state="stopped", stage="", error="", runtime=None)
+    with _lock:
+        if _downloading:
+            raise RuntimeError("Suwayomi 内核正在下载，无法卸载")
+        stop_managed()
+        for path in (_bin_dir(), _jre_dir()): shutil.rmtree(path, ignore_errors=True)
+        if purge_data: shutil.rmtree(_data_dir(), ignore_errors=True)
+        _info.update(state="stopped", stage="", error="", runtime=None)
     return get_status()
 def reconcile_with_settings(settings: dict[str, Any] | None = None) -> dict[str, Any]:
     s = db.get_settings() if settings is None else settings

@@ -402,7 +402,12 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
     throw new Error(`服务器返回非 JSON 响应 (HTTP ${resp.status})`);
   }
   if (!resp.ok) {
-    const msg = typeof data.error === 'string' ? data.error : `请求失败 (HTTP ${resp.status})`;
+    const msg =
+      typeof data.error === 'string'
+        ? data.error
+        : typeof data.message === 'string'
+          ? data.message
+          : `请求失败 (HTTP ${resp.status})`;
     const err = new Error(msg) as Error & { status?: number; payload?: Record<string, unknown> };
     err.status = resp.status;
     err.payload = data;
@@ -711,6 +716,8 @@ export const api = {
       body: file,
       headers: { 'Content-Type': file.type || 'application/octet-stream' },
     }),
+  resetBookCover: (bookId: number) =>
+    req<{ ok: boolean }>(`/api/admin/books/${bookId}/cover`, { method: 'DELETE' }),
 
   // Settings & Admin
   getSettings: () =>
@@ -724,7 +731,10 @@ export const api = {
       is_admin: boolean;
     }>('/api/settings'),
   saveSettings: (patch: Partial<AppSettings>) =>
-    req<{ ok: boolean; settings: AppSettings }>('/api/admin/settings', { method: 'PUT', body: JSON.stringify(patch) }),
+    req<{ ok: boolean; settings: AppSettings; suwayomi?: SuwayomiKernelStatus }>(
+      '/api/admin/settings',
+      { method: 'PUT', body: JSON.stringify(patch) },
+    ),
   testNtfy: (override: Partial<AppSettings>) =>
     req<{ ok: boolean; message: string }>('/api/admin/ntfy/test', { method: 'POST', body: JSON.stringify(override) }),
   clearCache: (thumbs = true, extracted = true) =>

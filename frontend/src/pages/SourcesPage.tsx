@@ -66,6 +66,18 @@ function CloudDetailCover({ src, alt }: { src: string; alt: string }) {
     </div>
   );
 }
+function progressMatchesChapter(
+  progress: CloudProgressItem | null,
+  chapter: CloudChapterItem,
+  chapterIndex: number,
+): boolean {
+  if (!progress) return false;
+  if (progress.chapter_id) return progress.chapter_id === chapter.remote_chapter_id;
+  return (
+    progress.chapter_index === chapterIndex &&
+    (!progress.chapter_title || progress.chapter_title === chapter.title)
+  );
+}
 export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onNavigateSettings }: SourcesPageProps) {
   const { toast } = useToast();
   const [sources, setSources] = useState<SourceItem[]>([]);
@@ -172,8 +184,7 @@ export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onN
     const chapter = chapters[chapterIndex];
     if (!chapter) return;
     const prev = cloudProgress;
-    const sameChapter = Boolean(prev) && (prev?.chapter_index === chapterIndex || prev?.chapter_id === chapter.remote_chapter_id || prev?.chapter_title === chapter.title);
-    const initialPage = sameChapter && chapterIndex === prev?.chapter_index ? prev.page_index || 0 : 0;
+    const initialPage = progressMatchesChapter(prev, chapter, chapterIndex) ? prev?.page_index || 0 : 0;
     const coverUrl = item.proxied_cover_url || item.cover_url || '';
     void api.saveCloudProgress({
       source_id: item.source_id, remote_id: item.remote_id, title: item.title, cover_url: coverUrl,
@@ -426,7 +437,7 @@ export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onN
               </div>
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[min(300px,45dvh)] overflow-y-auto overscroll-contain">
                 {displayChapters.map(({ ch, idx }) => {
-                  const isLastRead = Boolean(cloudProgress) && (cloudProgress?.chapter_index === idx || cloudProgress?.chapter_id === ch.remote_chapter_id);
+                  const isLastRead = progressMatchesChapter(cloudProgress, ch, idx);
                   return <button key={`${ch.remote_chapter_id}-${idx}`} type="button" onClick={() => { if (cloudDetail) openCloudReader(cloudDetail, cloudChapters, idx); }}
                     className={`ef-pressable flex items-center justify-between gap-2 px-3 py-2 border hover:border-[var(--accent-ui)] text-left text-[12.5px] font-bold text-[var(--text)] truncate cursor-pointer ${isLastRead ? 'bg-[var(--accent-ui)]/15 border-[var(--accent-ui)]' : 'bg-[var(--surface)] border-[var(--border)]'}`}>
                     <span className="truncate"><span className="ef-mono text-[11px] text-[var(--text-3)] mr-2">{String(idx + 1).padStart(2, '0')}</span>{ch.title}</span>

@@ -38,6 +38,13 @@ def _int(value: Any, default: int = 1) -> int:
         return default
 
 
+def _decode_apk_base64(value: str) -> bytes:
+    try:
+        return base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"apk_base64 解码失败: {exc}") from exc
+
+
 def _clear_cloud_shelf_unread(uid: int, source_id: str, remote_id: str = "") -> None:
     """Best-effort clear unread badges when the user opens cloud chapters/pages."""
     rid = str(remote_id or "").strip()
@@ -164,9 +171,9 @@ def _handle_admin_routes(
                 if not apk_base64:
                     return err_resp("apk_base64 不能为空", 400)
                 try:
-                    raw_bytes = base64.b64decode(apk_base64, validate=False)
-                except (binascii.Error, ValueError) as exc:
-                    return err_resp(f"apk_base64 解码失败: {exc}", 400)
+                    raw_bytes = _decode_apk_base64(apk_base64)
+                except ValueError as exc:
+                    return err_resp(str(exc), 400)
             else:
                 raw_bytes = body
                 if not raw_bytes and "json" in ctype:
@@ -176,9 +183,9 @@ def _handle_admin_routes(
                     if not apk_base64:
                         return err_resp("上传内容不能为空", 400)
                     try:
-                        raw_bytes = base64.b64decode(apk_base64, validate=False)
-                    except (binascii.Error, ValueError) as exc:
-                        return err_resp(f"apk_base64 解码失败: {exc}", 400)
+                        raw_bytes = _decode_apk_base64(apk_base64)
+                    except ValueError as exc:
+                        return err_resp(str(exc), 400)
                 if not raw_bytes:
                     return err_resp("上传内容不能为空", 400)
             filename = filename or "extension.apk"
@@ -194,10 +201,19 @@ def _handle_admin_routes(
                 )
             if method == "PUT":
                 data = _parse_json(body)
-                position = _int(data.get("position"), 1)
+                if "position" not in data or isinstance(data.get("position"), bool):
+                    return err_resp("position 必须是非负整数", 400)
+                raw_position = data.get("position")
+                if isinstance(raw_position, float) and not raw_position.is_integer():
+                    return err_resp("position 必须是非负整数", 400)
+                position = _int(data.get("position"), -1)
+                if position < 0:
+                    return err_resp("position 必须是非负整数", 400)
                 change = data.get("change")
                 if not isinstance(change, dict):
-                    change = {}
+                    return err_resp("change 必须是对象", 400)
+                if "position" in change:
+                    return err_resp("change 不能包含 position", 400)
                 return json_resp(
                     {
                         "ok": True,
@@ -306,6 +322,8 @@ def _handle_browsing_routes(
             return json_resp({"ok": True, "pages": pages})
     except suwayomi_client.SuwayomiError as exc:
         return err_resp(str(exc), exc.status_code)
+    except ValueError as exc:
+        return err_resp(str(exc), 400)
     except Exception as exc:
         return err_resp(str(exc), 502)
     return None

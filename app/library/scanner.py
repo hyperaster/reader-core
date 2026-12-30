@@ -100,6 +100,8 @@ _MANGA_PACK_RE = re.compile(r"^([^-]+)-(FANBOX|MISC|PIXIV)-IMG$", re.I)
 _FICTION_SERIES_RE = re.compile(r"^(G|R-15|R-18|R)-(C|J|E)-(.+)$")
 # Flat ebook naming: Subcategory-Author-Title or Subcategory-Author-2026-Title
 _FLAT_BOOK_RE = re.compile(r"^([^-]+)-([^-]+)-(?:(\d{4})-)?(.+)$")
+# Trailing volume number, with or without a separator: "Novel 2", "Novel2", "Novel-2".
+_EBOOK_VOLUME_STEM_RE = re.compile(r"^(.*?[^\d\s._-])[\s._-]*(\d+(?:\.\d+)?)$")
 # Category folder naming: ACADEMIC-政经文史 -> 政经文史 -> 政经
 _CAT_PREFIX_RE = re.compile(r"^[A-Z0-9_]+-(.+)$")
 # Sidecar poster naming: <stem>-POSTER.jpg
@@ -281,6 +283,28 @@ def parse_ebook_name(stem: str, category: str = "", is_series: bool = False) -> 
 
     out["lang"] = ebook_engine.detect_script_language(stem)
     return out
+
+
+def _ebook_files_are_numbered_series(files: list[Path]) -> bool:
+    """Return True when all files share one stem and include a numbered sibling."""
+    if len(files) < 2:
+        return False
+    stems: dict[str, tuple[bool, bool]] = {}
+    for file_path in files:
+        stem = file_path.stem.strip()
+        match = _EBOOK_VOLUME_STEM_RE.match(stem)
+        if match:
+            base = match.group(1).strip().casefold()
+            numbered = True
+        else:
+            base = stem.casefold()
+            numbered = False
+        has_numbered, has_unnumbered = stems.get(base, (False, False))
+        stems[base] = (has_numbered or numbered, has_unnumbered or not numbered)
+    if len(stems) != 1:
+        return False
+    has_numbered, has_unnumbered = next(iter(stems.values()))
+    return has_numbered and has_unnumbered
 
 
 def _find_sidecar_poster_path(file_path: Path) -> str:
@@ -1647,16 +1671,30 @@ def _walk_library(
             effective_chapter_dirs, _aux_dirs = _effective_chapter_subdirs(child_dirs)
 
             if child_ebooks and not child_dirs:
+                same_ebook_format = (
+                    2 <= len(child_ebooks) <= 60
+                    and not child_archives
+                    and all(
+                        f.suffix.lower() == child_ebooks[0].suffix.lower()
+                        for f in child_ebooks
+                    )
+                )
                 is_series_folder = (
-                    (structure == "category_inner" or depth >= 1)
-                    and (
-                        bool(_FICTION_SERIES_RE.match(entry.name))
-                        or (
-                            len(child_ebooks) >= 2
-                            and not child_archives
-                            and len(child_ebooks) <= 60
-                            and all(f.suffix.lower() == child_ebooks[0].suffix.lower() for f in child_ebooks)
-                            and structure == "category_inner"
+                    (same_ebook_format and _ebook_files_are_numbered_series(child_ebooks))
+                    or (
+                        (structure == "category_inner" or depth >= 1)
+                        and (
+                            bool(_FICTION_SERIES_RE.match(entry.name))
+                            or (
+                                len(child_ebooks) >= 2
+                                and not child_archives
+                                and len(child_ebooks) <= 60
+                                and all(
+                                    f.suffix.lower() == child_ebooks[0].suffix.lower()
+                                    for f in child_ebooks
+                                )
+                                and structure == "category_inner"
+                            )
                         )
                     )
                 )

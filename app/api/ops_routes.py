@@ -496,4 +496,27 @@ def handle_ops_routes(
             )
         return json_resp({"ok": True})
 
+    if cover_match and method == "DELETE":
+        book_id = int(cover_match.group(1))
+        row = db.get_conn().execute(
+            "SELECT id, cover_hash, updated_at FROM books WHERE id = ?", (book_id,)
+        ).fetchone()
+        if not row:
+            return err_resp("图书不存在", 404)
+        dst = config.DATA_DIR / "custom_covers" / f"book_{book_id}.webp"
+        try:
+            dst.unlink(missing_ok=True)
+            old_key = str(row["cover_hash"] or "")
+            if old_key:
+                thumb_cache.thumb_path_for(old_key).unlink(missing_ok=True)
+        except OSError as exc:
+            return err_resp(f"无法删除自定义封面: {exc}", 500)
+        now = max(int(time.time()), int(row["updated_at"] or 0) + 1)
+        with db.write_tx() as conn:
+            conn.execute(
+                "UPDATE books SET cover_path = '', cover_hash = '', updated_at = ? WHERE id = ?",
+                (now, book_id),
+            )
+        return json_resp({"ok": True})
+
     return None

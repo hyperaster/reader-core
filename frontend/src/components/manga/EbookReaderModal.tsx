@@ -180,6 +180,8 @@ export function EbookReaderModal({
   const [htmlContent, setHtmlContent] = useState('');
   const [loadedChapterKey, setLoadedChapterKey] = useState('');
   const [loading, setLoading] = useState(false);
+  const [chapterError, setChapterError] = useState<{ key: string; message: string } | null>(null);
+  const [chapterReloadNonce, setChapterReloadNonce] = useState(0);
 
   // Chrome & Mutually Exclusive Drawers / Settings Popover
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -221,6 +223,8 @@ export function EbookReaderModal({
   const [searchPulse, setSearchPulse] = useState(0);
   const searchPulseRef = useRef(0);
   searchPulseRef.current = searchPulse;
+  const searchSeqRef = useRef(0);
+  const searchAbortRef = useRef<AbortController | null>(null);
 
   const scrollerRef = useRef<HTMLDivElement>(null);
   const paginatedStageRef = useRef<HTMLDivElement>(null);
@@ -281,9 +285,20 @@ export function EbookReaderModal({
   loadedChapterKeyRef.current = loadedChapterKey;
 
   useEffect(() => {
+    searchAbortRef.current?.abort();
+    searchAbortRef.current = null;
+    searchSeqRef.current += 1;
+    setSearching(false);
     setSearchHits([]);
     setSearchedQ('');
-  }, [activeVolId]);
+  }, [active, activeVolId]);
+
+  useEffect(() => {
+    return () => {
+      searchAbortRef.current?.abort();
+      searchSeqRef.current += 1;
+    };
+  }, []);
 
   const colGap = isDouble ? 48 : 36;
   const colWidth = isDouble ? Math.max(240, Math.floor((vpSize.w - colGap) / 2)) : Math.max(240, vpSize.w);
@@ -404,6 +419,7 @@ export function EbookReaderModal({
     setCurrentVisiblePidx(-1);
     setScrollPct(session.initialScrollPct || 0);
     setLoadedChapterKey('');
+    setChapterError(null);
     lastChapterKeyRef.current = '';
     lastAnchorRef.current = { pidx: -1, scrollPct: session.initialScrollPct || 0 };
 
@@ -476,11 +492,11 @@ export function EbookReaderModal({
   // Load TOC
   useEffect(() => {
     if (!active || !session?.bookId) return;
-    let cancelled = false;
+    const controller = new AbortController();
     api
-      .ebookToc(session.bookId, activeVolId || undefined)
+      .ebookToc(session.bookId, activeVolId || undefined, controller.signal)
       .then(res => {
-        if (cancelled) return;
+        if (controller.signal.aborted) return;
         const nextToc = res.toc || [];
         setToc(nextToc);
         setVolumeTitle(res.title || session.title);
@@ -492,10 +508,11 @@ export function EbookReaderModal({
         }
       })
       .catch(e => {
-        if (!cancelled) toast(e instanceof Error ? e.message : String(e));
+        if (controller.signal.aborted) return;
+        toast(e instanceof Error ? e.message : String(e));
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [active, session?.bookId, session?.title, activeVolId, toast, userId]);
 
@@ -531,13 +548,14 @@ export function EbookReaderModal({
   // Load chapter HTML
   useEffect(() => {
     if (!active || !session?.bookId) return;
-    let cancelled = false;
+    const controller = new AbortController();
     const key = `${session.bookId}:${activeVolId || 0}:${chapterIdx}`;
     const cached = chapterCacheRef.current.get(key);
     if (cached) {
       setChapterTitle(cached.title);
       setHtmlContent(cached.html);
       setLoadedChapterKey(key);
+      setChapterError(null);
       setLoading(false);
       setSubPage(0);
       setSubTotalPages(1);
@@ -547,6 +565,9 @@ export function EbookReaderModal({
       return;
     }
     setLoading(true);
+    setChapterTitle('');
+    setHtmlContent('');
+    setChapterError(null);
     setLoadedChapterKey('');
     setSubPage(0);
     setSubTotalPages(1);
@@ -554,23 +575,30 @@ export function EbookReaderModal({
     setDragX(0);
     setCurrentVisiblePidx(-1);
     api
-      .ebookChapter(session.bookId, chapterIdx, activeVolId || undefined)
+      .ebookChapter(session.bookId, chapterIdx, activeVolId || undefined, controller.signal)
       .then(res => {
-        if (cancelled) return;
-        setChapterTitle(res.title || `章节 ${chapterIdx + 1}`);
-        setHtmlContent(res.html || '');
+        if (controller.signal.aborted) return;
+        const title = res.title || `章节 ${chapterIdx + 1}`;
+        const html = res.html || '';
+        cacheChapter(key, { title, html });
+        setChapterTitle(title);
+        setHtmlContent(html);
+        setChapterError(null);
         setLoadedChapterKey(key);
       })
       .catch(e => {
-        if (!cancelled) toast(e instanceof Error ? e.message : String(e));
+        if (controller.signal.aborted) return;
+        const message = e instanceof Error ? e.message : String(e);
+        setChapterError({ key, message });
+        toast(message);
       })
       .finally(() => {
-        if (!cancelled) setLoading(false);
+        if (!controller.signal.aborted) setLoading(false);
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
-  }, [active, session?.bookId, chapterIdx, activeVolId, toast]);
+  }, [active, session?.bookId, chapterIdx, activeVolId, chapterReloadNonce, cacheChapter, toast]);
 
   // Silent prefetch of the next chapter after the current one finishes loading
   useEffect(() => {
@@ -653,7 +681,10 @@ export function EbookReaderModal({
       viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollerRef.current;
     if (!root) return null;
     if (jump.anchorId) {
-      const safeId = jump.anchorId.replace(/"/g, '\\"');
+      const safeId =
+        typeof CSS !== 'undefined' && typeof CSS.escape === 'function'
+          ? CSS.escape(jump.anchorId)
+          : jump.anchorId.replace(/["\\]/g, '\\$&');
       const byId =
         root.querySelector<HTMLElement>(`[id="${safeId}"]`) ||
         root.querySelector<HTMLElement>(`[name="${safeId}"]`);
@@ -698,7 +729,6 @@ export function EbookReaderModal({
         mark.className = 'ef-ebook-search-hit';
         mark.style.background = 'rgba(243,199,4,0.4)';
         mark.style.color = 'inherit';
-        mark.style.borderRadius = '2px';
         mark.style.padding = '0 1px';
         try {
           range.surroundContents(mark);
@@ -1493,23 +1523,36 @@ export function EbookReaderModal({
   const runSearch = async (e?: React.FormEvent) => {
     e?.preventDefault();
     if (!session?.bookId || !searchQ.trim()) {
+      searchAbortRef.current?.abort();
+      searchAbortRef.current = null;
+      searchSeqRef.current += 1;
+      setSearching(false);
       setSearchHits([]);
       setSearchedQ('');
       return;
     }
     const query = searchQ.trim();
+    searchAbortRef.current?.abort();
+    const controller = new AbortController();
+    searchAbortRef.current = controller;
+    const seq = ++searchSeqRef.current;
     setSearching(true);
     try {
-      const res = await api.ebookSearch(session.bookId, query, activeVolId || undefined);
+      const res = await api.ebookSearch(session.bookId, query, activeVolId || undefined, controller.signal);
+      if (controller.signal.aborted || seq !== searchSeqRef.current) return;
       const hits = res.hits || [];
       setSearchHits(hits);
       setSearchedQ(query);
       if (hits.length === 0) toast('未检索到匹配正文');
     } catch (err) {
+      if (controller.signal.aborted || seq !== searchSeqRef.current) return;
       setSearchedQ(query);
       toast(err instanceof Error ? err.message : String(err));
     } finally {
-      setSearching(false);
+      if (seq === searchSeqRef.current) {
+        setSearching(false);
+        if (searchAbortRef.current === controller) searchAbortRef.current = null;
+      }
     }
   };
 
@@ -1713,7 +1756,41 @@ export function EbookReaderModal({
   if (!active || !session) return null;
 
   const pal = THEME_STYLE[paperTheme];
+  const chapterErrorForCurrent =
+    chapterError?.key === currentChapterKey ? chapterError.message : '';
   const isPaginatedMulti = viewMode === 'paginated' && !verticalMode && subTotalPages > 1;
+  const canGoPrev =
+    (isPaginatedMulti && subPage > 0) ||
+    chapterIdx > 0 ||
+    (hasVolumes && activeVolIndex > 0);
+  const canGoNext =
+    (isPaginatedMulti && subPage + 1 < subTotalPages) ||
+    chapterIdx + 1 < toc.length ||
+    hasNextVolume;
+  const prevLabel =
+    isPaginatedMulti && subPage > 0
+      ? '← 上一页'
+      : chapterIdx > 0
+        ? '← 上一章'
+        : hasVolumes && activeVolIndex > 0
+          ? '← 上一卷'
+          : isPaginatedMulti
+            ? '← 上一页'
+            : hasVolumes
+              ? '← 上一卷'
+              : '← 上一章';
+  const nextLabel =
+    isPaginatedMulti && subPage + 1 < subTotalPages
+      ? '下一页 →'
+      : chapterIdx + 1 < toc.length
+        ? '下一章 →'
+        : hasNextVolume
+          ? '下一卷 →'
+          : isPaginatedMulti
+            ? '下一页 →'
+            : hasVolumes
+              ? '下一卷 →'
+              : '下一章 →';
   const displayVal = scrubVal !== null ? scrubVal : isPaginatedMulti ? subPage : chapterIdx;
   const progTotal = isPaginatedMulti ? Math.max(1, subTotalPages) : Math.max(1, toc.length);
   const progPct =
@@ -1823,8 +1900,24 @@ export function EbookReaderModal({
       )}
 
       {/* Main Content Stage */}
-      {loading ? (
+      {loading || (!chapterErrorForCurrent && loadedChapterKey !== currentChapterKey) ? (
         <div className="flex-1 grid place-items-center ef-mono text-[12px] opacity-70">正在加载章节...</div>
+      ) : chapterErrorForCurrent ? (
+        <div className="flex-1 flex flex-col items-center justify-center gap-3 px-6 text-center">
+          <div className="ef-mono text-[12px] opacity-80">章节加载失败</div>
+          <div className="max-w-[520px] text-[12px] opacity-65 break-words">{chapterErrorForCurrent}</div>
+          <Button
+            size="sm"
+            variant="outline"
+            onClick={() => {
+              setChapterError(null);
+              setLoading(true);
+              setChapterReloadNonce(n => n + 1);
+            }}
+          >
+            重试
+          </Button>
+        </div>
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
           ref={paginatedStageRef}
@@ -2001,11 +2094,11 @@ export function EbookReaderModal({
               · {FONT_META[fontFamily].label} · {fontSize}PX
             </span>
             <div className="flex items-center gap-1.5 shrink-0">
-              <Button size="sm" variant="outline" onClick={goPrev}>
-                {isPaginatedMulti ? '← 上一页' : '← 上一章'}
+              <Button size="sm" variant="outline" disabled={!canGoPrev} onClick={goPrev}>
+                {prevLabel}
               </Button>
-              <Button size="sm" variant="outline" onClick={goNext}>
-                {isPaginatedMulti ? '下一页 →' : '下一章 →'}
+              <Button size="sm" variant="outline" disabled={!canGoNext} onClick={goNext}>
+                {nextLabel}
               </Button>
             </div>
           </div>

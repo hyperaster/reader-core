@@ -218,6 +218,12 @@
   margin: 0 14px;
 }
 
+.ef-ebook-vertical .ef-ebook-article svg {
+  max-height: 100%;
+  max-width: 72vw;
+  margin: 0 14px;
+}
+
 /* Fullscreen Book Detail Page (modeled after VOICE HUB WorkDetailPage) */
 .mg-detail-fixed-head {
   flex-shrink: 0;

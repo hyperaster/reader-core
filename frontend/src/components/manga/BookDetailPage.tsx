@@ -28,6 +28,8 @@ const READ_STATUS_OPTIONS = [
   { value: 'completed', label: '已读完' },
 ];
 
+const MAX_COVER_BYTES = 10 * 1024 * 1024;
+
 export function BookDetailPage({
   bookId,
   isAdmin,
@@ -67,8 +69,11 @@ export function BookDetailPage({
   const [editRating, setEditRating] = useState<'all' | 'r15' | 'r18'>('all');
   const [editDesc, setEditDesc] = useState('');
   const [saving, setSaving] = useState(false);
+  const [coverUploading, setCoverUploading] = useState(false);
+  const [coverActionError, setCoverActionError] = useState('');
 
   const scrollRef = useRef<HTMLDivElement>(null);
+  const coverInputRef = useRef<HTMLInputElement>(null);
   const compactRef = useRef(false);
   const compactLockRef = useRef(0);
   const compactRafRef = useRef(0);
@@ -202,6 +207,8 @@ export function BookDetailPage({
       setTocQuery('');
       setTocOrder('asc');
       setCompactState(false);
+      setCoverActionError('');
+      setCoverUploading(false);
       lastScrollTopRef.current = 0;
       if (scrollRef.current) scrollRef.current.scrollTop = 0;
       void load(bookId);
@@ -459,6 +466,73 @@ export function BookDetailPage({
       toast(err instanceof Error ? err.message : String(err));
     } finally {
       setSaving(false);
+    }
+  };
+
+  const refreshBookCover = async (current: BookItem) => {
+    const res = await api.bookDetail(current.id);
+    setBook(prev => {
+      if (!prev || prev.id !== res.book.id) return prev;
+      return {
+        ...prev,
+        cover_url: res.book.cover_url,
+        updated_at: res.book.updated_at,
+      };
+    });
+    setCoverErr(false);
+    onChanged();
+  };
+
+  const handleCoverFile = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0] || null;
+    e.target.value = '';
+    if (!file || !book || coverUploading) return;
+    setCoverActionError('');
+    const allowedTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+    if (!allowedTypes.has(file.type)) {
+      setCoverActionError('仅支持 JPG、PNG、WebP 或 GIF 图片。');
+      return;
+    }
+    if (file.size <= 0 || file.size > MAX_COVER_BYTES) {
+      setCoverActionError('封面图片不能超过 10 MB。');
+      return;
+    }
+    setCoverUploading(true);
+    try {
+      await api.uploadBookCover(book.id, file);
+      await refreshBookCover(book);
+      toast('封面已更新');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCoverActionError(message);
+      toast(message);
+    } finally {
+      setCoverUploading(false);
+    }
+  };
+
+  const handleResetCover = async () => {
+    if (!book || coverUploading) return;
+    const ok = await confirm({
+      title: '恢复默认封面？',
+      message: '当前自定义封面将被移除，并恢复为自动提取的默认封面。',
+      confirmLabel: '恢复默认',
+      cancelLabel: '取消',
+      danger: true,
+    });
+    if (!ok) return;
+    setCoverActionError('');
+    setCoverUploading(true);
+    try {
+      await api.resetBookCover(book.id);
+      await refreshBookCover(book);
+      toast('已恢复默认封面');
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      setCoverActionError(message);
+      toast(message);
+    } finally {
+      setCoverUploading(false);
     }
   };
 
@@ -771,6 +845,45 @@ export function BookDetailPage({
                 rows={4}
                 className="w-full px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
               />
+            </div>
+            <div className="flex flex-col gap-1.5 pt-2 border-t border-[var(--border)]">
+              <label className="text-[12.5px] font-bold text-[var(--text)]">封面管理</label>
+              <div className="flex flex-wrap items-center gap-2">
+                <input
+                  ref={coverInputRef}
+                  type="file"
+                  accept="image/jpeg,image/png,image/webp,image/gif"
+                  className="hidden"
+                  disabled={coverUploading}
+                  onChange={e => void handleCoverFile(e)}
+                />
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={coverUploading}
+                  onClick={() => coverInputRef.current?.click()}
+                  className="min-h-[42px] sm:min-h-0"
+                >
+                  {coverUploading ? '处理中...' : '上传封面'}
+                </Button>
+                <Button
+                  size="sm"
+                  variant="outline"
+                  disabled={coverUploading}
+                  onClick={() => void handleResetCover()}
+                  className="min-h-[42px] sm:min-h-0"
+                >
+                  恢复默认封面
+                </Button>
+                <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
+                  JPG / PNG / WebP / GIF · 最大 10 MB
+                </span>
+              </div>
+              {coverActionError && (
+                <div role="alert" className="text-[11.5px] text-[var(--danger)] break-words">
+                  {coverActionError}
+                </div>
+              )}
             </div>
             <div className="flex justify-end gap-2 pt-2 border-t border-[var(--border)]">
               <Button

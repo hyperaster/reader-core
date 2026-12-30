@@ -11,7 +11,7 @@ from .. import auth, db
 
 _ATOM_NS = "http://www.w3.org/2005/Atom"
 _OPDS_NS = "http://opds-spec.org/2010/catalog"
-_OPDS_CT = "application/atom+xml; charset=utf-8"
+_OPDS_NAV_TYPE = "application/atom+xml;profile=opds-catalog;kind=navigation"
 _OPDS_TYPE = "application/atom+xml;profile=opds-catalog;kind=acquisition"
 _AUTH_HEADER = 'Basic realm="READER HUB OPDS"'
 _PAGE_SIZE = 50
@@ -91,12 +91,13 @@ def handle_opds(
     now = _iso(datetime.now(timezone.utc).timestamp())
     if route == "/opds":
         root = _feed("READER HUB", "urn:readerhub:opds", now)
+        ET.SubElement(root, _tag("link"), rel="self", href="/opds", type=_OPDS_NAV_TYPE)
         entry = ET.SubElement(root, _tag("entry"))
         ET.SubElement(entry, _tag("id")).text = "urn:readerhub:opds:books"
         ET.SubElement(entry, _tag("title")).text = "Books"
         ET.SubElement(entry, _tag("updated")).text = now
         ET.SubElement(entry, _tag("link"), rel="subsection", href="/opds/books", type=_OPDS_TYPE)
-        return ApiResponse(status=200, body=_xml_bytes(root), content_type=_OPDS_CT)
+        return ApiResponse(status=200, body=_xml_bytes(root), content_type=_OPDS_NAV_TYPE)
 
     q = _q(qs, "q").strip()
     try:
@@ -118,6 +119,9 @@ def handle_opds(
         f"SELECT 1 FROM books {where}ORDER BY updated_at DESC, id DESC LIMIT 1 OFFSET ?",
         [*params, page * _PAGE_SIZE]).fetchone())
     root = _feed("READER HUB", f"urn:readerhub:opds:books:{page}", now)
+    self_query = {"q": q, "page": page} if q else {"page": page}
+    ET.SubElement(root, _tag("link"), rel="self",
+                  href=f"/opds/books?{urlencode(self_query)}", type=_OPDS_TYPE)
     for row in rows:
         row = dict(row)
         entry = ET.SubElement(root, _tag("entry"))
@@ -142,4 +146,4 @@ def handle_opds(
             query = {"q": q, "page": page + 1}
         ET.SubElement(root, _tag("link"), rel="next",
                       href=f"/opds/books?{urlencode(query)}", type=_OPDS_TYPE)
-    return ApiResponse(status=200, body=_xml_bytes(root), content_type=_OPDS_CT)
+    return ApiResponse(status=200, body=_xml_bytes(root), content_type=_OPDS_TYPE)

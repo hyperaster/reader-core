@@ -1,35 +1,62 @@
 from __future__ import annotations
-import base64, json, time, urllib.error, urllib.request, uuid
+import base64, json, re, time, urllib.error, urllib.request, uuid
 from typing import Any
-from urllib.parse import quote, urlparse
+from urllib.parse import quote, unquote, urlparse
 from .. import db
 from . import manager
+from . import normalize_http_url
 
 _LIMIT = 30 * 1024 * 1024
 
 class SuwayomiError(RuntimeError):
-    def __init__(self, message: str, status_code: int = 502):
-        super().__init__(message); self.status_code = status_code
+    def __init__(self, message: str, status_code: int = 502, upstream_status: int | None = None):
+        super().__init__(message)
+        self.status_code = status_code
+        self.upstream_status = upstream_status
+
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
 def _direct_opener():
-    return urllib.request.build_opener(urllib.request.ProxyHandler({}))
+    return urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
+
+def is_missing_graphql_feature(exc: BaseException) -> bool:
+    if not isinstance(exc, SuwayomiError):
+        return False
+    if exc.upstream_status in (404, 405, 501):
+        return True
+    msg = str(exc).lower()
+    return bool(
+        "fieldundefined" in msg
+        or "unknown field" in msg
+        or "cannot query field" in msg
+        or re.search(r"field ['\"][^'\"]+['\"].*(?:is )?undefined", msg)
+    )
 
 def _endpoint(override: tuple[str, dict[str, str]] | None = None):
     try:
         base_url, headers = override or manager.get_active_endpoint()
     except RuntimeError as exc:
         raise SuwayomiError(f"Suwayomi 内核未就绪: {exc}", status_code=503) from exc
-    return str(base_url or "").rstrip("/"), dict(headers or {})
+    try:
+        base_url = normalize_http_url(str(base_url or ""), label="Suwayomi 地址", allow_query=False)
+    except ValueError as exc:
+        raise SuwayomiError(str(exc), status_code=503) from exc
+    return base_url.rstrip("/"), dict(headers or {})
 
 def _post(url: str, body: bytes, headers: dict[str, str], timeout: float) -> bytes:
     try:
         req = urllib.request.Request(url, data=body, headers=headers)
         with _direct_opener().open(req, timeout=timeout) as resp:
-            return resp.read()
+            raw = resp.read(_LIMIT + 1)
+            if len(raw) > _LIMIT:
+                raise SuwayomiError("Suwayomi 响应超过 30MB 限制")
+            return raw
     except urllib.error.HTTPError as exc:
-        try: detail = exc.read().decode("utf-8", "replace").strip()
+        try: detail = exc.read(4096).decode("utf-8", "replace").strip()[:500]
         except Exception: detail = ""
-        raise SuwayomiError(f"Suwayomi HTTP {exc.code}: {detail or exc.reason}") from exc
+        raise SuwayomiError(f"Suwayomi HTTP {exc.code}: {detail or exc.reason}", upstream_status=exc.code) from exc
     except (urllib.error.URLError, TimeoutError, OSError, ValueError) as exc:
         raise SuwayomiError(f"Suwayomi 请求失败: {exc}") from exc
 
@@ -56,7 +83,7 @@ def _multipart(parts: list[tuple[str, str | bytes, str, str]], boundary: str) ->
     for name, value, filename, content_type in parts:
         disposition = f'Content-Disposition: form-data; name="{name}"'
         if filename:
-            safe = filename.replace("\\", "_").replace('"', "_").replace("\r", "").replace("\n", "")
+            safe = filename.replace("\\", "_").replace("/", "_").replace('"', "_").replace("\r", "").replace("\n", "")
             disposition += f'; filename="{safe}"'
         out.append(f"--{boundary}\r\n{disposition}\r\n".encode("utf-8"))
         if content_type: out.append(f"Content-Type: {content_type}\r\n".encode("utf-8"))
@@ -79,21 +106,48 @@ def rest_upload_apk(filename: str, content: bytes, timeout: float = 120.0) -> No
     headers = {**auth, "Content-Type": f"multipart/form-data; boundary={boundary}"}
     _post(f"{base_url}/api/v1/extension/install", body, headers, timeout)
 
+def _validate_image_path(path: str) -> str:
+    raw = str(path or "").strip()
+    if len(raw) > 4096:
+        raise ValueError("非法图片路径")
+    decoded = raw
+    for _ in range(3):
+        next_value = unquote(decoded)
+        if next_value == decoded:
+            break
+        decoded = next_value
+    forbidden = ("..", "//", "://", "\\", "@", "\r", "\n")
+    if (
+        not raw.startswith("/api/")
+        or not decoded.startswith("/api/")
+        or any(t in raw or t in decoded for t in forbidden)
+        or any(ord(ch) < 32 for ch in decoded)
+    ):
+        raise ValueError("非法图片路径")
+    return raw
+
+def _is_safe_image_path(path: str) -> bool:
+    try:
+        _validate_image_path(path)
+        return True
+    except ValueError:
+        return False
+
 def make_proxy_image_url(raw_path: str) -> str:
     if not raw_path: return ""
-    if raw_path.startswith("/api/suwayomi/image"): return raw_path
+    if raw_path.startswith("/api/suwayomi/image"):
+        return raw_path if _is_safe_image_path(raw_path) else ""
     if raw_path.startswith("/api/"):
-        return f"/api/suwayomi/image?path={quote(raw_path, safe='')}"
+        return f"/api/suwayomi/image?path={quote(raw_path, safe='')}" if _is_safe_image_path(raw_path) else ""
     if raw_path.startswith(("http://", "https://")):
         parsed = urlparse(raw_path)
         rel = parsed.path + (f"?{parsed.query}" if parsed.query else "")
-        if rel.startswith("/api/"):
+        if rel.startswith("/api/") and _is_safe_image_path(rel):
             return f"/api/suwayomi/image?path={quote(rel, safe='')}"
     return ""
 
 def proxy_image(path: str, timeout: float = 30.0) -> tuple[bytes, str]:
-    if not path.startswith("/api/") or any(t in path for t in ("..", "\r", "\n", "://", "@")):
-        raise ValueError("非法图片路径")
+    path = _validate_image_path(path)
     base_url, auth = _endpoint()
     try:
         req = urllib.request.Request(f"{base_url}{path}", headers=auth, method="GET")
@@ -117,16 +171,19 @@ def test_connection(override_url: str = "", override_user: str = "", override_pa
     try:
         override = None
         if override_url.strip():
+            base_url = normalize_http_url(override_url.strip(), label="Suwayomi 地址", allow_query=False)
             password = override_pass
             if password == "__KEEP__": password = str(db.get_settings().get("suwayomi_auth_pass") or "")
             token = base64.b64encode(f"{override_user}:{password}".encode()).decode("ascii")
             headers = {"Authorization": f"Basic {token}"} if (override_user or password) else {}
-            override = (override_url.strip().rstrip("/"), headers)
+            override = (base_url.rstrip("/"), headers)
         about: dict[str, Any] = {}
         try:
             data = graphql("query { aboutServer { name version revision buildType } }", endpoint_override=override)
             if isinstance(data.get("aboutServer"), dict): about = data["aboutServer"]
-        except SuwayomiError: pass
+        except SuwayomiError as exc:
+            if not is_missing_graphql_feature(exc):
+                raise
         if not about:
             data = graphql("query { settings { ip port } }", endpoint_override=override)
             about = data.get("settings") if isinstance(data.get("settings"), dict) else {}

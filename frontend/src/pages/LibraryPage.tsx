@@ -396,8 +396,13 @@ export function LibraryPage({
 
   const handleBatchShelf = useCallback(async () => {
     if (batchBusy) return;
-    const ids = Array.from(selectedIds);
-    if (!ids.length) return;
+    const selectedBooks = books.filter(b => selectedIds.has(b.id));
+    const ids = selectedBooks.filter(b => !b.in_shelf).map(b => b.id);
+    const skipped = selectedBooks.length - ids.length;
+    if (!ids.length) {
+      toast(skipped ? `所选 ${skipped} 部作品已在书架中` : '请先选择要加入书架的作品');
+      return;
+    }
     setBatchBusy(true);
     try {
       const results = await Promise.all(ids.map(id => api.addShelfItem({ item_type: 'local', book_id: id })));
@@ -413,16 +418,20 @@ export function LibraryPage({
         ),
       );
       await loadStats();
-      toast(`已将 ${ids.length} 部作品加入默认书架`);
+      toast(
+        skipped
+          ? `已将 ${ids.length} 部作品加入默认书架，跳过 ${skipped} 部已在书架中的作品`
+          : `已将 ${ids.length} 部作品加入默认书架`,
+      );
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     } finally {
       setBatchBusy(false);
     }
-  }, [batchBusy, loadStats, selectedIds, toast]);
+  }, [batchBusy, books, loadStats, selectedIds, toast]);
 
   const handleBatchStatus = useCallback(
-    async (status: 'unread' | 'completed') => {
+    async (status: 'unread' | 'reading' | 'completed') => {
       if (batchBusy) return;
       const ids = Array.from(selectedIds);
       if (!ids.length) return;
@@ -434,7 +443,9 @@ export function LibraryPage({
         toast(
           status === 'completed'
             ? `已将 ${ids.length} 部作品标为已读`
-            : `已将 ${ids.length} 部作品标为未读`,
+            : status === 'reading'
+              ? `已将 ${ids.length} 部作品标为在读`
+              : `已将 ${ids.length} 部作品标为未读`,
         );
       } catch (e) {
         toast(e instanceof Error ? e.message : String(e));
@@ -717,6 +728,14 @@ export function LibraryPage({
               onClick={() => void handleBatchStatus('completed')}
             >
               批量标为已读
+            </Button>
+            <Button
+              size="sm"
+              variant="outline"
+              disabled={batchBusy || selectedIds.size === 0}
+              onClick={() => void handleBatchStatus('reading')}
+            >
+              批量标为在读
             </Button>
             <Button
               size="sm"
