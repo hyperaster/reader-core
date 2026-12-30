@@ -53,6 +53,8 @@ export function BookDetailPage({
   const [tocQuery, setTocQuery] = useState('');
   const [editing, setEditing] = useState(false);
   const [compact, setCompact] = useState(false);
+  const [activeSectionTab, setActiveSectionTab] = useState<'main' | 'bonus'>('main');
+  const [tabAnim, setTabAnim] = useState<'' | 'ef-anim-slide-right' | 'ef-anim-slide-left'>('');
   const [coverErr, setCoverErr] = useState(false);
   const [updatingStatus, setUpdatingStatus] = useState(false);
   const [collectOpen, setCollectOpen] = useState(false);
@@ -78,6 +80,9 @@ export function BookDetailPage({
   const compactLockRef = useRef(0);
   const compactRafRef = useRef(0);
   const lastScrollTopRef = useRef(0);
+  const keepCompactAtTopRef = useRef(false);
+  const swipeRef = useRef({ x: 0, y: 0, valid: false });
+  const initialTabAppliedForBookRef = useRef<number | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
   const loadSeqRef = useRef(0);
@@ -183,6 +188,26 @@ export function BookDetailPage({
       try {
         const res = await api.bookDetail(id);
         if (seq !== loadSeqRef.current) return;
+        const resMainChapters = res.chapters.filter(c => c.section !== 'bonus');
+        const resBonusChapters = res.chapters.filter(c => c.section === 'bonus');
+        const resHasBonusTabs = Boolean(
+          res.book &&
+            res.book.format === 'epub' &&
+            res.book.is_multi_volume &&
+            resMainChapters.length > 0 &&
+            resBonusChapters.length > 0,
+        );
+        if (initialTabAppliedForBookRef.current !== res.book.id) {
+          initialTabAppliedForBookRef.current = res.book.id;
+          const lastReadId = res.book.progress?.chapter_id;
+          setActiveSectionTab(
+            resHasBonusTabs && lastReadId != null && resBonusChapters.some(c => c.id === lastReadId)
+              ? 'bonus'
+              : 'main',
+          );
+          setTabAnim('');
+          keepCompactAtTopRef.current = false;
+        }
         setBook(res.book);
         setChapters(res.chapters);
         setCoverErr(false);
@@ -207,6 +232,10 @@ export function BookDetailPage({
       setTocQuery('');
       setTocOrder('asc');
       setCompactState(false);
+      setActiveSectionTab('main');
+      setTabAnim('');
+      keepCompactAtTopRef.current = false;
+      initialTabAppliedForBookRef.current = null;
       setCoverActionError('');
       setCoverUploading(false);
       lastScrollTopRef.current = 0;
@@ -218,6 +247,10 @@ export function BookDetailPage({
       setBook(null);
       setChapters([]);
       setTocItems([]);
+      setActiveSectionTab('main');
+      setTabAnim('');
+      keepCompactAtTopRef.current = false;
+      initialTabAppliedForBookRef.current = null;
     }
     return () => {
       loadSeqRef.current += 1;
@@ -292,23 +325,43 @@ export function BookDetailPage({
       const el = scrollRef.current;
       if (!el || window.innerWidth > 900 || editing) {
         if (compactRef.current) setCompactState(false);
+        keepCompactAtTopRef.current = false;
         return;
       }
       const y = el.scrollTop;
       const prevY = lastScrollTopRef.current;
       lastScrollTopRef.current = y;
+
+      // Once user genuinely scrolls down into the switched tab, re-enable scroll-to-top expand
+      if (y > 28 && keepCompactAtTopRef.current) {
+        keepCompactAtTopRef.current = false;
+      }
+
       const now = Date.now();
       if (now < compactLockRef.current) return;
       const hasOverflow = el.scrollHeight - el.clientHeight > 72;
       if (y > 32 && hasOverflow && !compactRef.current) {
         setCompactState(true);
         compactLockRef.current = now + 360;
-      } else if (y <= 2 && compactRef.current && y < prevY) {
+      } else if (y <= 2 && compactRef.current && !keepCompactAtTopRef.current && y < prevY) {
         setCompactState(false);
         compactLockRef.current = now + 360;
       }
     });
   };
+
+  const selectSectionTab = useCallback(
+    (next: 'main' | 'bonus', dir: -1 | 0 | 1 = 0) => {
+      if (next === activeSectionTab) return;
+      compactLockRef.current = Date.now() + 450;
+      keepCompactAtTopRef.current = compactRef.current;
+      lastScrollTopRef.current = 0;
+      setActiveSectionTab(next);
+      setTabAnim(dir > 0 ? 'ef-anim-slide-right' : dir < 0 ? 'ef-anim-slide-left' : '');
+      if (scrollRef.current) scrollRef.current.scrollTop = 0;
+    },
+    [activeSectionTab],
+  );
 
   const startReading = (chapterIdx = 0, pageIdx = 0) => {
     if (!book) return;
@@ -364,6 +417,11 @@ export function BookDetailPage({
     });
   };
 
+  const startReadingByChapter = (ch: ChapterItem, pageIdx = 0) => {
+    const idx = chapters.findIndex(item => item.id === ch.id);
+    startReading(idx >= 0 ? idx : 0, pageIdx);
+  };
+
   const resumeReading = () => {
     if (!book) return;
     const p = book.progress;
@@ -379,15 +437,51 @@ export function BookDetailPage({
     }
   };
 
+  const mainChapters = useMemo(
+    () => chapters.filter(c => c.section !== 'bonus'),
+    [chapters],
+  );
+  const bonusChapters = useMemo(
+    () => chapters.filter(c => c.section === 'bonus'),
+    [chapters],
+  );
+  const hasBonusTabs = Boolean(
+    book &&
+      book.format === 'epub' &&
+      book.is_multi_volume &&
+      mainChapters.length > 0 &&
+      bonusChapters.length > 0,
+  );
+  const activeSectionChapters = hasBonusTabs
+    ? activeSectionTab === 'bonus'
+      ? bonusChapters
+      : mainChapters
+    : chapters;
+
   const isSingleFileEbook =
     Boolean(book) &&
     (book?.format === 'epub' || book?.format === 'txt') &&
     chapters.length === 1;
   const useEmbeddedToc = isSingleFileEbook && tocItems.length > 0;
-  const longTocCount = useEmbeddedToc ? tocItems.length : chapters.length;
+  const longTocCount = useEmbeddedToc ? tocItems.length : activeSectionChapters.length;
   const showTocTools = longTocCount > 12;
   const tocFilter = tocQuery.trim().toLowerCase();
-  const lastReadChapterIndex = book?.progress?.chapter_index ?? -1;
+  const isMultiVolume = Boolean(book?.is_multi_volume);
+  const lastReadVolumeId = book?.progress?.chapter_id ?? -1;
+  const lastReadVolume =
+    isMultiVolume && lastReadVolumeId >= 0 ? chapters.find(c => c.id === lastReadVolumeId) : null;
+  const lastReadTab: 'main' | 'bonus' =
+    hasBonusTabs && lastReadVolume?.section === 'bonus' ? 'bonus' : 'main';
+  const lastReadTabChapters = hasBonusTabs
+    ? lastReadTab === 'bonus'
+      ? bonusChapters
+      : mainChapters
+    : chapters;
+  const lastReadChapterIndex = useEmbeddedToc
+    ? book?.progress?.chapter_index ?? -1
+    : isMultiVolume
+      ? lastReadTabChapters.findIndex(c => c.id === lastReadVolumeId)
+      : book?.progress?.chapter_index ?? -1;
 
   const chapterList = useMemo(() => {
     if (useEmbeddedToc) {
@@ -401,7 +495,11 @@ export function BookDetailPage({
         : rows;
       return tocOrder === 'desc' ? filtered.slice().reverse() : filtered;
     }
-    const rows = chapters.map((ch, idx) => ({ index: idx, title: ch.title, chapter: ch }));
+    const rows = activeSectionChapters.map((ch, idx) => ({
+      index: idx,
+      title: ch.title,
+      chapter: ch,
+    }));
     const filtered = tocFilter
       ? rows.filter(
           row =>
@@ -410,7 +508,7 @@ export function BookDetailPage({
         )
       : rows;
     return tocOrder === 'desc' ? filtered.slice().reverse() : filtered;
-  }, [useEmbeddedToc, tocItems, chapters, tocFilter, tocOrder]);
+  }, [useEmbeddedToc, tocItems, activeSectionChapters, tocFilter, tocOrder]);
 
   const handleStatusChange = async (val: string) => {
     const nextStatus = (val === 'reading' || val === 'completed' ? val : 'unread') as 'unread' | 'reading' | 'completed';
@@ -632,6 +730,7 @@ export function BookDetailPage({
               window.innerWidth <= 900 &&
               !(e.target as HTMLElement).closest('button, a')
             ) {
+              keepCompactAtTopRef.current = false;
               setCompactState(false);
               compactLockRef.current = Date.now() + 360;
             }
@@ -901,12 +1000,88 @@ export function BookDetailPage({
             </div>
           </form>
         )}
+
+        {hasBonusTabs && (
+          <div className="ef-hide-sb flex gap-1 overflow-x-auto border-t border-[var(--border)] pt-1 mt-2">
+            {(
+              [
+                { id: 'main' as const, label: '正篇', count: mainChapters.length },
+                { id: 'bonus' as const, label: '特典', count: bonusChapters.length },
+              ] as const
+            ).map(t => {
+              const active = activeSectionTab === t.id;
+              return (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => selectSectionTab(t.id, 0)}
+                  className={`ef-pressable px-4 py-2 text-[13px] font-extrabold bg-transparent border-0 border-b-[3px] whitespace-nowrap cursor-pointer ${
+                    active
+                      ? 'text-[var(--text)] border-b-[var(--accent-ui)]'
+                      : 'text-[var(--text-2)] border-b-transparent hover:text-[var(--text)]'
+                  }`}
+                >
+                  {t.label}{' '}
+                  <span
+                    className={`ef-mono text-[11px] ml-1 px-1.5 py-[1px] ${
+                      active
+                        ? 'ef-active-accent bg-[var(--accent-ui)] text-[var(--accent-ui-ink)]'
+                        : 'bg-[var(--surface-2)] text-[var(--text-2)]'
+                    }`}
+                  >
+                    {t.count}
+                  </span>
+                </button>
+              );
+            })}
+          </div>
+        )}
       </div>
 
       {/* Independent Scrollable Chapters / Volumes Body (flush-left single-column list matching VOICE HUB TracksTab) */}
       <div
         ref={scrollRef}
         onScroll={handleBodyScroll}
+        onTouchStart={e => {
+          if (e.touches.length !== 1) {
+            swipeRef.current.valid = false;
+            return;
+          }
+          const x = e.touches[0].clientX;
+          // Ignore 28px screen edge zones so OS swipe-back is never affected
+          if (x < 28 || x > window.innerWidth - 28) {
+            swipeRef.current.valid = false;
+            return;
+          }
+          swipeRef.current = { x, y: e.touches[0].clientY, valid: true };
+        }}
+        onTouchEnd={e => {
+          if (!swipeRef.current.valid || e.changedTouches.length !== 1) return;
+          swipeRef.current.valid = false;
+          const dx = e.changedTouches[0].clientX - swipeRef.current.x;
+          const dyRaw = e.changedTouches[0].clientY - swipeRef.current.y;
+          const dy = Math.abs(dyRaw);
+          if (hasBonusTabs && Math.abs(dx) >= 58 && Math.abs(dx) >= dy * 1.5) {
+            if (dx < 0 && activeSectionTab === 'main') {
+              selectSectionTab('bonus', 1);
+            } else if (dx > 0 && activeSectionTab === 'bonus') {
+              selectSectionTab('main', -1);
+            }
+            return;
+          }
+          // Allow downward pull at top of a short tab to expand a compacted mobile header
+          if (
+            window.innerWidth <= 900 &&
+            compactRef.current &&
+            (scrollRef.current?.scrollTop ?? 0) <= 2 &&
+            dyRaw > 44 &&
+            dyRaw > Math.abs(dx) * 1.4
+          ) {
+            keepCompactAtTopRef.current = false;
+            setCompactState(false);
+            compactLockRef.current = Date.now() + 360;
+          }
+        }}
         className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 pt-3 pb-[calc(64px+env(safe-area-inset-bottom))] sm:px-[22px] sm:pt-4"
       >
         {loading && !book ? (
@@ -914,10 +1089,17 @@ export function BookDetailPage({
             正在加载书籍档案...
           </div>
         ) : book ? (
-          <div className="ef-anim-page w-full flex flex-col gap-2.5">
+          <div
+            key={hasBonusTabs ? activeSectionTab : 'all'}
+            className={`${tabAnim || 'ef-anim-page'} w-full flex flex-col gap-2.5`}
+          >
             <div className="flex items-center justify-between gap-2 flex-wrap border-b border-[var(--border)] pb-2">
               <span className="ef-mono text-[11.5px] font-extrabold tracking-[0.08em] text-[var(--text-2)]">
-                CHAPTERS // 目录与分卷 ({useEmbeddedToc ? tocItems.length : chapters.length})
+                {hasBonusTabs
+                  ? activeSectionTab === 'bonus'
+                    ? `BONUS // 特典收录 (${bonusChapters.length})`
+                    : `MAIN // 正篇分卷 (${mainChapters.length})`
+                  : `CHAPTERS // 目录与分卷 (${useEmbeddedToc ? tocItems.length : chapters.length})`}
               </span>
               <div className="flex items-center gap-2 flex-wrap">
                 {book.progress && (
@@ -951,6 +1133,9 @@ export function BookDetailPage({
                   onClick={() => {
                     setTocQuery('');
                     setTocOrder('asc');
+                    if (hasBonusTabs && lastReadTab !== activeSectionTab) {
+                      selectSectionTab(lastReadTab, 0);
+                    }
                     window.setTimeout(() => {
                       const container = scrollRef.current;
                       const el = document.getElementById(`detail-chapter-${lastReadChapterIndex}`);
@@ -971,7 +1156,7 @@ export function BookDetailPage({
               </div>
             )}
 
-            {chapters.length === 0 ? (
+            {activeSectionChapters.length === 0 ? (
               <div className="py-10 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">
                 未检测到可阅读章节。
               </div>
@@ -1042,13 +1227,13 @@ export function BookDetailPage({
                       tabIndex={0}
                       onClick={() => {
                         if (isSingleFileEbook) resumeReading();
-                        else startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
+                        else startReadingByChapter(ch, isLast ? book.progress?.page_index || 0 : 0);
                       }}
                       onKeyDown={e => {
                         if (e.key === 'Enter' || e.key === ' ') {
                           e.preventDefault();
                           if (isSingleFileEbook) resumeReading();
-                          else startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
+                          else startReadingByChapter(ch, isLast ? book.progress?.page_index || 0 : 0);
                         }
                       }}
                       className={`ef-pressable flex items-center gap-2.5 px-3 py-2 min-h-[42px] sm:min-h-0 border cursor-pointer min-w-0 transition-colors ${

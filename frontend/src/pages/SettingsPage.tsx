@@ -1325,9 +1325,12 @@ export function SettingsPage({
                   const pack = dicts?.[row.lang];
                   const badge = formatDictBadge(pack);
                   const packBusy = pack?.state === 'downloading' || pack?.state === 'building';
+                  const packQueued = Boolean(pack?.stage?.includes('排队'));
                   const installed = Boolean(pack?.installed || pack?.state === 'ready');
                   const pctText = Math.round(Number(pack?.progress_pct) || 0);
-                  const progressPct = Math.max(4, Math.min(100, Number(pack?.progress_pct) || 0));
+                  const progressPct = packQueued
+                    ? 0
+                    : Math.max(4, Math.min(100, Number(pack?.progress_pct) || 0));
                   return (
                     <div
                       key={row.lang}
@@ -1351,7 +1354,9 @@ export function SettingsPage({
                                 <span className="break-words">
                                   {pack.stage || (pack.state === 'building' ? '构建中' : '下载中')}
                                 </span>
-                                <span className="tabular-nums shrink-0">{pctText}%</span>
+                                <span className="tabular-nums shrink-0">
+                                  {packQueued ? '排队中' : `${pctText}%`}
+                                </span>
                               </div>
                               <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">
                                 <div
@@ -1367,6 +1372,14 @@ export function SettingsPage({
                               {formatBytes(Number(pack.size_bytes) || 0)}
                             </span>
                           )}
+                          {badge.text === 'READY' &&
+                            pack &&
+                            Array.isArray(pack.warnings) &&
+                            pack.warnings.length > 0 && (
+                              <span className="text-[11px] font-semibold text-[var(--warn)] break-words">
+                                {pack.warnings.join('；')}（可稍后点击「↻ 更新」补齐）
+                              </span>
+                            )}
                           {pack?.state === 'error' && pack.error && (
                             <span className="text-[11px] font-bold text-[var(--danger)] break-words">
                               {pack.error}
@@ -1377,7 +1390,11 @@ export function SettingsPage({
                       <div className="flex items-center gap-1.5 shrink-0 ml-auto">
                         {packBusy ? (
                           <Button size="sm" variant="outline" disabled>
-                            {pack?.state === 'building' ? '构建中...' : `下载中 ${pctText}%`}
+                            {packQueued
+                              ? '排队中...'
+                              : pack?.state === 'building'
+                                ? '构建中...'
+                                : `下载中 ${pctText}%`}
                           </Button>
                         ) : pack?.state === 'error' ? (
                           <>

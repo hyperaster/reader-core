@@ -1,4 +1,5 @@
 import json
+import re
 import sqlite3
 import threading
 import time
@@ -68,6 +69,136 @@ _LEGACY_READER_SETTING_KEYS: tuple[str, ...] = (
     "default_pdf_mode",
     "webtoon_gap_px",
 )
+
+EPUB_BONUS_DIR_NAMES: frozenset[str] = frozenset({
+    "特典",
+    "bonus",
+    "extra",
+    "extras",
+    "ss",
+    "番外",
+    "短篇",
+    "短編",
+    "外传",
+    "外傳",
+    "小册子",
+    "小冊子",
+    "おまけ",
+    "オマケ",
+    "append",
+    "appendix",
+    "special",
+    "sp",
+})
+
+_EPUB_BONUS_DIR_CJK_KEYWORDS: tuple[str, ...] = (
+    "特典",
+    "番外",
+    "短篇",
+    "短編",
+    "外传",
+    "外傳",
+    "小册子",
+    "小冊子",
+    "おまけ",
+    "オマケ",
+    "書き下ろし",
+    "書下ろし",
+)
+_EPUB_BONUS_DIR_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(?:bonus|extras?|ss|sp|side[\s._-]*story|"
+    r"short[\s._-]*stor(?:y|ies)|special|appendix)(?![a-z0-9])",
+    re.ASCII | re.IGNORECASE,
+)
+_EPUB_BONUS_TITLE_CJK_KEYWORDS: tuple[str, ...] = (
+    "購入特典",
+    "店舗特典",
+    "初回特典",
+    "限定特典",
+    "特典",
+    "書き下ろし",
+    "書下ろし",
+    "ブックレット",
+    "リーフレット",
+    "小冊子",
+    "小册子",
+    "番外編",
+    "番外篇",
+    "番外",
+    "外伝",
+    "外传",
+    "外傳",
+    "短編集",
+    "短篇集",
+    "短編",
+    "短篇",
+    "おまけ",
+    "オマケ",
+)
+_EPUB_BONUS_TITLE_ASCII_RE = re.compile(
+    r"(?<![a-z0-9])(?:bonus|extra|ss|sp|side[\s._-]*story|"
+    r"short[\s._-]*stor(?:y|ies)|special[\s._-]*edition|special|"
+    r"booklet|leaflet|omake)(?![a-z0-9])",
+    re.ASCII | re.IGNORECASE,
+)
+
+
+def is_epub_bonus_dirname(name: str) -> bool:
+    """Return True if a subdirectory name inside an EPUB series folder represents bonus content."""
+    low = name.strip().lower()
+    if low in EPUB_BONUS_DIR_NAMES:
+        return True
+    if any(keyword in low for keyword in _EPUB_BONUS_DIR_CJK_KEYWORDS):
+        return True
+    return bool(_EPUB_BONUS_DIR_ASCII_RE.search(low))
+
+
+def _epub_bonus_text_matches(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    if any(keyword in low for keyword in _EPUB_BONUS_TITLE_CJK_KEYWORDS):
+        return True
+    return bool(_EPUB_BONUS_TITLE_ASCII_RE.search(text))
+
+
+def classify_epub_chapter_section(
+    title: str,
+    file_path: str = "",
+    book_root_path: str = "",
+) -> str:
+    """Return 'bonus' if an EPUB volume filename/title or relative subdir indicates bonus/extra content, else 'main'."""
+    if file_path and book_root_path:
+        try:
+            relative = Path(file_path).resolve().relative_to(Path(book_root_path).resolve())
+        except (OSError, RuntimeError, ValueError):
+            relative = None
+        if relative is not None:
+            for segment in relative.parts[:-1]:
+                if is_epub_bonus_dirname(segment):
+                    return "bonus"
+
+    filename_stem = Path(file_path).stem if file_path else ""
+    if _epub_bonus_text_matches(filename_stem) or _epub_bonus_text_matches(title):
+        return "bonus"
+    return "main"
+
+
+def resolve_epub_chapter_sections(
+    chapters_data: list[dict[str, Any]],
+    book_root_path: str = "",
+) -> list[str]:
+    sections = [
+        classify_epub_chapter_section(
+            str(chapter.get("title") or ""),
+            str(chapter.get("file_path") or ""),
+            book_root_path,
+        )
+        for chapter in chapters_data
+    ]
+    if sections and all(section == "bonus" for section in sections):
+        return ["main"] * len(chapters_data)
+    return sections
 
 
 def _sanitize_setting_value(key: str, value: Any) -> Any:
@@ -254,6 +385,69 @@ def _migrate_chapters_sort_v2(conn: sqlite3.Connection) -> None:
 
     conn.execute(
         "INSERT INTO meta (key, value) VALUES ('chapters_sort_v2', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+
+
+def _migrate_chapters_section_v1(conn: sqlite3.Connection) -> None:
+    """Classify existing multi-volume EPUB chapters in place while preserving chapter IDs and progress."""
+    done = conn.execute(
+        "SELECT value FROM meta WHERE key = 'chapters_section_migrated_v1'"
+    ).fetchone()
+    if done and str(done["value"]) == "1":
+        return
+
+    chapter_cols = {
+        str(row["name"]) for row in conn.execute("PRAGMA table_info(chapters)").fetchall()
+    }
+    if "section" not in chapter_cols:
+        conn.execute("ALTER TABLE chapters ADD COLUMN section TEXT NOT NULL DEFAULT 'main'")
+
+    books = conn.execute(
+        "SELECT id, root_path FROM books "
+        "WHERE format = 'epub' AND is_multi_volume = 1 ORDER BY id ASC"
+    ).fetchall()
+    for book in books:
+        book_id = int(book["id"])
+        chapters = conn.execute(
+            "SELECT id, title, file_path, sort_order FROM chapters "
+            "WHERE book_id = ? ORDER BY sort_order ASC, id ASC",
+            (book_id,),
+        ).fetchall()
+        if not chapters:
+            continue
+
+        sections = resolve_epub_chapter_sections(
+            [
+                {"title": chapter["title"], "file_path": chapter["file_path"]}
+                for chapter in chapters
+            ],
+            str(book["root_path"] or ""),
+        )
+        for chapter, section in zip(chapters, sections):
+            conn.execute(
+                "UPDATE chapters SET section = ? WHERE id = ?",
+                (section, int(chapter["id"])),
+            )
+
+        if "main" in sections and "bonus" in sections:
+            ordered = [
+                chapter
+                for chapter, section in zip(chapters, sections)
+                if section == "main"
+            ] + [
+                chapter
+                for chapter, section in zip(chapters, sections)
+                if section == "bonus"
+            ]
+            for new_idx, chapter in enumerate(ordered):
+                conn.execute(
+                    "UPDATE chapters SET sort_order = ? WHERE id = ?",
+                    (new_idx, int(chapter["id"])),
+                )
+
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('chapters_section_migrated_v1', '1') "
         "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
     )
 
@@ -486,6 +680,7 @@ def init_db() -> None:
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 file_path TEXT NOT NULL,
                 format TEXT NOT NULL DEFAULT 'dir',
+                section TEXT NOT NULL DEFAULT 'main',
                 page_count INTEGER NOT NULL DEFAULT 0,
                 size_bytes INTEGER NOT NULL DEFAULT 0,
                 mtime REAL NOT NULL DEFAULT 0,
@@ -618,6 +813,12 @@ def init_db() -> None:
         if "paragraph_index" not in bm_cols:
             conn.execute("ALTER TABLE user_bookmarks ADD COLUMN paragraph_index INTEGER NOT NULL DEFAULT -1")
 
+        chapter_cols = {
+            str(r["name"]) for r in conn.execute("PRAGMA table_info(chapters)").fetchall()
+        }
+        if "section" not in chapter_cols:
+            conn.execute("ALTER TABLE chapters ADD COLUMN section TEXT NOT NULL DEFAULT 'main'")
+
         # Cloud progress reading status
         cp_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cloud_progress)").fetchall()}
         if "status" not in cp_cols:
@@ -637,6 +838,7 @@ def init_db() -> None:
         _migrate_shelves_scope_v1(conn)
 
         _migrate_chapters_sort_v2(conn)
+        _migrate_chapters_section_v1(conn)
 
         # Migrate legacy ntfy_url -> ntfy_host if present and ntfy_host not set
         legacy_ntfy = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_url'").fetchone()

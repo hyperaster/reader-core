@@ -362,6 +362,74 @@ def _is_auxiliary_subdir(path: Path) -> bool:
     return False
 
 
+def _is_epub_bonus_dirname(name: str) -> bool:
+    helper = getattr(db, "is_epub_bonus_dirname", None)
+    if callable(helper):
+        return bool(helper(name))
+    low = name.strip().lower()
+    if low in {"bonus", "extra", "extras", "ss", "sp", "特典", "番外", "短篇", "短編", "おまけ"}:
+        return True
+    return bool(
+        re.search(
+            r"(?<![a-z0-9])(?:bonus|extras?|ss|sp|side[\s._-]*story|special|appendix)(?![a-z0-9])",
+            name,
+            re.ASCII | re.IGNORECASE,
+        )
+    )
+
+
+def _resolve_epub_chapter_sections(
+    chapters_data: list[dict[str, Any]],
+    book_root_path: str,
+) -> list[str]:
+    helper = getattr(db, "resolve_epub_chapter_sections", None)
+    if callable(helper):
+        sections = list(helper(chapters_data, book_root_path))
+        if len(sections) == len(chapters_data):
+            return ["bonus" if section == "bonus" else "main" for section in sections]
+
+    root = Path(book_root_path).resolve() if book_root_path else None
+    sections = []
+    for chapter in chapters_data:
+        file_path = Path(str(chapter.get("file_path") or ""))
+        is_bonus = False
+        if root is not None:
+            try:
+                relative = file_path.resolve().relative_to(root)
+            except (OSError, RuntimeError, ValueError):
+                relative = None
+            if relative is not None and any(
+                _is_epub_bonus_dirname(segment) for segment in relative.parts[:-1]
+            ):
+                is_bonus = True
+        if not is_bonus:
+            label = f"{chapter.get('title') or ''} {file_path.stem}"
+            is_bonus = bool(
+                re.search(
+                    r"(?:購入特典|店舗特典|特典|番外|短編|短篇|おまけ|オマケ)"
+                    r"|(?<![a-z0-9])(?:bonus|extra|ss|sp|special|omake)(?![a-z0-9])",
+                    label,
+                    re.ASCII | re.IGNORECASE,
+                )
+            )
+        sections.append("bonus" if is_bonus else "main")
+    if sections and all(section == "bonus" for section in sections):
+        return ["main"] * len(chapters_data)
+    return sections
+
+
+def _collect_epub_files_recursively(path: Path) -> list[Path]:
+    found: list[Path] = []
+    for dirpath, dirnames, filenames in os.walk(path):
+        dirnames[:] = [name for name in dirnames if not name.startswith(".")]
+        for filename in filenames:
+            if filename.startswith(".") or Path(filename).suffix.lower() != ".epub":
+                continue
+            found.append(Path(dirpath) / filename)
+    found.sort(key=lambda p: archive_engine.filename_natural_sort_key(str(p.relative_to(path))))
+    return found
+
+
 def _dir_contains_image(path: Path) -> bool:
     try:
         for f in path.iterdir():
@@ -450,6 +518,7 @@ def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[
     kept_ids: set[int] = set()
     for idx, ch in enumerate(chapters_data):
         fp = ch["file_path"]
+        section = "bonus" if ch.get("section") == "bonus" else "main"
         reuse_id = by_path_order.get((fp, idx))
         if reuse_id is None and by_path_list.get(fp):
             cand = by_path_list[fp][0]
@@ -460,7 +529,7 @@ def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[
             wconn.execute(
                 """
                 UPDATE chapters
-                SET title = ?, chapter_num = ?, sort_order = ?, file_path = ?, format = ?,
+                SET title = ?, chapter_num = ?, sort_order = ?, file_path = ?, format = ?, section = ?,
                     page_count = ?, size_bytes = ?, mtime = ?, is_solid = ?
                 WHERE id = ?
                 """,
@@ -470,6 +539,7 @@ def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[
                     idx,
                     fp,
                     ch["format"],
+                    section,
                     int(ch.get("page_count") or 0),
                     int(ch.get("size_bytes") or 0),
                     float(ch.get("mtime") or 0),
@@ -481,9 +551,9 @@ def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[
             cur = wconn.execute(
                 """
                 INSERT INTO chapters (
-                    book_id, title, chapter_num, sort_order, file_path, format,
+                    book_id, title, chapter_num, sort_order, file_path, format, section,
                     page_count, size_bytes, mtime, is_solid, remote_id, is_downloaded, created_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', 1, ?)
                 """,
                 (
                     book_id,
@@ -492,6 +562,7 @@ def _sync_chapters_preserving_ids(wconn: Any, book_id: int, chapters_data: list[
                     idx,
                     fp,
                     ch["format"],
+                    section,
                     int(ch.get("page_count") or 0),
                     int(ch.get("size_bytes") or 0),
                     float(ch.get("mtime") or 0),
@@ -910,7 +981,21 @@ def _scan_multi_volume_ebook_dir(
     rp = str(series_dir.resolve())
     seen_paths.add(rp)
     ebook_files = sorted(ebook_files, key=lambda p: archive_engine.filename_natural_sort_key(p.name))
-    mtimes = [series_dir.stat().st_mtime] + [f.stat().st_mtime for f in ebook_files]
+    mtimes = [series_dir.stat().st_mtime]
+    series_root = Path(rp)
+    for f in ebook_files:
+        mtimes.append(f.stat().st_mtime)
+        try:
+            relative_parent = f.resolve().parent.relative_to(series_root)
+        except (OSError, RuntimeError, ValueError):
+            continue
+        current_dir = series_root
+        for part in relative_parent.parts:
+            current_dir = current_dir / part
+            try:
+                mtimes.append(current_dir.stat().st_mtime)
+            except OSError:
+                pass
     comp_mtime = max(mtimes)
     total_size = sum(f.stat().st_size for f in ebook_files)
 
@@ -946,21 +1031,6 @@ def _scan_multi_volume_ebook_dir(
         if cp.is_file():
             cover_path = str(cp.resolve())
             break
-    if primary_fmt == "epub":
-        try:
-            first_info = ebook_engine.parse_epub(ebook_files[0])
-            if not author and first_info.get("author"):
-                author = first_info["author"]
-            description = first_info.get("description") or ""
-            publisher = first_info.get("publisher") or ""
-            isbn = first_info.get("isbn") or ""
-            if not lang and first_info.get("lang"):
-                lang = first_info["lang"]
-            if not publish_date and first_info.get("publish_date"):
-                publish_date = first_info["publish_date"]
-            tags.extend(first_info.get("tags") or [])
-        except Exception:
-            pass
 
     chapters_data: list[dict[str, Any]] = []
     est_pages_sum = 0
@@ -994,8 +1064,54 @@ def _scan_multi_volume_ebook_dir(
                 "size_bytes": fst.st_size,
                 "mtime": fst.st_mtime,
                 "is_solid": False,
+                "section": "main",
             }
         )
+
+    if primary_fmt == "epub":
+        sections = _resolve_epub_chapter_sections(chapters_data, rp)
+        for ch, section in zip(chapters_data, sections):
+            ch["section"] = "bonus" if section == "bonus" else "main"
+        chapters_data.sort(
+            key=lambda ch: (
+                1 if ch["section"] == "bonus" else 0,
+                archive_engine.filename_natural_sort_key(Path(ch["file_path"]).name),
+            )
+        )
+
+        epub_chapters = [
+            ch for ch in chapters_data
+            if Path(ch["file_path"]).suffix.lower() == ".epub"
+        ]
+        metadata_chapter = next(
+            (ch for ch in epub_chapters if ch["section"] == "main"),
+            epub_chapters[0] if epub_chapters else None,
+        )
+        if metadata_chapter is not None:
+            try:
+                first_info = ebook_engine.parse_epub(Path(metadata_chapter["file_path"]))
+                if not author and first_info.get("author"):
+                    author = first_info["author"]
+                description = first_info.get("description") or ""
+                publisher = first_info.get("publisher") or ""
+                isbn = first_info.get("isbn") or ""
+                if not lang and first_info.get("lang"):
+                    lang = first_info["lang"]
+                if not publish_date and first_info.get("publish_date"):
+                    publish_date = first_info["publish_date"]
+                tags.extend(first_info.get("tags") or [])
+            except Exception:
+                pass
+
+    for idx, ch in enumerate(chapters_data):
+        f = Path(ch["file_path"])
+        vol_title = f.stem
+        if author and vol_title.startswith(f"G-{author}-"):
+            vol_title = vol_title[len(f"G-{author}-"):].strip()
+        elif author and vol_title.startswith(f"{author}-"):
+            vol_title = vol_title[len(f"{author}-"):].strip()
+        ch["title"] = vol_title or f.stem
+        ch["chapter_num"] = archive_engine.extract_chapter_number(vol_title, float(idx + 1))
 
     return _upsert_book_and_chapters(
         kind="ebook",
@@ -1669,10 +1785,14 @@ def _walk_library(
                 if archive_engine.is_image_name(p.name) and not _is_sidecar_poster_file(p)
             ]
             effective_chapter_dirs, _aux_dirs = _effective_chapter_subdirs(child_dirs)
+            child_ebooks_are_epub = bool(child_ebooks) and all(
+                f.suffix.lower() == ".epub" for f in child_ebooks
+            )
+            max_ebook_volumes = 120 if child_ebooks_are_epub else 60
 
             if child_ebooks and not child_dirs:
                 same_ebook_format = (
-                    2 <= len(child_ebooks) <= 60
+                    2 <= len(child_ebooks) <= max_ebook_volumes
                     and not child_archives
                     and all(
                         f.suffix.lower() == child_ebooks[0].suffix.lower()
@@ -1688,7 +1808,7 @@ def _walk_library(
                             or (
                                 len(child_ebooks) >= 2
                                 and not child_archives
-                                and len(child_ebooks) <= 60
+                                and len(child_ebooks) <= max_ebook_volumes
                                 and all(
                                     f.suffix.lower() == child_ebooks[0].suffix.lower()
                                     for f in child_ebooks
@@ -1722,6 +1842,52 @@ def _walk_library(
                     collection=collection,
                 )
                 continue
+
+            if (
+                child_ebooks_are_epub
+                and not child_archives
+                and child_dirs
+                and all(
+                    _is_auxiliary_subdir(d) or _is_epub_bonus_dirname(d.name)
+                    for d in child_dirs
+                )
+            ):
+                bonus_subdir_epubs: list[Path] = []
+                for d in sorted(
+                    child_dirs,
+                    key=lambda p: archive_engine.filename_natural_sort_key(p.name),
+                ):
+                    if _is_epub_bonus_dirname(d.name):
+                        bonus_subdir_epubs.extend(_collect_epub_files_recursively(d))
+                bonus_subdir_epubs.sort(
+                    key=lambda p: archive_engine.filename_natural_sort_key(p.name)
+                )
+                all_epubs = sorted(
+                    child_ebooks,
+                    key=lambda p: archive_engine.filename_natural_sort_key(p.name),
+                ) + bonus_subdir_epubs
+                is_series_folder = (
+                    2 <= len(all_epubs) <= 120
+                    and len(child_ebooks) <= 120
+                    and (
+                        structure == "category_inner"
+                        or bool(_FICTION_SERIES_RE.match(entry.name))
+                        or _ebook_files_are_numbered_series(child_ebooks)
+                        or bool(bonus_subdir_epubs)
+                    )
+                )
+                if is_series_folder:
+                    res = _scan_multi_volume_ebook_dir(
+                        entry,
+                        all_epubs,
+                        force,
+                        seen,
+                        library_name=library_name,
+                        category=category,
+                        collection=collection,
+                    )
+                    _record_result(res, stats)
+                    continue
 
             if child_ebooks and child_dirs:
                 if structure in ("collections", "works"):

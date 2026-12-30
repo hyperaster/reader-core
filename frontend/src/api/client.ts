@@ -84,6 +84,7 @@ export interface ChapterItem {
   page_count: number;
   size_bytes: number;
   is_solid: boolean;
+  section?: 'main' | 'bonus';
 }
 
 export interface ScanStatus {
@@ -316,6 +317,7 @@ export interface DictPackStatus {
   updated_at: number;
   error: string;
   sources: string;
+  warnings?: string[];
 }
 
 export interface CloudProgressItem {

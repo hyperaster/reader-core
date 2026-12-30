@@ -312,6 +312,7 @@ export function EbookReaderModal({
 
   const [toc, setToc] = useState<{ index: number; title: string }[]>([]);
   const [tocSubTab, setTocSubTab] = useState<'chapters' | 'volumes'>('chapters');
+  const [volDrawerSection, setVolDrawerSection] = useState<'main' | 'bonus'>('main');
   const [activeVolId, setActiveVolId] = useState<number>(0);
   const [volumeTitle, setVolumeTitle] = useState('');
   const [chapterIdx, setChapterIdx] = useState(0);
@@ -468,7 +469,8 @@ export function EbookReaderModal({
   // Direction is strictly governed by layout: horizontal is always LTR,
   // vertical (Japanese vertical-rl) is always RTL. Never inherit manga default_reader_dir.
   const isRtlLayout = verticalMode === true;
-  const hasVolumes = Boolean(session?.volumes && session.volumes.length > 1);
+  const allVolumes = useMemo(() => session?.volumes || [], [session?.volumes]);
+  const hasVolumes = allVolumes.length > 1;
   const currentChapterKey = `${session?.bookId || 0}:${activeVolId || 0}:${chapterIdx}`;
   chapterKeyRef.current = currentChapterKey;
   loadedChapterKeyRef.current = loadedChapterKey;
@@ -670,14 +672,39 @@ export function EbookReaderModal({
     setStyleOpen(v => !v);
   }, [dismissDictLookup, clearEdgeFeedback]);
 
-  const activeVolIndex = useMemo(() => {
-    if (!session?.volumes || !activeVolId) return -1;
-    return session.volumes.findIndex(v => v.id === activeVolId);
-  }, [session?.volumes, activeVolId]);
-
-  const hasNextVolume = Boolean(
-    session?.volumes && activeVolIndex >= 0 && activeVolIndex + 1 < session.volumes.length,
+  const mainVolumes = useMemo(() => allVolumes.filter(v => v.section !== 'bonus'), [allVolumes]);
+  const bonusVolumes = useMemo(() => allVolumes.filter(v => v.section === 'bonus'), [allVolumes]);
+  const hasBonusVolumes = session?.format === 'epub' && mainVolumes.length > 0 && bonusVolumes.length > 0;
+  const activeVolumeObj = useMemo(
+    () => allVolumes.find(v => v.id === activeVolId) || allVolumes[0],
+    [allVolumes, activeVolId],
   );
+  const activeVolSection: 'main' | 'bonus' = activeVolumeObj?.section === 'bonus' ? 'bonus' : 'main';
+  const navVolumes = useMemo(
+    () =>
+      hasBonusVolumes
+        ? activeVolSection === 'bonus'
+          ? bonusVolumes
+          : mainVolumes
+        : allVolumes,
+    [hasBonusVolumes, activeVolSection, bonusVolumes, mainVolumes, allVolumes],
+  );
+
+  const activeVolIndex = useMemo(() => {
+    if (!navVolumes.length || !activeVolId) return -1;
+    return navVolumes.findIndex(v => v.id === activeVolId);
+  }, [navVolumes, activeVolId]);
+
+  const hasPrevVolume = Boolean(activeVolIndex > 0);
+  const hasNextVolume = Boolean(
+    activeVolIndex >= 0 && activeVolIndex + 1 < navVolumes.length,
+  );
+
+  useEffect(() => {
+    if (drawerTab === 'toc' || activeVolId) {
+      setVolDrawerSection(activeVolSection);
+    }
+  }, [drawerTab, activeVolId, activeVolSection]);
 
   // Latest navigation state for rapid wheel / keyboard / swipe events (avoids stale closures)
   const navStateRef = useRef({
@@ -688,9 +715,10 @@ export function EbookReaderModal({
     chapterIdx,
     tocLen: toc.length,
     hasVolumes,
+    hasPrevVolume,
     hasNextVolume,
     activeVolIndex,
-    volumes: session?.volumes,
+    navVolumes,
   });
   navStateRef.current = {
     ...navStateRef.current,
@@ -701,9 +729,10 @@ export function EbookReaderModal({
     chapterIdx,
     tocLen: toc.length,
     hasVolumes,
+    hasPrevVolume,
     hasNextVolume,
     activeVolIndex,
-    volumes: session?.volumes,
+    navVolumes,
   };
 
   // Track window width
@@ -1564,8 +1593,8 @@ export function EbookReaderModal({
       setChapterIdx(nextChapter);
       return;
     }
-    if (st.hasVolumes && st.activeVolIndex > 0 && st.volumes) {
-      const prevVol = st.volumes[st.activeVolIndex - 1];
+    if (st.hasPrevVolume && st.navVolumes) {
+      const prevVol = st.navVolumes[st.activeVolIndex - 1];
       pendingJumpRef.current = null;
       pendingLandingRef.current = null;
       pendingVolLandingRef.current = landing;
@@ -1609,8 +1638,8 @@ export function EbookReaderModal({
       setChapterIdx(nextChapter);
       return;
     }
-    if (st.hasNextVolume && st.volumes) {
-      const nextVol = st.volumes[st.activeVolIndex + 1];
+    if (st.hasNextVolume && st.navVolumes) {
+      const nextVol = st.navVolumes[st.activeVolIndex + 1];
       pendingJumpRef.current = null;
       pendingVolLandingRef.current = null;
       pendingLandingRef.current = 'top';
@@ -1811,7 +1840,7 @@ export function EbookReaderModal({
       const canNavigate =
         dir === 'next'
           ? st.chapterIdx + 1 < st.tocLen || st.hasNextVolume
-          : st.chapterIdx > 0 || (st.hasVolumes && st.activeVolIndex > 0);
+          : st.chapterIdx > 0 || st.hasPrevVolume;
       if (!canNavigate) {
         if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
         return;
@@ -1921,7 +1950,7 @@ export function EbookReaderModal({
       const canNavigate =
         dir === 'next'
           ? st.chapterIdx + 1 < st.tocLen || st.hasNextVolume
-          : st.chapterIdx > 0 || (st.hasVolumes && st.activeVolIndex > 0);
+          : st.chapterIdx > 0 || st.hasPrevVolume;
       if (!canNavigate) {
         if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
         return;
@@ -2751,7 +2780,7 @@ export function EbookReaderModal({
   const canGoPrev =
     (isPaginatedMulti && subPage > 0) ||
     chapterIdx > 0 ||
-    (hasVolumes && activeVolIndex > 0);
+    hasPrevVolume;
   const canGoNext =
     (isPaginatedMulti && subPage + 1 < subTotalPages) ||
     chapterIdx + 1 < toc.length ||
@@ -2761,7 +2790,7 @@ export function EbookReaderModal({
       ? '← 上一页'
       : chapterIdx > 0
         ? '← 上一章'
-        : hasVolumes && activeVolIndex > 0
+        : hasPrevVolume
           ? '← 上一卷'
           : isPaginatedMulti
             ? '← 上一页'
@@ -3461,31 +3490,78 @@ export function EbookReaderModal({
                 ref={tocListRef}
                 className="relative flex-1 overflow-y-auto p-2 flex flex-col gap-1"
               >
-                {tocSubTab === 'volumes' && hasVolumes && session.volumes ? (
-                  session.volumes.map((v, vIdx) => (
-                    <button
-                      key={v.id}
-                      type="button"
-                      onClick={() => {
-                        dismissDictLookup();
-                        clearEdgeFeedback();
-                        setActiveVolId(v.id);
-                        setChapterIdx(0);
-                        pendingJumpRef.current = null;
-                        pendingLandingRef.current = null;
-                        pendingVolLandingRef.current = null;
-                        setTocSubTab('chapters');
-                      }}
-                      className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
-                        v.id === activeVolId
-                          ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
-                          : 'bg-transparent border-transparent hover:border-[#f3c704]'
-                      }`}
-                      style={v.id === activeVolId ? undefined : { color: pal.fg }}
-                    >
-                      {String(vIdx + 1).padStart(2, '0')} · {v.title}
-                    </button>
-                  ))
+                {tocSubTab === 'volumes' && hasVolumes ? (
+                  <>
+                    {hasBonusVolumes && (
+                      <div
+                        className="flex gap-1.5 pb-1.5 border-b shrink-0"
+                        style={{ borderColor: pal.border }}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => setVolDrawerSection('main')}
+                          className={`ef-pressable h-[30px] px-2.5 text-[11.5px] font-bold border cursor-pointer whitespace-nowrap ${
+                            volDrawerSection === 'main'
+                              ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                              : 'bg-transparent hover:border-[#f3c704]'
+                          }`}
+                          style={
+                            volDrawerSection === 'main'
+                              ? undefined
+                              : { borderColor: pal.border, color: pal.fg }
+                          }
+                        >
+                          正篇 ({mainVolumes.length})
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setVolDrawerSection('bonus')}
+                          className={`ef-pressable h-[30px] px-2.5 text-[11.5px] font-bold border cursor-pointer whitespace-nowrap ${
+                            volDrawerSection === 'bonus'
+                              ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                              : 'bg-transparent hover:border-[#f3c704]'
+                          }`}
+                          style={
+                            volDrawerSection === 'bonus'
+                              ? undefined
+                              : { borderColor: pal.border, color: pal.fg }
+                          }
+                        >
+                          特典 ({bonusVolumes.length})
+                        </button>
+                      </div>
+                    )}
+                    {(hasBonusVolumes
+                      ? volDrawerSection === 'bonus'
+                        ? bonusVolumes
+                        : mainVolumes
+                      : allVolumes
+                    ).map((v, vIdx) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() => {
+                          dismissDictLookup();
+                          clearEdgeFeedback();
+                          setActiveVolId(v.id);
+                          setChapterIdx(0);
+                          pendingJumpRef.current = null;
+                          pendingLandingRef.current = null;
+                          pendingVolLandingRef.current = null;
+                          setTocSubTab('chapters');
+                          setDrawerTab(null);
+                        }}
+                        className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
+                          v.id === activeVolId
+                            ? 'ef-active-accent bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                            : 'bg-transparent border-transparent hover:border-[#f3c704]'
+                        }`}
+                        style={v.id === activeVolId ? undefined : { color: pal.fg }}
+                      >
+                        {String(vIdx + 1).padStart(2, '0')} · {v.title}
+                      </button>
+                    ))}
+                  </>
                 ) : (
                   toc.map(item => (
                     <button

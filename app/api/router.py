@@ -1076,6 +1076,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             chapters = []
             for cr in ch_rows:
                 cd = dict(cr)
+                cd["section"] = "bonus" if cd.get("section") == "bonus" else "main"
                 cd["is_solid"] = bool(cd["is_solid"])
                 cd.pop("is_downloaded", None)
                 chapters.append(cd)

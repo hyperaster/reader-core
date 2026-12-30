@@ -5,23 +5,24 @@ import csv
 import gzip
 import io
 import json
+import logging
 import os
 import re
 import shutil
 import sqlite3
-import subprocess
 import threading
 import time
 import unicodedata
-import urllib.error
-import urllib.request
 import zipfile
+from collections import deque
 from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Any, Callable, Iterable, Iterator
 
 from .. import config, db
-from ..suwayomi import normalize_http_url
+from ..core.stream_download import apply_github_mirror, download_file
+
+logger = logging.getLogger(__name__)
 
 _UA = "ReaderHub-Dict/1.0"
 _LANGS = ("zh", "en", "ja")
@@ -106,12 +107,12 @@ CREATE TABLE phrases (
 );
 """
 _INDEXES_SQL = """
-CREATE INDEX idx_entries_headword ON entries(headword);
-CREATE INDEX idx_entries_norm ON entries(normalized);
-CREATE INDEX idx_entries_reading ON entries(reading);
-CREATE INDEX idx_forms_form ON forms(form);
-CREATE INDEX idx_phrases_first ON phrases(first_token);
-CREATE INDEX idx_phrases_norm ON phrases(normalized);
+CREATE INDEX IF NOT EXISTS idx_entries_headword ON entries(headword);
+CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized);
+CREATE INDEX IF NOT EXISTS idx_entries_reading ON entries(reading);
+CREATE INDEX IF NOT EXISTS idx_forms_form ON forms(form);
+CREATE INDEX IF NOT EXISTS idx_phrases_first ON phrases(first_token);
+CREATE INDEX IF NOT EXISTS idx_phrases_norm ON phrases(normalized);
 """
 
 _lang_locks = {lang: threading.RLock() for lang in _LANGS}
@@ -119,7 +120,10 @@ _lang_state: dict[str, dict[str, Any]] = {
     lang: {"state": "idle", "progress_pct": 0, "stage": "", "error": ""}
     for lang in _LANGS
 }
-_download_threads: dict[str, threading.Thread | None] = {lang: None for lang in _LANGS}
+_queue_lock = threading.RLock()
+_pending_queue: deque[str] = deque()
+_active_lang: str | None = None
+_worker_thread: threading.Thread | None = None
 _stats_lock = threading.Lock()
 _stats_cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 
@@ -141,61 +145,15 @@ def _check_lang(lang: str, *, allow_all: bool = False) -> str:
     return value
 
 
-def _apply_mirror(url: str, mirror: str) -> str:
-    base = (mirror or "").strip().rstrip("/")
-    if not base or not url.startswith("https://github.com/"):
-        return url
-    prefix = base + "/"
-    return url if url.startswith(prefix) else prefix + url
-
-
-def _open(req: urllib.request.Request, proxy: str, timeout: int):
-    if proxy:
-        return urllib.request.build_opener(
-            urllib.request.ProxyHandler({"http": proxy, "https": proxy})
-        ).open(req, timeout=timeout)
-    return urllib.request.urlopen(req, timeout=timeout)
-
-
-def _stream_download(
-    url: str,
-    dst: Path,
-    proxy_url: str,
-    on_progress: Callable[[int, int], None] | None = None,
-    timeout: int = 600,
-) -> None:
-    url = normalize_http_url(
-        url, label="字典下载地址", allow_query=False, allow_private=False
-    )
-    dst.parent.mkdir(parents=True, exist_ok=True)
+def _short_error(exc: BaseException, proxy_url: str = "") -> str:
+    detail = str(exc).strip() or type(exc).__name__
     proxy = (proxy_url or "").strip()
-    if proxy.lower().startswith("socks"):
-        try:
-            subprocess.run(
-                ["curl", "-fsSL", "--proxy", proxy, "-o", str(dst), url],
-                check=True,
-                timeout=timeout,
-            )
-        except subprocess.CalledProcessError as exc:
-            raise RuntimeError(f"curl 下载失败 (exit {exc.returncode})") from exc
-        size = dst.stat().st_size
-        if on_progress:
-            on_progress(size, size)
-        return
-    req = urllib.request.Request(url, headers={"User-Agent": _UA})
-    with _open(req, proxy, timeout) as resp, dst.open("wb") as out:
-        length = resp.headers.get("Content-Length") or "0"
-        total = int(length) if str(length).isdigit() else 0
-        downloaded = 0
-        while chunk := resp.read(_CHUNK):
-            out.write(chunk)
-            downloaded += len(chunk)
-            if on_progress:
-                on_progress(downloaded, total)
-        if total > 0 and downloaded < total:
-            raise RuntimeError(
-                f"下载不完整: 已接收 {downloaded}/{total} 字节"
-            )
+    if proxy:
+        detail = detail.replace(proxy, "<proxy>")
+    detail = " ".join(detail.split())
+    if len(detail) > 140:
+        detail = detail[:137].rstrip() + "..."
+    return detail
 
 
 def _download_source(
@@ -205,32 +163,24 @@ def _download_source(
     proxy_url: str,
     mirror: str,
     on_progress: Callable[[int, int], None] | None = None,
-    retries: int = 0,
+    *,
+    max_retries: int = 5,
+    expected_kind: str = "",
 ) -> None:
-    source_url = normalize_http_url(
-        url, label="字典数据源地址", allow_query=False, allow_private=False
-    )
-    mirrored = _apply_mirror(source_url, mirror)
-    attempts = max(1, int(retries) + 1)
-    for attempt in range(attempts):
-        dst.unlink(missing_ok=True)
-        try:
-            _stream_download(mirrored, dst, proxy_url, on_progress)
-            return
-        except Exception as exc:
-            if attempt + 1 < attempts:
-                continue
-            if isinstance(exc, urllib.error.HTTPError):
-                detail = f"HTTP {exc.code}"
-            else:
-                detail = str(exc)
-            proxy = (proxy_url or "").strip()
-            if proxy:
-                detail = detail.replace(proxy, "<proxy>")
-            suffix = f" (已重试 {retries} 次)" if retries > 0 else ""
-            raise RuntimeError(
-                f"下载 {name} 失败{suffix}: {detail}"
-            ) from exc
+    try:
+        download_file(
+            url,
+            dst,
+            proxy_url=proxy_url,
+            mirror=mirror,
+            user_agent=_UA,
+            on_progress=on_progress,
+            max_retries=max_retries,
+            expected_kind=expected_kind,
+        )
+    except Exception as exc:
+        detail = _short_error(exc, proxy_url)
+        raise RuntimeError(f"下载 {name} 失败: {detail}") from exc
 
 
 def _extract_sqlite_member(archive: Path, dst: Path) -> None:
@@ -656,6 +606,7 @@ def _finalize_db(
     entry_count: int,
     sources: str,
     phrase_count: int = 0,
+    warnings: list[str] | None = None,
 ) -> None:
     conn.commit()
     _create_indexes(conn)
@@ -667,6 +618,7 @@ def _finalize_db(
         ("phrase_count", str(phrase_count)),
         ("updated_at", now),
         ("sources", sources),
+        ("warnings_json", json.dumps(warnings or [], ensure_ascii=False)),
     )
     conn.executemany(
         "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta
@@ -852,6 +804,8 @@ def build_zh_database(
     wiki_path: Path | None = None,
     kaikki_records: Iterable[dict[str, Any]] | None = None,
     kaikki_path: Path | None = None,
+    warnings: list[str] | None = None,
+    on_progress: Callable[[int, int, str], None] | None = None,
 ) -> int:
     """Build a Chinese dictionary with rich senses, examples, and phrases."""
     conn = _open_build_db(db_path)
@@ -860,6 +814,17 @@ def build_zh_database(
     entry_batch: list[tuple[Any, ...]] = []
     phrase_batch: list[tuple[Any, ...]] = []
     phrase_seen: set[str] = set()
+    last_emit = 0.0
+
+    def emit_progress(done: float, stage: str, *, force: bool = False) -> None:
+        nonlocal last_emit
+        if on_progress is None:
+            return
+        now = time.monotonic()
+        if not force and now - last_emit < 0.5:
+            return
+        last_emit = now
+        on_progress(max(0, min(100, int(done))), 100, stage)
 
     def flush() -> None:
         nonlocal phrase_count
@@ -878,25 +843,66 @@ def build_zh_database(
         phrase_batch.append(_phrase_parts(phrase, normalized, "zh"))
 
     try:
-        wiki_source = _iter_wiki_source(
+        emit_progress(0, "构建中文词典", force=True)
+        raw_wiki_source = _iter_wiki_source(
             wiki_records if wiki_records is not None else kaikki_records,
             wiki_path if wiki_path is not None else kaikki_path,
         )
-        wiki_groups = _group_wiki_records(wiki_source, "zh")
+        wiki_seen = 0
+
+        def progress_wiki_source() -> Iterator[dict[str, Any]]:
+            nonlocal wiki_seen
+            for record in raw_wiki_source:
+                wiki_seen += 1
+                if wiki_seen % 500 == 0:
+                    emit_progress(
+                        20 * min(wiki_seen / 50000.0, 0.95),
+                        "解析 Kaikki 汉语词典",
+                    )
+                yield record
+
+        wiki_groups = _group_wiki_records(
+            progress_wiki_source(), "zh"
+        )
+        emit_progress(20, "已整理 Kaikki 汉语词典", force=True)
         wiki_consumed: set[str] = set()
         sources = (
-            ("word", word_rows if word_rows is not None else (
-                _iter_json_array(word_path) if word_path is not None else ()
-            )),
-            ("ci", ci_rows if ci_rows is not None else (
-                _iter_json_array(ci_path) if ci_path is not None else ()
-            )),
-            ("idiom", idiom_rows if idiom_rows is not None else (
-                _iter_json_array(idiom_path) if idiom_path is not None else ()
-            )),
+            (
+                "word",
+                word_rows if word_rows is not None else (
+                    _iter_json_array(word_path)
+                    if word_path is not None else ()
+                ),
+                20, 45, 12000,
+            ),
+            (
+                "ci",
+                ci_rows if ci_rows is not None else (
+                    _iter_json_array(ci_path)
+                    if ci_path is not None else ()
+                ),
+                45, 68, 25000,
+            ),
+            (
+                "idiom",
+                idiom_rows if idiom_rows is not None else (
+                    _iter_json_array(idiom_path)
+                    if idiom_path is not None else ()
+                ),
+                68, 82, 25000,
+            ),
         )
-        for kind, iterable in sources:
+        for kind, iterable, start_pct, end_pct, expected in sources:
+            emit_progress(start_pct, f"构建 chinese-xinhua {kind}", force=True)
+            seen = 0
             for record in iterable:
+                seen += 1
+                if seen % 500 == 0:
+                    fraction = min(seen / float(expected), 0.95)
+                    emit_progress(
+                        start_pct + (end_pct - start_pct) * fraction,
+                        f"构建 chinese-xinhua {kind}",
+                    )
                 if not isinstance(record, dict):
                     continue
                 headword = _clean_text(
@@ -941,9 +947,20 @@ def build_zh_database(
                 count += 1
                 if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
                     flush()
-        for normalized, groups in wiki_groups.items():
-            if normalized in wiki_consumed:
-                continue
+            emit_progress(end_pct, f"已完成 chinese-xinhua {kind}", force=True)
+        wiki_entries = [
+            (normalized, groups)
+            for normalized, groups in wiki_groups.items()
+            if normalized not in wiki_consumed
+        ]
+        wiki_total = max(1, len(wiki_entries))
+        emit_progress(82, "构建 Kaikki 汉语词典词条", force=True)
+        for index, (normalized, groups) in enumerate(wiki_entries, 1):
+            if index % 500 == 0:
+                emit_progress(
+                    82 + 17 * index / wiki_total,
+                    "构建 Kaikki 汉语词典词条",
+                )
             combined: list[dict[str, Any]] = []
             is_phrase = 0
             for group in groups:
@@ -964,7 +981,11 @@ def build_zh_database(
             if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
                 flush()
         flush()
-        _finalize_db(conn, "zh", count, _SOURCES["zh"], phrase_count)
+        emit_progress(100, "中文词典构建完成", force=True)
+        _finalize_db(
+            conn, "zh", count, _SOURCES["zh"], phrase_count,
+            warnings=warnings,
+        )
         return count
     finally:
         conn.close()
@@ -1426,6 +1447,7 @@ def build_en_database(
     kaikki_paths: Iterable[Path] | None = None,
     en_records: Iterable[dict[str, Any]] | None = None,
     en_path: Path | None = None,
+    warnings: list[str] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> int:
     """Build a rich EN dictionary from ECDICT and Kaikki Wiktionary data."""
@@ -1453,6 +1475,10 @@ def build_en_database(
         count, phrase_count, phrase_seen = _build_en_base_entries(
             conn, source, wiki_groups
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized)"
+        )
+        conn.commit()
         if dict_rec is not None:
             dict_source: Iterable[dict[str, Any]] = dict_rec
         elif dict_p is not None:
@@ -1469,7 +1495,10 @@ def build_en_database(
         )
         count += added
         phrase_count += added_phrases
-        _finalize_db(conn, "en", count, _SOURCES["en"], phrase_count)
+        _finalize_db(
+            conn, "en", count, _SOURCES["en"], phrase_count,
+            warnings=warnings,
+        )
         return count
     finally:
         conn.close()
@@ -1526,10 +1555,17 @@ def _iter_kaikki_jsonl_progress(
                 stream, encoding="utf-8", errors="replace"
             )
             line_no = 0
+            last_emit = time.monotonic()
             try:
                 for line in wrapper:
                     line_no += 1
-                    if on_progress and line_no % 2000 == 0:
+                    now = time.monotonic()
+                    if (
+                        on_progress
+                        and line_no % 2000 == 0
+                        and now - last_emit >= 1.5
+                    ):
+                        last_emit = now
                         on_progress(raw.tell(), total, stage)
                     line = line.strip()
                     if not line:
@@ -1990,6 +2026,7 @@ def build_ja_database(
     kaikki_path: Path | None = None,
     en_records: Iterable[dict[str, Any]] | None = None,
     en_path: Path | None = None,
+    warnings: list[str] | None = None,
     on_progress: Callable[[int, int, str], None] | None = None,
 ) -> int:
     """Build a rich JA dictionary from Kaikki JSONL and Kanjium accents."""
@@ -2015,6 +2052,10 @@ def build_ja_database(
         count, phrase_count, phrase_seen = _build_ja_base_entries(
             conn, jp_source, zh_groups, zh_by_norm, accents
         )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized)"
+        )
+        conn.commit()
         dict_rec = (
             dict_records if dict_records is not None
             else kaikki_records if kaikki_records is not None
@@ -2042,7 +2083,10 @@ def build_ja_database(
         )
         count += added
         phrase_count += added_phrases
-        _finalize_db(conn, "ja", count, _SOURCES["ja"], phrase_count)
+        _finalize_db(
+            conn, "ja", count, _SOURCES["ja"], phrase_count,
+            warnings=warnings,
+        )
         return count
     finally:
         conn.close()
@@ -2070,10 +2114,11 @@ def _set_lang_state(
 
 def _download_language_sources(
     lang: str, proxy_url: str, mirror: str
-) -> dict[str, Any]:
+) -> tuple[dict[str, Any], list[str]]:
     directory = _dicts_dir()
     directory.mkdir(parents=True, exist_ok=True)
     prefix = directory / f".tmp_{lang}_"
+    warnings: list[str] = []
     weights = (
         {"word": 0.30, "ci": 0.30, "idiom": 0.12, "wiki": 0.28}
         if lang == "zh"
@@ -2108,26 +2153,83 @@ def _download_language_sources(
             lang, state="downloading", progress_pct=pct, stage=f"已下载 {name}"
         )
 
-    if lang == "zh":
-        specs = (
-            ("word", _ZH_URLS["word"], prefix.with_name(f".tmp_zh_word.json")),
-            ("ci", _ZH_URLS["ci"], prefix.with_name(f".tmp_zh_ci.json")),
-            ("idiom", _ZH_URLS["idiom"], prefix.with_name(f".tmp_zh_idiom.json")),
-            ("wiki", _ZH_WIKI_URL, prefix.with_name(".tmp_zh_kaikki.jsonl.gz")),
+    def required_source(
+        weight: float,
+        name: str,
+        dst: Path,
+        url: str,
+        stage: str,
+        expected_kind: str,
+    ) -> Path:
+        _download_source(
+            url, name, dst, proxy_url, mirror,
+            progress_cb(weight, stage),
+            max_retries=5,
+            expected_kind=expected_kind,
         )
-        paths: dict[str, Path] = {}
-        for key, url, dst in specs:
-            if key == "wiki":
-                stage = "下载 Kaikki 汉语词典"
-            else:
-                stage = f"下载 chinese-xinhua {dst.name.rsplit('_', 1)[-1]}"
+        finish_source(weight, stage.removeprefix("下载 "))
+        return dst
+
+    def optional_source(
+        weight: float,
+        name: str,
+        label: str,
+        dst: Path,
+        url: str,
+        expected_kind: str,
+    ) -> Path | None:
+        nonlocal completed
+        stage = f"下载 {label}"
+        try:
             _download_source(
-                url, dst.name, dst, proxy_url, mirror,
-                progress_cb(weights[key], stage), retries=1,
+                url, name, dst, proxy_url, mirror,
+                progress_cb(weight, stage),
+                max_retries=5,
+                expected_kind=expected_kind,
             )
-            finish_source(weights[key], dst.name.rsplit("_", 1)[-1])
-            paths[key] = dst
-        return paths
+        except Exception as exc:
+            logger.warning(
+                "词典 %s 跳过可选补充源 %s: %s", lang, label, exc
+            )
+            warnings.append(
+                f"已跳过 {label}（{_short_error(exc, proxy_url)}）"
+            )
+            completed += weight
+            pct = int(2 + 80 * completed / total_weight)
+            _set_lang_state(
+                lang, state="downloading", progress_pct=pct,
+                stage=f"已跳过 {label}",
+            )
+            return None
+        finish_source(weight, label)
+        return dst
+
+    if lang == "zh":
+        required = (
+            ("word", ".tmp_zh_word.json"),
+            ("ci", ".tmp_zh_ci.json"),
+            ("idiom", ".tmp_zh_idiom.json"),
+        )
+        paths: dict[str, Any] = {}
+        for key, filename in required:
+            dst = directory / filename
+            paths[key] = required_source(
+                weights[key],
+                dst.name,
+                dst,
+                _ZH_URLS[key],
+                f"下载 chinese-xinhua {key}",
+                "json",
+            )
+        paths["wiki"] = optional_source(
+            weights["wiki"],
+            ".tmp_zh_kaikki.jsonl.gz",
+            "Kaikki 汉语词典",
+            directory / ".tmp_zh_kaikki.jsonl.gz",
+            _ZH_WIKI_URL,
+            "gzip",
+        )
+        return paths, warnings
 
     if lang == "en":
         last_error = ""
@@ -2139,7 +2241,8 @@ def _download_language_sources(
                 _download_source(
                     url, name, dst, proxy_url, mirror,
                     progress_cb(weights["ecdict"], stage),
-                    retries=1 if name.endswith(".zip") else 0,
+                    max_retries=5,
+                    expected_kind="zip" if name.endswith(".zip") else "text",
                 )
                 if name.endswith(".zip"):
                     sqlite_path = prefix.with_name(".tmp_en_stardict.db")
@@ -2151,7 +2254,7 @@ def _download_language_sources(
                     finish_source(weights["ecdict"], name)
                 break
             except Exception as exc:
-                last_error = str(exc)
+                last_error = _short_error(exc, proxy_url)
                 _set_lang_state(
                     lang, state="downloading", progress_pct=2,
                     stage=f"{name} 不可用，尝试下一数据源",
@@ -2159,50 +2262,67 @@ def _download_language_sources(
                 continue
         if not result:
             raise RuntimeError(last_error or "ECDICT 数据源全部不可用")
-        wiki_dst = prefix.with_name(".tmp_en_zhwiktionary.jsonl.gz")
-        _download_source(
-            _EN_ZH_WIKI_URL, wiki_dst.name, wiki_dst, proxy_url, mirror,
-            progress_cb(weights["zhwiki"], "下载 Kaikki 英语中文词典"),
-            retries=1,
+        result["zhwiki"] = optional_source(
+            weights["zhwiki"],
+            ".tmp_en_zhwiktionary.jsonl.gz",
+            "Kaikki 英语中文词典",
+            prefix.with_name(".tmp_en_zhwiktionary.jsonl.gz"),
+            _EN_ZH_WIKI_URL,
+            "gzip",
         )
-        finish_source(weights["zhwiki"], wiki_dst.name.rsplit("_", 1)[-1])
-        dict_dst = prefix.with_name(".tmp_en_kaikki.jsonl.gz")
-        _download_source(
-            _EN_DICT_URL, dict_dst.name, dict_dst, proxy_url, mirror,
-            progress_cb(weights["dict"], "下载 Kaikki 英语词典 (534 MB)"),
-            retries=1,
+        result["dict"] = optional_source(
+            weights["dict"],
+            ".tmp_en_kaikki.jsonl.gz",
+            "Kaikki 英语词典 (534 MB)",
+            prefix.with_name(".tmp_en_kaikki.jsonl.gz"),
+            _EN_DICT_URL,
+            "gzip",
         )
-        finish_source(weights["dict"], dict_dst.name.rsplit("_", 1)[-1])
-        result["zhwiki"] = wiki_dst
-        result["dict"] = dict_dst
-        return result
+        return result, warnings
 
-    specs = (
-        ("jp", _JA_JP_URL, prefix.with_name(".tmp_ja_jawiktionary.jsonl.gz"),
-         "下载 Kaikki 日语日日词典", 1),
-        ("zh", _JA_ZH_URL, prefix.with_name(".tmp_ja_zhwiktionary.jsonl.gz"),
-         "下载 Kaikki 中日词典", 1),
-        ("dict", _JA_EN_DICT_URL,
-         prefix.with_name(".tmp_ja_enwiktionary.jsonl.gz"),
-         "下载 Kaikki 日语英语词典", 1),
-        ("accents", _JA_ACCENTS_URL, prefix.with_name(".tmp_ja_kanjium.txt"),
-         "下载 Kanjium 声调词典", 1),
-    )
-    paths = {}
-    for key, url, dst, stage, retries in specs:
-        _download_source(
-            url, dst.name, dst, proxy_url, mirror,
-            progress_cb(weights[key], stage), retries=retries,
+    jp_dst = prefix.with_name(".tmp_ja_jawiktionary.jsonl.gz")
+    paths = {
+        "jp": required_source(
+            weights["jp"],
+            jp_dst.name,
+            jp_dst,
+            _JA_JP_URL,
+            "下载 Kaikki 日语日日词典",
+            "gzip",
         )
-        finish_source(weights[key], dst.name.rsplit("_", 1)[-1])
-        paths[key] = dst
-    return paths
+    }
+    paths["zh"] = optional_source(
+        weights["zh"],
+        ".tmp_ja_zhwiktionary.jsonl.gz",
+        "Kaikki 中日词典",
+        prefix.with_name(".tmp_ja_zhwiktionary.jsonl.gz"),
+        _JA_ZH_URL,
+        "gzip",
+    )
+    paths["dict"] = optional_source(
+        weights["dict"],
+        ".tmp_ja_enwiktionary.jsonl.gz",
+        "Kaikki 日语英语词典",
+        prefix.with_name(".tmp_ja_enwiktionary.jsonl.gz"),
+        _JA_EN_DICT_URL,
+        "gzip",
+    )
+    paths["accents"] = optional_source(
+        weights["accents"],
+        ".tmp_ja_kanjium.txt",
+        "Kanjium 声调词典",
+        prefix.with_name(".tmp_ja_kanjium.txt"),
+        _JA_ACCENTS_URL,
+        "text",
+    )
+    return paths, warnings
 
 
 def _dict_worker(lang: str) -> None:
     directory = _dicts_dir()
     tmp_db = directory / f".tmp_{lang}.db"
     final_path = _dict_path(lang)
+    proxy_url = ""
     try:
         settings = db.get_settings()
         proxy_url = (
@@ -2215,7 +2335,9 @@ def _dict_worker(lang: str) -> None:
             lang, state="downloading", progress_pct=2,
             stage="准备下载字词典数据源", error="",
         )
-        sources = _download_language_sources(lang, proxy_url, mirror)
+        sources, warnings = _download_language_sources(
+            lang, proxy_url, mirror
+        )
         _set_lang_state(
             lang, state="building", progress_pct=85,
             stage="构建 SQLite 离线词典",
@@ -2235,32 +2357,38 @@ def _dict_worker(lang: str) -> None:
                 word_path=sources["word"],
                 ci_path=sources["ci"],
                 idiom_path=sources["idiom"],
-                wiki_path=sources["wiki"],
+                wiki_path=sources.get("wiki"),
+                warnings=warnings,
+                on_progress=build_progress,
             )
         elif lang == "en":
+            common = {
+                "wiki_path": sources.get("zhwiki"),
+                "dict_path": sources.get("dict"),
+                "warnings": warnings,
+                "on_progress": build_progress,
+            }
             if sources.get("sqlite") is not None:
                 count = build_en_database(
                     tmp_db,
                     sqlite_path=sources["sqlite"],
-                    wiki_path=sources["zhwiki"],
-                    dict_path=sources["dict"],
-                    on_progress=build_progress,
+                    **common,
                 )
             else:
                 count = build_en_database(
                     tmp_db,
                     csv_path=sources["csv"],
-                    wiki_path=sources["zhwiki"],
-                    dict_path=sources["dict"],
-                    on_progress=build_progress,
+                    **common,
                 )
         else:
+            zh_path = sources.get("zh")
             count = build_ja_database(
                 tmp_db,
                 jp_path=sources["jp"],
-                zh_paths=(sources["zh"],),
-                accents_path=sources["accents"],
-                dict_path=sources["dict"],
+                zh_paths=(zh_path,) if zh_path is not None else (),
+                accents_path=sources.get("accents"),
+                dict_path=sources.get("dict"),
+                warnings=warnings,
                 on_progress=build_progress,
             )
         if count <= 0:
@@ -2276,7 +2404,8 @@ def _dict_worker(lang: str) -> None:
             lang, state="ready", progress_pct=100, stage="ready", error=""
         )
     except Exception as exc:
-        message = str(exc).strip() or type(exc).__name__
+        logger.exception("构建 %s 词典失败", lang)
+        message = _short_error(exc, proxy_url)
         _set_lang_state(
             lang, state="error", progress_pct=0, stage="error",
             error=f"安装词典失败: {message}",
@@ -2294,7 +2423,12 @@ def _read_db_stats(lang: str) -> dict[str, Any]:
     try:
         stat = path.stat()
     except OSError:
-        return {"entry_count": 0, "size_bytes": 0, "updated_at": 0}
+        return {
+            "entry_count": 0,
+            "size_bytes": 0,
+            "updated_at": 0,
+            "warnings": [],
+        }
     identity = (stat.st_mtime_ns, stat.st_size)
     key = str(path)
     with _stats_lock:
@@ -2303,6 +2437,7 @@ def _read_db_stats(lang: str) -> dict[str, Any]:
             return dict(cached[1])
     entry_count = 0
     updated_at = int(stat.st_mtime)
+    warnings: list[str] = []
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
@@ -2320,16 +2455,55 @@ def _read_db_stats(lang: str) -> dict[str, Any]:
                 updated_at = int(meta.get("updated_at") or updated_at)
             except ValueError:
                 pass
+            raw_warnings = meta.get("warnings_json")
+            if raw_warnings:
+                try:
+                    decoded = json.loads(raw_warnings)
+                except (TypeError, ValueError):
+                    decoded = []
+                if isinstance(decoded, list):
+                    warnings = [
+                        item for item in decoded if isinstance(item, str)
+                    ]
     except sqlite3.Error:
         pass
     result = {
         "entry_count": entry_count,
         "size_bytes": stat.st_size,
         "updated_at": updated_at,
+        "warnings": warnings,
     }
     with _stats_lock:
         _stats_cache[key] = (identity, dict(result))
     return result
+
+
+def _is_lang_active_or_queued(lang: str) -> bool:
+    with _queue_lock:
+        return _active_lang == lang or lang in _pending_queue
+
+
+def _queue_worker() -> None:
+    global _active_lang, _worker_thread
+    while True:
+        with _queue_lock:
+            if not _pending_queue:
+                _worker_thread = None
+                return
+            lang = _pending_queue.popleft()
+            _active_lang = lang
+        try:
+            _dict_worker(lang)
+        except Exception as exc:
+            logger.exception("构建 %s 词典失败", lang)
+            _set_lang_state(
+                lang, state="error", progress_pct=0, stage="error",
+                error=f"安装词典失败: {_short_error(exc)}",
+            )
+        finally:
+            with _queue_lock:
+                if _active_lang == lang:
+                    _active_lang = None
 
 
 def get_status() -> dict[str, dict[str, Any]]:
@@ -2340,19 +2514,25 @@ def get_status() -> dict[str, dict[str, Any]]:
         installed = path.is_file()
         stats = _read_db_stats(lang) if installed else {
             "entry_count": 0, "size_bytes": 0, "updated_at": 0,
+            "warnings": [],
         }
-        with _lang_locks[lang]:
-            info = dict(_lang_state[lang])
-            thread = _download_threads.get(lang)
-            active = bool(thread and thread.is_alive())
-            if not active and info["state"] in _ACTIVE_STATES:
-                info["state"] = "error" if info.get("error") else "idle"
-            if installed and info["state"] == "idle":
-                info.update(state="ready", progress_pct=100, stage="ready")
-            if not installed and info["state"] == "ready":
-                info.update(state="idle", progress_pct=0, stage="")
-            if info["state"] == "ready":
-                info.update(progress_pct=100, stage="ready")
+        with _queue_lock:
+            active = _is_lang_active_or_queued(lang)
+            with _lang_locks[lang]:
+                info = dict(_lang_state[lang])
+                if active and info["state"] == "idle":
+                    info.update(
+                        state="downloading", progress_pct=0,
+                        stage="排队等待下载...", error="",
+                    )
+                if not active and info["state"] in _ACTIVE_STATES:
+                    info["state"] = "error" if info.get("error") else "idle"
+                if installed and info["state"] == "idle":
+                    info.update(state="ready", progress_pct=100, stage="ready")
+                if not installed and info["state"] == "ready":
+                    info.update(state="idle", progress_pct=0, stage="")
+                if info["state"] == "ready":
+                    info.update(progress_pct=100, stage="ready")
         result[lang] = {
             "lang": lang,
             "label": _LABELS[lang],
@@ -2365,40 +2545,47 @@ def get_status() -> dict[str, dict[str, Any]]:
             "updated_at": int(stats["updated_at"]),
             "error": str(info.get("error") or ""),
             "sources": _SOURCES[lang],
+            "warnings": list(stats.get("warnings") or []),
         }
     return result
 
 
 def trigger_download(lang: str) -> dict[str, dict[str, Any]]:
     """Start background dictionary downloads idempotently and return status."""
+    global _worker_thread
     value = _check_lang(lang, allow_all=True)
-    targets = _LANGS if value == "all" else (value,)
-    for item in targets:
-        with _lang_locks[item]:
-            thread = _download_threads.get(item)
-            if (
-                (thread is not None and thread.is_alive())
-                or _lang_state[item]["state"] in _ACTIVE_STATES
-            ):
+    targets = ("zh", "ja", "en") if value == "all" else (value,)
+    with _queue_lock:
+        for item in targets:
+            if _is_lang_active_or_queued(item):
                 continue
-            _lang_state[item].update(
-                state="downloading", progress_pct=0, stage="queued", error=""
-            )
+            _pending_queue.append(item)
+            with _lang_locks[item]:
+                _lang_state[item].update(
+                    state="downloading", progress_pct=0,
+                    stage="排队等待下载...", error="",
+                )
+        if _pending_queue and (
+            _worker_thread is None or not _worker_thread.is_alive()
+        ):
             thread = threading.Thread(
-                target=_dict_worker,
-                args=(item,),
+                target=_queue_worker,
                 daemon=True,
-                name=f"reader-dict-{item}",
+                name="reader-dict-queue",
             )
-            _download_threads[item] = thread
+            _worker_thread = thread
             try:
                 thread.start()
             except Exception as exc:
-                _download_threads[item] = None
-                _lang_state[item].update(
-                    state="error", progress_pct=0, stage="error",
-                    error=f"启动词典下载线程失败: {exc}",
-                )
+                _worker_thread = None
+                failed = list(_pending_queue)
+                _pending_queue.clear()
+                for item in failed:
+                    with _lang_locks[item]:
+                        _lang_state[item].update(
+                            state="error", progress_pct=0, stage="error",
+                            error=f"启动词典下载线程失败: {exc}",
+                        )
                 raise RuntimeError("启动词典下载线程失败") from exc
     return get_status()
 
@@ -2408,24 +2595,20 @@ def delete_dict(lang: str) -> dict[str, dict[str, Any]]:
     value = _check_lang(lang)
     directory = _dicts_dir()
     path = _dict_path(value)
-    with _lang_locks[value]:
-        thread = _download_threads.get(value)
-        if (
-            (thread is not None and thread.is_alive())
-            or _lang_state[value]["state"] in _ACTIVE_STATES
-        ):
+    with _queue_lock:
+        if _is_lang_active_or_queued(value):
             raise ValueError("词典正在下载或构建，无法删除")
-        for suffix in ("", "-wal", "-shm"):
-            Path(f"{path}{suffix}").unlink(missing_ok=True)
-        for tmp in directory.glob(f".tmp_{value}*"):
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
-        _download_threads[value] = None
-        _lang_state[value] = {
-            "state": "idle", "progress_pct": 0, "stage": "", "error": ""
-        }
+        with _lang_locks[value]:
+            for suffix in ("", "-wal", "-shm"):
+                Path(f"{path}{suffix}").unlink(missing_ok=True)
+            for tmp in directory.glob(f".tmp_{value}*"):
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+            _lang_state[value] = {
+                "state": "idle", "progress_pct": 0, "stage": "", "error": ""
+            }
     with _stats_lock:
         _stats_cache.pop(str(path), None)
     return get_status()
