@@ -487,7 +487,7 @@ def _dict_worker(lang: str) -> None:
             detail = _short_error(exc, proxy_url)
             if "404" in detail:
                 raise RuntimeError(
-                    "词典发布清单中未找到该语种数据包，请稍后重试"
+                    "词典发布清单不存在或暂无权限访问，请稍后重试"
                 ) from exc
             raise RuntimeError(f"获取词典清单失败: {detail}") from exc
         try:

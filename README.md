@@ -9,6 +9,7 @@ RUNTIME    :: PYTHON 3.12 + SQLITE + REACT 19
 [![IMAGE](https://img.shields.io/badge/DOCKER_HUB-reader--core-F3C704?style=flat-square&labelColor=191919)](https://hub.docker.com/r/hyperastra/reader-core)
 [![ARCH](https://img.shields.io/badge/PLATFORM-amd64_%7C_arm64-191919?style=flat-square&labelColor=35373C)](https://github.com/hyperaster/reader-core/actions)
 [![UI](https://img.shields.io/badge/WEBUI-Endfield_x_PRTS-00FFA2?style=flat-square&labelColor=191919)](#01--overview)
+[![LICENSE](https://img.shields.io/badge/LICENSE-MIT-191919?style=flat-square&labelColor=35373C)](LICENSE)
 
 > 自托管漫画与文书总书库、统一订阅书架与可扩展云端书源阅读终端（**READER HUB**）。基于 Python 3.12 + SQLite 与 React 19 构建，兼容全格式本地漫画与电子书归档，内置双模全屏阅读器、自托管中文字体与多用户权限隔离。
 
@@ -22,7 +23,7 @@ RUNTIME    :: PYTHON 3.12 + SQLITE + REACT 19
 - **统一订阅书架与多用户 RBAC**：统一 `默认书架 / 在读 / 已读` 内置书架与自建书架分组，支持 `批量移出`、删除书架、独立阅读进度记忆与管理员/普通读者权限隔离。
 - **双模全屏阅读器**：
   - **图像阅读器**：支持 RTL/LTR 单双页、条漫模式、鼠标拖拽平移、`25%` 线性缩放步进、旋转与视图三组工具栏、纵向留白（`0-20px`）与两侧留白（`0-10%`）滑块，以及 `80%` / `90%` / `100%` 转码画质档位。
-  - **EPUB / TXT 阅读器**：原生 `scrollLeft` 分页消除缩放模糊，支持单双栏、连续滚动与竖排滚轮横向翻页；内置 5 款自托管开源分片 WOFF2 字体（思源黑体 / 思源宋体 / 霞鹜文楷 / 朱雀仿宋 / 寒蝉全圆）；支持段落级书签与过滤、全书搜索高亮定位、内部目录跳转及字号/行距/段距/边距独立调节。
+  - **EPUB / TXT 阅读器**：原生 `scrollLeft` 分页消除缩放模糊，支持单双栏、连续滚动与竖排滚轮横向翻页；内置 5 款自托管开源分片 WOFF2 字体（思源黑体 / 思源宋体 / 霞鹜文楷 / 朱雀仿宋 / 寒蝉全圆）；支持段落级书签与过滤、全书搜索高亮定位、内部目录跳转、离线中/英/日三语划词词典（由 GitHub Actions 预构建并发布于 `dicts-latest` Release，Schema v3）及字号/行距/段距/边距独立调节。
 
 ---
 
@@ -56,3 +57,9 @@ services:
 | `LIBRARY_DIR` | `/LIBRARY` | 默认本地漫画与文书根目录 |
 
 启动后访问 `http://<host>:11050`，首次打开按初始化向导创建首个管理员账号即可开始添加书库与扫描索引。
+
+---
+
+## 03 // LICENSE
+
+本项目采用 [MIT License](LICENSE) 开源发布。
