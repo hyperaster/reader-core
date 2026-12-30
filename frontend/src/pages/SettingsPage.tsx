@@ -6,9 +6,6 @@ import {
   type CardDensity,
   type DictLang,
   type DictPackStatus,
-  type EbookViewMode,
-  type ImageReaderDir,
-  type ImageReaderMode,
   type LibraryRootConfig,
   type ScanStatus,
   type ScrapeStatus,
@@ -40,39 +37,15 @@ interface SettingsPageProps {
   onLibraryChanged: () => void;
 }
 
-function normalizeImageMode(raw?: string, fallback: ImageReaderMode = 'single'): ImageReaderMode {
-  if (raw === 'spread' || raw === 'rtl_spread' || raw === 'ltr_spread') return 'spread';
-  if (raw === 'webtoon' || raw === 'webtoon_gap' || raw === 'single') return raw;
-  return fallback;
-}
-
-function normalizeReaderDir(rawDir?: string, rawMode?: string): ImageReaderDir {
-  if (rawDir === 'ltr' || rawDir === 'rtl') return rawDir;
-  if (rawMode === 'ltr' || rawMode === 'ltr_spread') return 'ltr';
-  return 'rtl';
-}
-
-const IMAGE_MODE_OPTIONS = [
-  { value: 'single', label: '单页翻阅' },
-  { value: 'spread', label: '双页对开' },
-  { value: 'webtoon', label: '纵向连续' },
-  { value: 'webtoon_gap', label: '纵向留白' },
-];
-
-const EBOOK_MODE_OPTIONS = [
-  { value: 'paginated', label: '分页翻阅' },
-  { value: 'scroll', label: '连续滚动' },
-];
-
 const DICT_ROWS: Array<{
   lang: DictLang;
   code: string;
   label: string;
   coverage: string;
 }> = [
-  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '中文释义 + 拼音' },
-  { lang: 'en', code: 'EN', label: '英语双解词典', coverage: '英中双解 + 英英 + IPA' },
-  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '日日 + 中日 + 假名声调' },
+  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '现代汉语释义、拼音与成语例句' },
+  { lang: 'en', code: 'EN', label: '英语词典', coverage: '英中双解、英英释义、音标、例句与固定短语' },
+  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '日日释义、中日释义、假名声调、例句与惯用句' },
 ];
 
 const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
@@ -131,15 +104,6 @@ const DIAGNOSTIC_TOOLS: Array<{ key: string; aliases: string[]; label: string }>
   { key: 'suwayomi', aliases: ['suwayomi'], label: 'SUWAYOMI' },
 ];
 
-const IMPORT_COUNT_LABELS: Record<string, string> = {
-  shelves: '书架',
-  shelf_items: '书架条目',
-  items: '条目',
-  progress: '阅读进度',
-  bookmarks: '书签',
-  history: '阅读历史',
-};
-
 function resolveDiagnosticTool(
   tools: Record<string, boolean | string>,
   aliases: string[],
@@ -177,7 +141,7 @@ function formatMegabytes(mb: number): string {
 function formatSuwayomiStage(stage?: string): string {
   const text = String(stage || '').toLowerCase();
   if (text.includes('jre') || text.includes('java') || text.includes('temurin')) return '正在下载 JRE 21';
-  return '正在下载 Suwayomi 内核';
+  return '正在下载 SUWAYOMI 内核';
 }
 
 function formatSuwayomiMb(bytes?: number): string {
@@ -186,15 +150,15 @@ function formatSuwayomiMb(bytes?: number): string {
 }
 
 function formatDictBadge(pack?: DictPackStatus): { text: string; tone: string } {
-  if (!pack) return { text: 'NOT INSTALLED', tone: '' };
+  if (!pack) return { text: 'UNINSTALLED', tone: '' };
   if (pack.state === 'downloading') {
     const pct = Math.max(0, Math.min(100, Math.round(Number(pack.progress_pct) || 0)));
     return { text: `DOWNLOADING ${pct}%`, tone: 'warn' };
   }
   if (pack.state === 'building') return { text: 'BUILDING', tone: 'warn' };
-  if (pack.state === 'error') return { text: 'ERROR', tone: 'err' };
+  if (pack.state === 'error') return { text: 'ERROR', tone: 'danger' };
   if (pack.state === 'ready' || pack.installed) return { text: 'READY', tone: 'ok' };
-  return { text: 'NOT INSTALLED', tone: '' };
+  return { text: 'UNINSTALLED', tone: '' };
 }
 
 export function SettingsPage({
@@ -226,8 +190,6 @@ export function SettingsPage({
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [resettingScrape, setResettingScrape] = useState(false);
-  const [exportingUserData, setExportingUserData] = useState(false);
-  const [importingUserData, setImportingUserData] = useState(false);
   const [dicts, setDicts] = useState<Record<DictLang, DictPackStatus> | null>(null);
   const [dictAction, setDictAction] = useState<string | null>(null);
   const [dictRefreshing, setDictRefreshing] = useState(false);
@@ -259,7 +221,6 @@ export function SettingsPage({
   const dictPollingRef = useRef(false);
   const prefSeqRef = useRef(0);
   const prefDraftRef = useRef<Partial<AppSettings>>({});
-  const importInputRef = useRef<HTMLInputElement>(null);
   const dirtyPanelRef = useRef<Record<string, boolean>>(dirtyPanel);
   dirtyPanelRef.current = dirtyPanel;
   const hasDirty = Object.values(dirtyPanel).some(Boolean);
@@ -340,6 +301,13 @@ export function SettingsPage({
   const anyDictBusy = Boolean(
     dicts &&
       Object.values(dicts).some(pack => pack.state === 'downloading' || pack.state === 'building'),
+  );
+  const allDictsReady = Boolean(
+    dicts &&
+      DICT_ROWS.every(row => {
+        const pack = dicts[row.lang];
+        return Boolean(pack?.installed || pack?.state === 'ready');
+      }),
   );
 
   useEffect(() => {
@@ -469,56 +437,6 @@ export function SettingsPage({
     }
   };
 
-  const handleExportUserData = async () => {
-    setExportingUserData(true);
-    try {
-      const payload = await api.exportUserData();
-      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
-      const url = URL.createObjectURL(blob);
-      const link = document.createElement('a');
-      link.href = url;
-      link.download = 'readerhub-backup.json';
-      document.body.appendChild(link);
-      link.click();
-      link.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 1000);
-      toast('已导出书架与进度');
-    } catch (e) {
-      toast(e instanceof Error ? e.message : String(e));
-    } finally {
-      setExportingUserData(false);
-    }
-  };
-
-  const handleImportUserData = async (file: File) => {
-    setImportingUserData(true);
-    try {
-      const text = await file.text();
-      const parsed: unknown = JSON.parse(text);
-      if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('备份文件内容无效，请选择 READERHUB-BACKUP.JSON。');
-      }
-      const res = await api.importUserData(parsed as Record<string, unknown>);
-      const counts = Object.entries(res.imported || {})
-        .filter(([, value]) => typeof value === 'number')
-        .map(([key, value]) => `${IMPORT_COUNT_LABELS[key] || key} ${value}`);
-      toast(counts.length > 0 ? `导入完成：${counts.join(' · ')}` : '个人数据已导入');
-      onLibraryChanged();
-      await load();
-    } catch (e) {
-      const message =
-        e instanceof SyntaxError
-          ? '备份文件不是有效的 JSON 文件。'
-          : e instanceof Error
-            ? e.message
-            : String(e);
-      toast(message);
-    } finally {
-      setImportingUserData(false);
-      if (importInputRef.current) importInputRef.current.value = '';
-    }
-  };
-
   const handleDictRefresh = async () => {
     if (dictRefreshing) return;
     setDictRefreshing(true);
@@ -534,7 +452,7 @@ export function SettingsPage({
       setDicts(res.dicts);
       toast(
         lang === 'all'
-          ? '已开始安装三语离线词典'
+          ? '已开始下载三语离线词典'
           : `${lang.toUpperCase()} 离线词典下载任务已启动`,
       );
     } catch (e) {
@@ -550,7 +468,7 @@ export function SettingsPage({
       DICT_ROWS.find(row => row.lang === lang)?.label || dicts?.[lang]?.label || lang.toUpperCase();
     const ok = await confirm({
       title: '卸载离线词典',
-      message: `确认卸载「${label}」？卸载后将删除 /data/dicts/ 中的对应词典文件，可随时重新安装。`,
+      message: `确认卸载「${label}」？卸载后将删除服务端数据目录中的对应词典文件，可随时重新安装。`,
       confirmLabel: '确认卸载',
       danger: true,
     });
@@ -663,7 +581,7 @@ export function SettingsPage({
   const handleSuwayomiTest = async (payload?: { url?: string; auth_user?: string; auth_pass?: string }) => {
     if (suwayomiBusy !== null) return;
     setSuwayomiBusy('test');
-    setSuwayomiTestMsg({ kind: '', text: '正在测试 Suwayomi 连接...' });
+    setSuwayomiTestMsg({ kind: '', text: '正在测试 SUWAYOMI 连接...' });
     try {
       const res = await api.suwayomiTest(payload);
       const detail = [
@@ -687,13 +605,13 @@ export function SettingsPage({
   const handleSuwayomiUninstall = async () => {
     if (suwayomiBusy !== null) return;
     const ok = await confirm({
-      title: '卸载 Suwayomi 内核',
-      message: '确认卸载内置 Suwayomi 内核与 JRE 21 运行时？云端书库收藏与阅读进度将保留。',
+      title: '卸载 SUWAYOMI 内核',
+      message: '确认卸载内置 SUWAYOMI 内核与 JRE 21 运行时？云端书库收藏与阅读进度将保留。',
       confirmLabel: '确认卸载',
       danger: true,
     });
     if (!ok) return;
-    await runSuwayomiAction('uninstall', () => api.suwayomiUninstall(false), 'Suwayomi 内核已卸载');
+    await runSuwayomiAction('uninstall', () => api.suwayomiUninstall(false), 'SUWAYOMI 内核已卸载');
   };
 
   const triggerScan = async (force: boolean, scrape = false) => {
@@ -813,12 +731,6 @@ export function SettingsPage({
   const rawQuality = String(form.transcode_quality || 'standard');
   const tcQuality: TranscodeQuality =
     rawQuality === 'high' || rawQuality === 'lossless' ? rawQuality : 'standard';
-  const localMangaMode = normalizeImageMode(form.default_local_manga_mode || form.default_reader_mode, 'single');
-  const cloudMangaMode = normalizeImageMode(form.default_cloud_manga_mode || form.default_reader_mode, 'webtoon');
-  const readerDir = normalizeReaderDir(form.default_reader_dir, form.default_reader_mode);
-  const epubMode = (form.default_epub_mode || form.default_ebook_mode || 'paginated') as EbookViewMode;
-  const txtMode = (form.default_txt_mode || form.default_ebook_mode || 'paginated') as EbookViewMode;
-  const pdfMode = normalizeImageMode(form.default_pdf_mode, 'single');
 
   const tcQualityLabel: Record<TranscodeQuality, string> = {
     standard: '80% 省流',
@@ -830,7 +742,7 @@ export function SettingsPage({
     <section className="ef-anim-page w-full flex flex-col gap-4">
       <HeroBanner
         kicker="SECTOR 04 // SYSTEM CONTROL CENTER"
-        title="SETTINGS // 系统控制台"
+        title="SETTINGS // 系统设置"
         desc="统一管理界面显示、阅读转码、网络代理、扫盘刮削、通知推送与账号权限。"
       />
 
@@ -855,9 +767,9 @@ export function SettingsPage({
           />
         ) : (
           <KpiCard
-            label="READER MODE // 默认阅读模式"
-            value={IMAGE_MODE_OPTIONS.find(opt => opt.value === localMangaMode)?.label || '单页翻阅'}
-            sub={`默认翻页 · ${readerDir === 'rtl' ? '从右至左' : '从左至右'}`}
+            label="LAYOUT // 浏览布局"
+            value={form.browse_layout === 'waterfall' ? '瀑布流' : '分页模式'}
+            sub={`每页加载 ${Number(form.page_size) || 30} 部`}
             tone="default"
           />
         )}
@@ -1014,8 +926,8 @@ export function SettingsPage({
               title="开启云端书库功能"
               desc={
                 <>
-                  <div>开启：启用 Suwayomi 云端书库内核、扩展仓库与云端追更功能，顶部显示「云端书源」入口。</div>
-                  <div>关闭：停用云端书库并自动停止内置 Suwayomi 内核进程，仅保留本地书库。</div>
+                  <div>开启：启用 SUWAYOMI 云端书库内核、扩展仓库与云端追更功能，顶部显示「云端书源」入口。</div>
+                  <div>关闭：停用云端书库并自动停止内置 SUWAYOMI 内核进程，仅保留本地书库。</div>
                 </>
               }
               control={
@@ -1029,11 +941,11 @@ export function SettingsPage({
             {Boolean(form.cloud_enabled) && (
               <>
                 <PrefRow
-                  title="下载并托管 Suwayomi 内核"
+                  title="托管云端内核"
                   desc={
                     <>
-                      <div>开启：自动拉取最新 Suwayomi-Server 内核（缺失 Java 21 时一并拉取 Temurin JRE 21）并在本容器内自动托管运行。</div>
-                      <div>关闭：不下载内置内核，直接连接已部署的外部 Suwayomi 服务。</div>
+                      <div>开启：自动拉取最新 SUWAYOMI-Server 内核（缺失 Java 21 时一并拉取 Temurin JRE 21）并在本容器内自动托管运行。</div>
+                      <div>关闭：不下载内置内核，直接连接已部署的外部 SUWAYOMI 服务。</div>
                     </>
                   }
                   control={
@@ -1092,12 +1004,12 @@ export function SettingsPage({
                       </div>
                     ) : suwayomiStatus?.state === 'external' ? (
                       <div className="ef-telemetry ok">
-                        {`EXTERNAL · ${suwayomiStatus.endpoint || '外部 Suwayomi 服务'}`}
+                        {`EXTERNAL · ${suwayomiStatus.endpoint || '外部 SUWAYOMI 服务'}`}
                       </div>
                     ) : suwayomiStatus?.state === 'disabled' ? (
                       <div className="ef-telemetry">内核已停用 · 开启云端书库后自动启用。</div>
                     ) : (
-                      <div className="ef-telemetry">正在读取 Suwayomi 内核状态...</div>
+                      <div className="ef-telemetry">正在读取 SUWAYOMI 内核状态...</div>
                     )}
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -1125,7 +1037,7 @@ export function SettingsPage({
                       />
                       <div className="md:col-span-2">
                         <Field
-                          label="GitHub 下载镜像"
+                          label="镜像加速前缀"
                           optional
                           value={form.suwayomi_github_mirror || ''}
                           onChange={e =>
@@ -1145,7 +1057,7 @@ export function SettingsPage({
                           void runSuwayomiAction(
                             'download',
                             () => api.suwayomiDownload(),
-                            '已开始下载 Suwayomi 内核',
+                            '已开始下载 SUWAYOMI 内核',
                           )
                         }
                       >
@@ -1162,7 +1074,7 @@ export function SettingsPage({
                                 void runSuwayomiAction(
                                   'restart',
                                   () => api.suwayomiRestart(),
-                                  '正在重启 Suwayomi 内核',
+                                  '正在重启 SUWAYOMI 内核',
                                 )
                               }
                             >
@@ -1176,7 +1088,7 @@ export function SettingsPage({
                                 void runSuwayomiAction(
                                   'stop',
                                   () => api.suwayomiStop(),
-                                  'Suwayomi 内核已停止',
+                                  'SUWAYOMI 内核已停止',
                                 )
                               }
                             >
@@ -1192,7 +1104,7 @@ export function SettingsPage({
                               void runSuwayomiAction(
                                 'start',
                                 () => api.suwayomiStart(),
-                                '正在启动 Suwayomi 内核',
+                                '正在启动 SUWAYOMI 内核',
                               )
                             }
                           >
@@ -1205,7 +1117,7 @@ export function SettingsPage({
                         disabled={suwayomiBusy !== null}
                         onClick={() => void handleSuwayomiTest()}
                       >
-                        {suwayomiBusy === 'test' ? '测试中...' : '测试连接'}
+                        {suwayomiBusy === 'test' ? '测试中...' : '▶ 测试连接'}
                       </Button>
                       {suwayomiStatus?.installed && (
                         <Button
@@ -1224,16 +1136,16 @@ export function SettingsPage({
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                       <div className="md:col-span-2">
                         <Field
-                          label="外部 Suwayomi 地址"
+                          label="外部服务地址"
                           value={form.suwayomi_external_url || ''}
                           onChange={e =>
                             patchAdminField('cloud', 'suwayomi_external_url', e.target.value)
                           }
-                          hint="填写外部 Suwayomi 服务根地址。"
+                          hint="填写外部 SUWAYOMI 服务根地址。"
                         />
                       </div>
                       <Field
-                        label="Basic Auth 用户名"
+                        label="认证用户名"
                         optional
                         value={form.suwayomi_auth_user || ''}
                         onChange={e =>
@@ -1241,7 +1153,7 @@ export function SettingsPage({
                         }
                       />
                       <Field
-                        label="Basic Auth 密码"
+                        label="认证密码"
                         optional
                         passwordToggle
                         value={form.suwayomi_auth_pass || ''}
@@ -1281,7 +1193,7 @@ export function SettingsPage({
                           })
                         }
                       >
-                        {suwayomiBusy === 'test' ? '测试中...' : '测试连接'}
+                        {suwayomiBusy === 'test' ? '测试中...' : '▶ 测试连接'}
                       </Button>
                     </div>
                   </>
@@ -1317,91 +1229,6 @@ export function SettingsPage({
           tag={tcMode === 'off' ? 'ORIGINAL' : `${tcFmt.toUpperCase()} · ${tcQuality.toUpperCase()}`}
           bodyClassName="p-4 flex flex-col gap-3"
         >
-          <PrefRow
-            title="本地漫画模式"
-            desc="打开本地图包及目录漫画时的默认排布方式。"
-            control={
-              <Dropdown
-                size="sm"
-                value={localMangaMode}
-                onChange={v =>
-                  void updatePersonalPref({
-                    default_local_manga_mode: v as ImageReaderMode,
-                    default_reader_mode: v as ImageReaderMode,
-                  })
-                }
-                options={IMAGE_MODE_OPTIONS}
-              />
-            }
-          />
-          <PrefRow
-            title="云端漫画模式"
-            desc="打开云端扩展书源漫画时的默认排布方式。"
-            control={
-              <Dropdown
-                size="sm"
-                value={cloudMangaMode}
-                onChange={v => void updatePersonalPref({ default_cloud_manga_mode: v as ImageReaderMode })}
-                options={IMAGE_MODE_OPTIONS}
-              />
-            }
-          />
-          <PrefRow
-            title="默认翻页方向"
-            desc="适用于漫画（单页/双页）与文书（分页）通用的默认翻页方向。"
-            control={
-              <Dropdown
-                size="sm"
-                value={readerDir}
-                onChange={v => void updatePersonalPref({ default_reader_dir: v as ImageReaderDir })}
-                options={[
-                  { value: 'rtl', label: '从右至左' },
-                  { value: 'ltr', label: '从左至右' },
-                ]}
-              />
-            }
-          />
-          <PrefRow
-            title="EPUB 阅读模式"
-            desc="打开 EPUB 电子书时的默认排版方式。"
-            control={
-              <Dropdown
-                size="sm"
-                value={epubMode}
-                onChange={v =>
-                  void updatePersonalPref({
-                    default_epub_mode: v as EbookViewMode,
-                    default_ebook_mode: v as EbookViewMode,
-                  })
-                }
-                options={EBOOK_MODE_OPTIONS}
-              />
-            }
-          />
-          <PrefRow
-            title="TXT 阅读模式"
-            desc="打开 TXT 纯文本小说时的默认排版方式。"
-            control={
-              <Dropdown
-                size="sm"
-                value={txtMode}
-                onChange={v => void updatePersonalPref({ default_txt_mode: v as EbookViewMode })}
-                options={EBOOK_MODE_OPTIONS}
-              />
-            }
-          />
-          <PrefRow
-            title="PDF 阅读模式"
-            desc="打开 PDF 扫描文档时的默认排布方式。"
-            control={
-              <Dropdown
-                size="sm"
-                value={pdfMode}
-                onChange={v => void updatePersonalPref({ default_pdf_mode: v as ImageReaderMode })}
-                options={IMAGE_MODE_OPTIONS}
-              />
-            }
-          />
           <PrefRow
             title="图像转码策略"
             desc="控制加载漫画与 PDF 页面时的实时压缩策略，阅读器内可随时切换原图。"
@@ -1452,44 +1279,6 @@ export function SettingsPage({
               />
             }
           />
-          <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-2">
-            <div className="flex items-center justify-between gap-2 flex-wrap">
-              <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
-                PERSONAL DATA // 书架与进度
-              </span>
-              <div className="flex items-center gap-2 flex-wrap">
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={exportingUserData}
-                  onClick={() => void handleExportUserData()}
-                >
-                  {exportingUserData ? '导出中...' : '↓ 导出书架与进度'}
-                </Button>
-                <Button
-                  size="sm"
-                  variant="outline"
-                  disabled={importingUserData}
-                  onClick={() => importInputRef.current?.click()}
-                >
-                  {importingUserData ? '导入中...' : '↑ 导入恢复'}
-                </Button>
-                <input
-                  ref={importInputRef}
-                  type="file"
-                  accept=".json,application/json"
-                  className="hidden"
-                  onChange={e => {
-                    const file = e.target.files?.[0];
-                    if (file) void handleImportUserData(file);
-                  }}
-                />
-              </div>
-            </div>
-            <div className="text-[11.5px] text-[var(--text-2)]">
-              导出当前账号书架、书签与阅读进度，或从备份 JSON 恢复。
-            </div>
-          </div>
           {isAdmin && (
             <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-2.5">
               <div className="flex items-start justify-between gap-2 flex-wrap">
@@ -1498,18 +1287,29 @@ export function SettingsPage({
                     DICT // EPUB 离线词典库
                   </span>
                   <span className="text-[11.5px] text-[var(--text-2)]">
-                    中文释义 / 英中+英英双解 / 日日+中日+声调
+                    词典数据保存在服务端数据目录，下载时自动沿用网络代理与镜像加速设置。支持释义、例句与英日短语离线检索。
                   </span>
                 </div>
-                <div className="flex items-center gap-2 flex-wrap">
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    disabled={dictAction !== null || anyDictBusy}
-                    onClick={() => void handleDictDownload('all')}
-                  >
-                    {dictAction === 'all' ? '安装中...' : '↓ 一键安装三语'}
-                  </Button>
+                <div className="flex items-center gap-2 flex-wrap ml-auto">
+                  {!allDictsReady ? (
+                    <Button
+                      size="sm"
+                      variant="accent"
+                      disabled={dictAction !== null || anyDictBusy}
+                      onClick={() => void handleDictDownload('all')}
+                    >
+                      {dictAction === 'all' ? '安装中...' : '+ 安装全部词典'}
+                    </Button>
+                  ) : (
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={dictAction !== null || anyDictBusy}
+                      onClick={() => void handleDictDownload('all')}
+                    >
+                      {dictAction === 'all' ? '更新中...' : '↻ 更新全部'}
+                    </Button>
+                  )}
                   <Button
                     size="sm"
                     variant="outline"
@@ -1520,16 +1320,14 @@ export function SettingsPage({
                   </Button>
                 </div>
               </div>
-              <div className="text-[11.5px] text-[var(--text-2)] leading-relaxed">
-                离线词典持久化存储于 <span className="ef-mono text-[var(--text)]">/data/dicts/</span>，下载将复用上方的
-                Proxy 与 GitHub Mirror 设置。
-              </div>
               <div className="flex flex-col bg-[var(--surface-2)] border border-[var(--border)]">
                 {DICT_ROWS.map((row, index) => {
                   const pack = dicts?.[row.lang];
                   const badge = formatDictBadge(pack);
                   const packBusy = pack?.state === 'downloading' || pack?.state === 'building';
                   const installed = Boolean(pack?.installed || pack?.state === 'ready');
+                  const pctText = Math.round(Number(pack?.progress_pct) || 0);
+                  const progressPct = Math.max(4, Math.min(100, Number(pack?.progress_pct) || 0));
                   return (
                     <div
                       key={row.lang}
@@ -1541,12 +1339,28 @@ export function SettingsPage({
                         <span className="ef-mono text-[10.5px] font-bold px-1.5 py-0.5 bg-[var(--surface-3)] border border-[var(--border-strong)] text-[var(--text-2)] shrink-0">
                           {row.code}
                         </span>
-                        <div className="flex flex-col gap-1 min-w-0">
+                        <div className="flex flex-col gap-1 min-w-0 flex-1">
                           <div className="flex items-center gap-2 flex-wrap">
                             <span className="text-[12.5px] font-bold text-[var(--text)]">{row.label}</span>
                             <span className={`ef-tag ${badge.tone}`}>{badge.text}</span>
                           </div>
                           <span className="text-[11px] text-[var(--text-2)] break-words">{row.coverage}</span>
+                          {packBusy && pack && (
+                            <div className="flex flex-col gap-1 w-full max-w-[360px] pt-0.5">
+                              <div className="flex items-center justify-between gap-2 ef-mono text-[10.5px] font-bold text-[var(--text-2)]">
+                                <span className="break-words">
+                                  {pack.stage || (pack.state === 'building' ? '构建中' : '下载中')}
+                                </span>
+                                <span className="tabular-nums shrink-0">{pctText}%</span>
+                              </div>
+                              <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">
+                                <div
+                                  className="h-full bg-[var(--accent-ui)] transition-all"
+                                  style={{ width: `${progressPct}%` }}
+                                />
+                              </div>
+                            </div>
+                          )}
                           {badge.text === 'READY' && pack && (
                             <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
                               {(Number(pack.entry_count) || 0).toLocaleString('zh-CN')} 条 ·{' '}
@@ -1561,28 +1375,58 @@ export function SettingsPage({
                         </div>
                       </div>
                       <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={dictAction !== null || packBusy}
-                          onClick={() => void handleDictDownload(row.lang)}
-                        >
-                          {dictAction === row.lang
-                            ? installed
-                              ? '更新中...'
-                              : '安装中...'
-                            : installed
-                              ? '↻ 更新'
-                              : '↓ 安装'}
-                        </Button>
-                        {installed && (
+                        {packBusy ? (
+                          <Button size="sm" variant="outline" disabled>
+                            {pack?.state === 'building' ? '构建中...' : `下载中 ${pctText}%`}
+                          </Button>
+                        ) : pack?.state === 'error' ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={dictAction !== null}
+                              onClick={() => void handleDictDownload(row.lang)}
+                            >
+                              ↻ 重试
+                            </Button>
+                            {installed && (
+                              <Button
+                                size="sm"
+                                variant="danger"
+                                disabled={dictAction !== null}
+                                onClick={() => void handleDictDelete(row.lang)}
+                              >
+                                {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
+                              </Button>
+                            )}
+                          </>
+                        ) : installed ? (
+                          <>
+                            <Button
+                              size="sm"
+                              variant="outline"
+                              disabled={dictAction !== null}
+                              onClick={() => void handleDictDownload(row.lang)}
+                            >
+                              ↻ 更新
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="danger"
+                              disabled={dictAction !== null}
+                              onClick={() => void handleDictDelete(row.lang)}
+                            >
+                              {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
+                            </Button>
+                          </>
+                        ) : (
                           <Button
                             size="sm"
-                            variant="danger"
-                            disabled={dictAction !== null || packBusy}
-                            onClick={() => void handleDictDelete(row.lang)}
+                            variant="outline"
+                            disabled={dictAction !== null}
+                            onClick={() => void handleDictDownload(row.lang)}
                           >
-                            {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
+                            + 安装
                           </Button>
                         )}
                       </div>
@@ -1661,24 +1505,24 @@ export function SettingsPage({
             </div>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
               <Field
-                label="解压缓存上限 (MB)"
+                label="解压缓存上限"
                 type="number"
                 min={32}
                 max={131072}
                 step={64}
                 value={String(form.extract_cache_max_mb ?? 1024)}
                 onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
-                hint="解压缓存磁盘容量上限，超出后自动按最久未用淘汰。"
+                hint="单位 MB，超出上限后自动按最久未用淘汰。"
               />
               <Field
-                label="图像转码缓存上限 (MB)"
+                label="转码缓存上限"
                 type="number"
                 min={32}
                 max={65536}
                 step={64}
                 value={String(form.thumb_cache_max_mb ?? 512)}
                 onChange={e => patchAdminField('library', 'thumb_cache_max_mb', Number(e.target.value) || 512)}
-                hint="图像转码缓存磁盘容量上限，超出后自动按最久未用淘汰。"
+                hint="单位 MB，超出上限后自动按最久未用淘汰。"
               />
             </div>
             <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">

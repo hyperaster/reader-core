@@ -44,8 +44,20 @@ def _handle_lookup(qs: dict[str, list[str]], json_resp, err_resp):
                 candidates.append(candidate)
             if len(candidates) >= 24:
                 break
+    phrase_window = _q1(qs, "phrase_window")[:200]
+    raw_offset = _q1(qs, "phrase_offset").strip()
     try:
-        result = dict_engine.lookup(word, lang, candidates)
+        phrase_offset = int(raw_offset) if raw_offset else -1
+    except ValueError:
+        phrase_offset = -1
+    try:
+        result = dict_engine.lookup(
+            word,
+            lang,
+            candidates,
+            phrase_window=phrase_window,
+            phrase_offset=phrase_offset,
+        )
     except ValueError as exc:
         return err_resp(str(exc), 400)
     except Exception as exc:

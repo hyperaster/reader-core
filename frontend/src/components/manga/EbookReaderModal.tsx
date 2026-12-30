@@ -4,11 +4,19 @@ import {
   api,
   type AppSettings,
   type BookmarkItem,
+  type EbookCategoryPrefs,
   type EbookViewMode,
   type ReaderSession,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { detectTextLang, segmentWordAtPoint, type DictLang } from '../../utils/cjkSegmenter';
+import {
+  adjustSelectionRange,
+  detectTextLang,
+  extractWindowExcludingRuby,
+  segmentWordAtPoint,
+  type DictLang,
+  type RectBox,
+} from '../../utils/cjkSegmenter';
 import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
 import { EbookDictPopover, type EbookDictSelection } from './EbookDictPopover';
 import { EbookImageLightbox, type EbookLightboxImage } from './EbookImageLightbox';
@@ -16,6 +24,7 @@ import { EbookImageLightbox, type EbookLightboxImage } from './EbookImageLightbo
 type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
 type EbookFont = 'syht' | 'syst' | 'lxgw' | 'zqfs' | 'hcqy';
 type EbookCols = 'single' | 'double';
+type EbookCategory = 'epub' | 'txt';
 
 interface EbookReaderModalProps {
   session: ReaderSession | null;
@@ -90,70 +99,110 @@ function ensureEbookFontLoaded(font: EbookFont) {
   }
 }
 
-type EbookFontFamily = EbookFont;
+const EBOOK_DEFAULTS: Required<EbookCategoryPrefs> = {
+  viewMode: 'paginated',
+  colsMode: 'single',
+  verticalMode: false,
+  paperTheme: 'dark',
+  fontFamily: 'syht',
+  fontSize: 18,
+  lineHeight: 1.8,
+  paraGap: 0.8,
+  marginPx: 52,
+  justify: true,
+  tapLookupEnabled: false,
+};
 
-interface EbookPrefs {
-  colsMode: EbookCols;
-  verticalMode: boolean;
-  fontFamily: EbookFontFamily;
-  fontSize: number;
-  lineHeight: number;
-  paraGap: number;
-  marginPx: number;
-  justify: boolean;
-  paperTheme: PaperTheme;
-  viewMode: EbookViewMode;
-  scrollMode?: boolean;
+function resolveEbookCategory(session: ReaderSession | null): EbookCategory {
+  return session?.format?.toLowerCase() === 'txt' ? 'txt' : 'epub';
 }
 
-function ebookPrefsKey(userId?: number) {
-  return `rdhub_ebook_prefs_u${userId || 0}_v1`;
+function ebookCategoryPrefsKey(userId?: number): string {
+  return `rdhub_cat_prefs_u${userId || 0}_v2`;
 }
 
-function loadEbookPrefs(userId?: number): Partial<EbookPrefs> {
+function readCategoryPrefsMirror(userId?: number): Record<string, unknown> {
   if (typeof window === 'undefined') return {};
   try {
-    const raw = window.localStorage.getItem(ebookPrefsKey(userId));
+    const raw = window.localStorage.getItem(ebookCategoryPrefsKey(userId));
     if (!raw) return {};
-    const parsed = JSON.parse(raw) as Record<string, unknown>;
-    if (!parsed || typeof parsed !== 'object') return {};
-    const out: Partial<EbookPrefs> = {};
-    if (parsed.colsMode === 'single' || parsed.colsMode === 'double') out.colsMode = parsed.colsMode;
-    if (typeof parsed.verticalMode === 'boolean') out.verticalMode = parsed.verticalMode;
-    if (typeof parsed.fontFamily === 'string' && parsed.fontFamily in FONT_META) out.fontFamily = parsed.fontFamily as EbookFont;
-    if (typeof parsed.fontSize === 'number' && Number.isFinite(parsed.fontSize)) {
-      out.fontSize = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, parsed.fontSize));
-    }
-    if (typeof parsed.lineHeight === 'number' && Number.isFinite(parsed.lineHeight)) {
-      out.lineHeight = Math.max(LINE_HEIGHT_MIN, Math.min(LINE_HEIGHT_MAX, parsed.lineHeight));
-    }
-    if (typeof parsed.paraGap === 'number' && Number.isFinite(parsed.paraGap)) {
-      out.paraGap = Math.max(PARA_GAP_MIN, Math.min(PARA_GAP_MAX, parsed.paraGap));
-    }
-    if (typeof parsed.marginPx === 'number' && Number.isFinite(parsed.marginPx)) {
-      out.marginPx = Math.max(8, Math.min(160, parsed.marginPx));
-    }
-    if (typeof parsed.justify === 'boolean') out.justify = parsed.justify;
-    if (typeof parsed.paperTheme === 'string' && parsed.paperTheme in THEME_STYLE) {
-      out.paperTheme = parsed.paperTheme as PaperTheme;
-    }
-    if (parsed.viewMode === 'paginated' || parsed.viewMode === 'scroll') out.viewMode = parsed.viewMode;
-    if (typeof parsed.scrollMode === 'boolean') out.scrollMode = parsed.scrollMode;
-    return out;
+    const parsed = JSON.parse(raw) as unknown;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    return parsed as Record<string, unknown>;
   } catch {
     return {};
   }
 }
 
-function resolveInitialEbookMode(settings: Partial<AppSettings>, session: ReaderSession): EbookViewMode {
-  if (session.format.toLowerCase() === 'txt') {
-    return settings.default_txt_mode === 'scroll' || (!settings.default_txt_mode && settings.default_ebook_mode === 'scroll')
-      ? 'scroll'
-      : 'paginated';
+function sanitizeEbookCategoryPrefs(raw: unknown): EbookCategoryPrefs {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return {};
+  const parsed = raw as Record<string, unknown>;
+  const out: EbookCategoryPrefs = {};
+  if (parsed.viewMode === 'paginated' || parsed.viewMode === 'scroll') out.viewMode = parsed.viewMode;
+  if (parsed.colsMode === 'single' || parsed.colsMode === 'double') out.colsMode = parsed.colsMode;
+  if (typeof parsed.verticalMode === 'boolean') out.verticalMode = parsed.verticalMode;
+  if (typeof parsed.fontFamily === 'string' && parsed.fontFamily in FONT_META) {
+    out.fontFamily = parsed.fontFamily as EbookFont;
   }
-  return settings.default_epub_mode === 'scroll' || (!settings.default_epub_mode && settings.default_ebook_mode === 'scroll')
-    ? 'scroll'
-    : 'paginated';
+  if (typeof parsed.fontSize === 'number' && Number.isFinite(parsed.fontSize)) {
+    out.fontSize = Math.max(FONT_SIZE_MIN, Math.min(FONT_SIZE_MAX, parsed.fontSize));
+  }
+  if (typeof parsed.lineHeight === 'number' && Number.isFinite(parsed.lineHeight)) {
+    out.lineHeight = Math.max(LINE_HEIGHT_MIN, Math.min(LINE_HEIGHT_MAX, parsed.lineHeight));
+  }
+  if (typeof parsed.paraGap === 'number' && Number.isFinite(parsed.paraGap)) {
+    out.paraGap = Math.max(PARA_GAP_MIN, Math.min(PARA_GAP_MAX, parsed.paraGap));
+  }
+  if (typeof parsed.marginPx === 'number' && Number.isFinite(parsed.marginPx)) {
+    out.marginPx = Math.max(8, Math.min(160, parsed.marginPx));
+  }
+  if (typeof parsed.justify === 'boolean') out.justify = parsed.justify;
+  if (typeof parsed.paperTheme === 'string' && parsed.paperTheme in THEME_STYLE) {
+    out.paperTheme = parsed.paperTheme as PaperTheme;
+  }
+  if (typeof parsed.tapLookupEnabled === 'boolean') out.tapLookupEnabled = parsed.tapLookupEnabled;
+  return out;
+}
+
+function loadCategoryLocalMirror(
+  userId: number | undefined,
+  category: EbookCategory,
+): EbookCategoryPrefs {
+  return sanitizeEbookCategoryPrefs(readCategoryPrefsMirror(userId)[category]);
+}
+
+function saveCategoryLocalMirror(
+  userId: number | undefined,
+  category: EbookCategory,
+  prefs: EbookCategoryPrefs,
+): void {
+  if (typeof window === 'undefined') return;
+  try {
+    const root = readCategoryPrefsMirror(userId);
+    window.localStorage.setItem(
+      ebookCategoryPrefsKey(userId),
+      JSON.stringify({ ...root, [category]: prefs }),
+    );
+  } catch {
+    // ignore quota / privacy-mode errors
+  }
+}
+
+function resolveMergedEbookPrefs(
+  userId: number | undefined,
+  category: EbookCategory,
+  settings: Partial<AppSettings>,
+): Required<EbookCategoryPrefs> {
+  const themeDefault: PaperTheme =
+    typeof document !== 'undefined' && document.documentElement.dataset.theme === 'light'
+      ? 'ivory'
+      : 'dark';
+  return {
+    ...EBOOK_DEFAULTS,
+    paperTheme: themeDefault,
+    ...loadCategoryLocalMirror(userId, category),
+    ...sanitizeEbookCategoryPrefs(settings.reader_category_prefs?.[category] || {}),
+  };
 }
 
 function summarizeParagraph(raw: string): string {
@@ -164,44 +213,8 @@ function summarizeParagraph(raw: string): string {
   return base.length > 14 ? `${base.slice(0, 14)}…` : `${base}…`;
 }
 
-const LOOKUP_SELECTION_MAX_LEN = 40;
-
-function extractLookupContext(contentEl: HTMLElement, range: Range): string {
-  const raw = contentEl.textContent || '';
-  if (!raw) return '';
-  try {
-    const prefix = document.createRange();
-    prefix.selectNodeContents(contentEl);
-    prefix.setEnd(range.startContainer, range.startOffset);
-    const start = Math.min(raw.length, prefix.toString().length);
-    const end = Math.min(raw.length, start + range.toString().length);
-    const context = raw.slice(Math.max(0, start - 60), Math.min(raw.length, end + 60));
-    return context.replace(/\s+/g, ' ').trim();
-  } catch {
-    return raw.slice(0, 160).replace(/\s+/g, ' ').trim();
-  }
-}
-
-function readSelectionDictSelection(
-  contentEl: HTMLElement,
-  langHint?: string,
-): EbookDictSelection | null {
-  const selection = window.getSelection();
-  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
-  const anchorNode = selection.anchorNode;
-  const focusNode = selection.focusNode;
-  if (!anchorNode || !contentEl.contains(anchorNode)) return null;
-  if (focusNode && !contentEl.contains(focusNode)) return null;
-  const rawWord = selection.toString().trim();
-  if (rawWord.length < 1 || rawWord.length > LOOKUP_SELECTION_MAX_LEN) return null;
-  const word = rawWord.replace(/\s+/g, ' ');
-  const range = selection.getRangeAt(0);
-  const rect = range.getBoundingClientRect();
-  if (!rect || (rect.width === 0 && rect.height === 0)) return null;
-  const context = extractLookupContext(contentEl, range);
-  const lang: DictLang = detectTextLang(word, langHint, context);
-  return { word, lang, rect, context };
-}
+const LOOKUP_SELECTION_MAX_LEN = 80;
+const DICT_POPOVER_SELECTOR = '[role="dialog"][aria-label="词典释义"]';
 
 function setVerticalScrollEdge(el: HTMLElement, edge: 'top' | 'bottom') {
   const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
@@ -288,6 +301,7 @@ export function EbookReaderModal({
   session,
   settings,
   userId = 0,
+  onSettingsUpdated,
   onNavigateSettings,
   onClose,
   onProgressSaved,
@@ -332,10 +346,12 @@ export function EbookReaderModal({
   const [paraGap, setParaGap] = useState(0.8);
   const [marginPx, setMarginPx] = useState(52);
   const [justify, setJustify] = useState(true);
-  const [tapLookupEnabled, setTapLookupEnabled] = useState<boolean>(() => {
-    if (typeof window === 'undefined') return false;
+  const [tapLookupEnabled, setTapLookupEnabled] = useState(false);
+  const [mobileHighlightRects, setMobileHighlightRects] = useState<RectBox[]>([]);
+  const [isCoarsePointer, setIsCoarsePointer] = useState<boolean>(() => {
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return false;
     try {
-      return window.localStorage.getItem('rdhub_ebook_tap_lookup_v1') === '1';
+      return window.matchMedia('(pointer: coarse)').matches;
     } catch {
       return false;
     }
@@ -392,7 +408,6 @@ export function EbookReaderModal({
   const selectionTimerRef = useRef<number | null>(null);
   const dictSelectionRef = useRef<EbookDictSelection | null>(null);
   dictSelectionRef.current = dictSelection;
-  const dictTapSuppressRef = useRef(false);
   const scrollThrottleRafRef = useRef<number | null>(null);
   const scrollThrottleTimerRef = useRef<number | null>(null);
   const measureDebounceRef = useRef<number | null>(null);
@@ -405,7 +420,17 @@ export function EbookReaderModal({
   const [dragX, setDragX] = useState(0);
 
   // PC text-selection guard (Decision 2A)
-  const pointerDownRef = useRef({ active: false, x: 0, y: 0, hadSelection: false });
+  const pointerDownRef = useRef({ active: false, x: 0, y: 0, hadSelection: false, pointerType: '' });
+  const isMouseDraggingRef = useRef(false);
+  const suppressNextClickDismissRef = useRef(false);
+  const suppressClickTimerRef = useRef<number | null>(null);
+  const dictWasOpenOnDownRef = useRef(false);
+  const popoverPointerDownRef = useRef(false);
+  const mobileHighlightRangeRef = useRef<Range | null>(null);
+  const coarsePointerRef = useRef(false);
+  const longPressTimerRef = useRef<number | null>(null);
+  const longPressOriginRef = useRef<{ x: number; y: number; target: EventTarget | null } | null>(null);
+  const longPressFiredRef = useRef(false);
   const touchRef = useRef<{
     active: boolean;
     startX: number;
@@ -422,6 +447,22 @@ export function EbookReaderModal({
     moved: false,
   });
   const suppressTapRef = useRef(false);
+  const suppressTapTimerRef = useRef<number | null>(null);
+
+  // Category-scoped preference hydration & persistence (#12.1)
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const onSettingsUpdatedRef = useRef(onSettingsUpdated);
+  onSettingsUpdatedRef.current = onSettingsUpdated;
+  const prefsHydratedRef = useRef<string | null>(null);
+  const lastPersistedPrefsRef = useRef<EbookCategoryPrefs | null>(null);
+  const skipNextPrefsPersistRef = useRef(false);
+  const pendingPrefsSaveRef = useRef<{
+    timer: number | null;
+    userId: number;
+    category: EbookCategory;
+    prefs: EbookCategoryPrefs;
+  } | null>(null);
 
   const isDouble = colsMode === 'double' && winWidth >= 960 && viewMode === 'paginated' && !verticalMode;
   // Direction is strictly governed by layout: horizontal is always LTR,
@@ -490,26 +531,78 @@ export function EbookReaderModal({
   }, [active, fontFamily]);
 
   useEffect(() => {
-    if (typeof window === 'undefined') return;
+    if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') return;
+    let mq: MediaQueryList;
     try {
-      window.localStorage.setItem('rdhub_ebook_tap_lookup_v1', tapLookupEnabled ? '1' : '0');
+      mq = window.matchMedia('(pointer: coarse)');
     } catch {
-      // ignore quota / privacy-mode errors
+      return;
     }
-  }, [tapLookupEnabled]);
+    const sync = () => {
+      coarsePointerRef.current = mq.matches;
+      setIsCoarsePointer(mq.matches);
+    };
+    sync();
+    if (typeof mq.addEventListener === 'function') {
+      mq.addEventListener('change', sync);
+      return () => mq.removeEventListener('change', sync);
+    }
+    mq.addListener(sync);
+    return () => mq.removeListener(sync);
+  }, []);
+
+  const clearMobileHighlight = useCallback(() => {
+    mobileHighlightRangeRef.current = null;
+    setMobileHighlightRects(prev => (prev.length === 0 ? prev : []));
+  }, []);
 
   const dismissDictLookup = useCallback(() => {
     setDictSelection(null);
     dictSelectionRef.current = null;
+    clearMobileHighlight();
     if (typeof window !== 'undefined') {
       const selection = window.getSelection();
       if (selection && !selection.isCollapsed) selection.removeAllRanges();
     }
-  }, []);
+  }, [clearMobileHighlight]);
 
   const handleDictPopoverClose = useCallback(() => {
     dismissDictLookup();
   }, [dismissDictLookup]);
+
+  const flushPendingPrefsSave = useCallback(() => {
+    const pending = pendingPrefsSaveRef.current;
+    if (!pending) return;
+    if (pending.timer !== null) window.clearTimeout(pending.timer);
+    pendingPrefsSaveRef.current = null;
+    void api
+      .updatePrefs({ reader_category_prefs: { [pending.category]: pending.prefs } })
+      .catch(() => {});
+  }, []);
+
+  const handleModalClose = useCallback(() => {
+    flushPendingPrefsSave();
+    onClose();
+  }, [flushPendingPrefsSave, onClose]);
+
+  const queuePrefsApiSave = useCallback(
+    (category: EbookCategory, nextPrefs: EbookCategoryPrefs) => {
+      const previous = pendingPrefsSaveRef.current;
+      if (previous?.timer !== null && previous?.timer !== undefined) {
+        window.clearTimeout(previous.timer);
+      }
+      const timer = window.setTimeout(() => {
+        const pending = pendingPrefsSaveRef.current;
+        if (!pending) return;
+        pendingPrefsSaveRef.current = null;
+        void api
+          .updatePrefs({ reader_category_prefs: { [pending.category]: pending.prefs } })
+          .catch(() => {});
+      }, 400);
+      pendingPrefsSaveRef.current = { timer, userId, category, prefs: nextPrefs };
+    },
+    [userId],
+  );
 
   const clearBottomSettling = useCallback(() => {
     const settle = bottomSettleRef.current;
@@ -551,8 +644,17 @@ export function EbookReaderModal({
         window.clearTimeout(selectionTimerRef.current);
         selectionTimerRef.current = null;
       }
+      if (longPressTimerRef.current !== null) {
+        window.clearTimeout(longPressTimerRef.current);
+        longPressTimerRef.current = null;
+      }
+      if (suppressTapTimerRef.current !== null) {
+        window.clearTimeout(suppressTapTimerRef.current);
+        suppressTapTimerRef.current = null;
+      }
+      flushPendingPrefsSave();
     };
-  }, []);
+  }, [flushPendingPrefsSave]);
 
   const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
     dismissDictLookup();
@@ -617,7 +719,9 @@ export function EbookReaderModal({
   useEffect(() => {
     if (!active || !session?.bookId) return;
     let cancelled = false;
-    const prefs = loadEbookPrefs(userId);
+    const category = resolveEbookCategory(session);
+    flushPendingPrefsSave();
+    const prefs = resolveMergedEbookPrefs(userId, category, settingsRef.current);
     setActiveVolId(session.volumeChapterId || 0);
     setChapterIdx(session.chapterIndex || 0);
     pendingJumpRef.current = session.initialScrollPct ? { scrollPct: session.initialScrollPct } : null;
@@ -630,7 +734,15 @@ export function EbookReaderModal({
     setLightboxState(null);
     setDictSelection(null);
     dictSelectionRef.current = null;
-    dictTapSuppressRef.current = false;
+    mobileHighlightRangeRef.current = null;
+    setMobileHighlightRects([]);
+    isMouseDraggingRef.current = false;
+    suppressNextClickDismissRef.current = false;
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+      suppressClickTimerRef.current = null;
+    }
+    dictWasOpenOnDownRef.current = false;
     setEdgeHint(null);
     edgeAccumRef.current = 0;
     edgeDirRef.current = null;
@@ -652,20 +764,27 @@ export function EbookReaderModal({
     lastChapterKeyRef.current = '';
     lastAnchorRef.current = { pidx: -1, scrollPct: session.initialScrollPct || 0 };
 
-    const initialViewMode = prefs.viewMode || resolveInitialEbookMode(settings, session);
+    const initialViewMode = prefs.viewMode;
     const initialVertical = prefs.verticalMode === true;
     setViewMode(initialVertical ? 'scroll' : initialViewMode);
-    setColsMode(prefs.colsMode ?? 'single');
+    setColsMode(prefs.colsMode);
     setVerticalMode(initialVertical);
-    setPaperTheme(
-      prefs.paperTheme ?? (document.documentElement.dataset.theme === 'light' ? 'ivory' : 'dark'),
-    );
-    setFontFamily(prefs.fontFamily ?? 'syht');
-    setFontSize(prefs.fontSize ?? 18);
-    setLineHeight(prefs.lineHeight ?? 1.8);
-    setParaGap(prefs.paraGap ?? 0.8);
-    setMarginPx(prefs.marginPx ?? 52);
-    setJustify(prefs.justify ?? true);
+    setPaperTheme(prefs.paperTheme);
+    setFontFamily(prefs.fontFamily);
+    setFontSize(prefs.fontSize);
+    setLineHeight(prefs.lineHeight);
+    setParaGap(prefs.paraGap);
+    setMarginPx(prefs.marginPx);
+    setJustify(prefs.justify);
+    setTapLookupEnabled(prefs.tapLookupEnabled);
+
+    prefsHydratedRef.current = `${session.bookId}:${category}`;
+    lastPersistedPrefsRef.current = {
+      ...prefs,
+      viewMode: initialVertical ? 'scroll' : initialViewMode,
+      verticalMode: initialVertical,
+    };
+    skipNextPrefsPersistRef.current = true;
 
     void api
       .listBookmarks(session.bookId)
@@ -680,12 +799,18 @@ export function EbookReaderModal({
       cancelled = true;
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [active, session?.bookId, session?.volumeChapterId, userId]);
+  }, [active, session?.bookId, session?.volumeChapterId, session?.format, userId, flushPendingPrefsSave]);
 
-  // Persist layout & typography preferences per user
+  // Persist layout & typography preferences per ebook category (epub / txt)
   useEffect(() => {
-    if (!active || typeof window === 'undefined') return;
-    const prefs: EbookPrefs = {
+    if (!active || !session?.bookId) return;
+    if (skipNextPrefsPersistRef.current) {
+      skipNextPrefsPersistRef.current = false;
+      return;
+    }
+    const category = resolveEbookCategory(session);
+    if (prefsHydratedRef.current !== `${session.bookId}:${category}`) return;
+    const nextPrefs: EbookCategoryPrefs = {
       colsMode,
       verticalMode,
       fontFamily,
@@ -696,15 +821,23 @@ export function EbookReaderModal({
       justify,
       paperTheme,
       viewMode,
-      scrollMode: viewMode === 'scroll',
+      tapLookupEnabled,
     };
-    try {
-      window.localStorage.setItem(ebookPrefsKey(userId), JSON.stringify(prefs));
-    } catch {
-      // ignore quota / privacy-mode errors
-    }
+    const previous = lastPersistedPrefsRef.current;
+    if (previous && JSON.stringify(previous) === JSON.stringify(nextPrefs)) return;
+    lastPersistedPrefsRef.current = nextPrefs;
+    saveCategoryLocalMirror(userId, category, nextPrefs);
+    onSettingsUpdatedRef.current?.({
+      reader_category_prefs: {
+        ...(settingsRef.current.reader_category_prefs || {}),
+        [category]: nextPrefs,
+      },
+    });
+    queuePrefsApiSave(category, nextPrefs);
   }, [
     active,
+    session?.bookId,
+    session?.format,
     userId,
     colsMode,
     verticalMode,
@@ -716,6 +849,8 @@ export function EbookReaderModal({
     justify,
     paperTheme,
     viewMode,
+    tapLookupEnabled,
+    queuePrefsApiSave,
   ]);
 
   // Load TOC
@@ -1533,7 +1668,7 @@ export function EbookReaderModal({
         e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
         else if (styleOpen) setStyleOpen(false);
-        else onClose();
+        else handleModalClose();
         return;
       }
       if (activeEl?.getAttribute('role') === 'slider') return;
@@ -1575,7 +1710,7 @@ export function EbookReaderModal({
     drawerTab,
     styleOpen,
     isRtlLayout,
-    onClose,
+    handleModalClose,
     goNext,
     goPrev,
     stepFontSize,
@@ -1877,7 +2012,7 @@ export function EbookReaderModal({
 
   // rAF + 150ms trailing throttle for scroll anchor detection
   const onScroll = useCallback(() => {
-    if (dictSelectionRef.current) dismissDictLookup();
+    if (dictSelectionRef.current || mobileHighlightRangeRef.current) dismissDictLookup();
     if (scrollThrottleRafRef.current === null) {
       scrollThrottleRafRef.current = requestAnimationFrame(applyScrollMeasurement);
     }
@@ -2099,7 +2234,6 @@ export function EbookReaderModal({
           e.preventDefault();
           e.stopPropagation();
           if (pd.active) pd.active = false;
-          dictTapSuppressRef.current = false;
           dismissDictLookup();
           setLightboxState(collection);
           return;
@@ -2113,7 +2247,6 @@ export function EbookReaderModal({
     if (chAttr !== null) {
       e.preventDefault();
       e.stopPropagation();
-      dictTapSuppressRef.current = false;
       const targetIdx = Number(chAttr);
       const frag = anchor.getAttribute('data-epub-anchor') || undefined;
       if (Number.isFinite(targetIdx) && targetIdx >= 0) {
@@ -2122,82 +2255,146 @@ export function EbookReaderModal({
     }
   };
 
-  // Dictionary lookup: desktop double-click on a word (#9)
+  const resolveActiveContentEl = useCallback((): HTMLElement | null => {
+    return viewMode === 'paginated' && !verticalMode
+      ? pageContentRef.current
+      : scrollContentRef.current;
+  }, [viewMode, verticalMode]);
+
+  const openDictSelection = useCallback((next: EbookDictSelection) => {
+    dictSelectionRef.current = next;
+    setDictSelection(next);
+  }, []);
+
+  const holdSuppressTap = useCallback((ms: number) => {
+    suppressTapRef.current = true;
+    if (suppressTapTimerRef.current !== null) {
+      window.clearTimeout(suppressTapTimerRef.current);
+    }
+    suppressTapTimerRef.current = window.setTimeout(() => {
+      suppressTapTimerRef.current = null;
+      suppressTapRef.current = false;
+    }, ms);
+  }, []);
+
+  const armSuppressNextClickDismiss = useCallback(() => {
+    suppressNextClickDismissRef.current = true;
+    if (suppressClickTimerRef.current !== null) {
+      window.clearTimeout(suppressClickTimerRef.current);
+    }
+    suppressClickTimerRef.current = window.setTimeout(() => {
+      suppressClickTimerRef.current = null;
+      suppressNextClickDismissRef.current = false;
+    }, 160);
+  }, []);
+
+  // Dictionary lookup: desktop double-click on a word (#9, #4.1, #8)
   const handleContentDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
     if (lightboxState) return;
     const target = e.target;
     if (target instanceof Element && target.closest('a, button, img, svg')) return;
     const contentEl = e.currentTarget;
-    const hit = segmentWordAtPoint(e.clientX, e.clientY, contentEl, session?.lang);
+    const hit = segmentWordAtPoint(e.clientX, e.clientY, contentEl, session?.lang, {
+      applyNativeSelection: true,
+    });
     if (!hit) return;
     e.preventDefault();
     e.stopPropagation();
-    dictTapSuppressRef.current = false;
-    setDictSelection({ word: hit.word, lang: hit.lang, rect: hit.rect, context: hit.context });
+    clearMobileHighlight();
+    openDictSelection({
+      word: hit.word,
+      lang: hit.lang,
+      rect: hit.rect,
+      context: hit.context,
+      phraseWindow: hit.windowText,
+      phraseOffset: hit.windowOffset,
+      canAdjustRange: false,
+    });
+    armSuppressNextClickDismiss();
   };
 
-  // Dictionary lookup: desktop drag-selection (#9)
+  // Dictionary lookup: desktop drag-selection (#9, #4.1, #4.3, #8)
   const handleContentMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    isMouseDraggingRef.current = false;
     if (lightboxState || e.button !== 0) return;
     const target = e.target;
     if (target instanceof Element && target.closest('a, button, img, svg')) return;
-    const next = readSelectionDictSelection(e.currentTarget, session?.lang);
-    if (!next) return;
-    dictTapSuppressRef.current = false;
-    setDictSelection(next);
+    const contentEl = e.currentTarget;
+    const selection = window.getSelection();
+    if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return;
+    const range = selection.getRangeAt(0);
+    if (!contentEl.contains(range.startContainer) || !contentEl.contains(range.endContainer)) return;
+    const extracted = extractWindowExcludingRuby(range, contentEl);
+    if (!extracted) return;
+    const word = extracted.word.trim();
+    if (word.length < 1 || word.length > LOOKUP_SELECTION_MAX_LEN) return;
+    const lang: DictLang = detectTextLang(word, session?.lang, extracted.context);
+    clearMobileHighlight();
+    openDictSelection({
+      word,
+      lang,
+      rect: extracted.rect,
+      context: extracted.context,
+      phraseWindow: extracted.windowText,
+      phraseOffset: extracted.windowOffset,
+      canAdjustRange: false,
+    });
+    armSuppressNextClickDismiss();
   };
 
-  // Remember when a stage pointerdown is dismissing the dictionary popover so its
-  // following click does not also toggle chrome or turn a page.
-  useEffect(() => {
-    if (!active) return;
-    const onPointerDownCapture = (e: PointerEvent) => {
-      const target = e.target instanceof Node ? e.target : null;
-      const stage = paginatedStageRef.current || scrollerRef.current;
-      dictTapSuppressRef.current = Boolean(
-        dictSelectionRef.current && target && stage && stage.contains(target),
-      );
-    };
-    const onClickBubble = () => {
-      dictTapSuppressRef.current = false;
-    };
-    window.addEventListener('pointerdown', onPointerDownCapture, true);
-    window.addEventListener('click', onClickBubble);
-    return () => {
-      window.removeEventListener('pointerdown', onPointerDownCapture, true);
-      window.removeEventListener('click', onClickBubble);
-    };
-  }, [active]);
-
-  // Dictionary lookup: mobile long-press / drag selection via selectionchange debounce (#9)
+  // Desktop selectionchange: never open prematurely while dragging; auto-close only when
+  // the user clears selection completely outside mobile custom-highlight mode.
   useEffect(() => {
     if (!active || lightboxState) return;
+    const onPopoverPointerDownCapture = (e: PointerEvent) => {
+      const target = e.target instanceof Element ? e.target : null;
+      popoverPointerDownRef.current = Boolean(target?.closest(DICT_POPOVER_SELECTOR));
+    };
     const onSelectionChange = () => {
+      if (isMouseDraggingRef.current) return;
       if (selectionTimerRef.current !== null) window.clearTimeout(selectionTimerRef.current);
       selectionTimerRef.current = window.setTimeout(() => {
         selectionTimerRef.current = null;
-        if (lightboxState) return;
-        const contentEl =
-          viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
-        if (!contentEl) return;
-        const next = readSelectionDictSelection(contentEl, session?.lang);
-        if (!next) return;
-        dictTapSuppressRef.current = false;
-        setDictSelection(next);
-      }, 280);
+        if (isMouseDraggingRef.current || lightboxState) return;
+        if (popoverPointerDownRef.current) return;
+        const isMobileHighlight =
+          Boolean(mobileHighlightRangeRef.current) ||
+          Boolean(dictSelectionRef.current?.canAdjustRange);
+        if (isMobileHighlight) return;
+        const selection = window.getSelection();
+        if (!selection || selection.isCollapsed) {
+          if (dictSelectionRef.current) dismissDictLookup();
+        }
+      }, 140);
     };
+    document.addEventListener('pointerdown', onPopoverPointerDownCapture, true);
     document.addEventListener('selectionchange', onSelectionChange);
     return () => {
+      document.removeEventListener('pointerdown', onPopoverPointerDownCapture, true);
       document.removeEventListener('selectionchange', onSelectionChange);
       if (selectionTimerRef.current !== null) {
         window.clearTimeout(selectionTimerRef.current);
         selectionTimerRef.current = null;
       }
     };
-  }, [active, lightboxState, viewMode, verticalMode, session?.lang]);
+  }, [active, lightboxState, dismissDictLookup]);
 
-  // PC text selection guard + tap-zone handler (Decision 2A)
+  useEffect(() => {
+    if (!active) return;
+    const onPointerRelease = (e: PointerEvent) => {
+      if (e.pointerType === 'mouse') isMouseDraggingRef.current = false;
+    };
+    window.addEventListener('pointerup', onPointerRelease);
+    window.addEventListener('pointercancel', onPointerRelease);
+    return () => {
+      window.removeEventListener('pointerup', onPointerRelease);
+      window.removeEventListener('pointercancel', onPointerRelease);
+    };
+  }, [active]);
+
+  // PC text selection guard + tap-zone handler (Decision 2A, #4.3)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
+    if (e.pointerType === 'touch') coarsePointerRef.current = true;
     if (e.pointerType === 'mouse' && e.button !== 0) return;
     const existingSel = window.getSelection()?.toString().trim() || '';
     pointerDownRef.current = {
@@ -2205,44 +2402,78 @@ export function EbookReaderModal({
       x: e.clientX,
       y: e.clientY,
       hadSelection: existingSel.length > 0,
+      pointerType: e.pointerType || '',
     };
+    if (e.pointerType === 'mouse' && e.button === 0) {
+      isMouseDraggingRef.current = true;
+      const target = e.target instanceof Element ? e.target : null;
+      const clickedOutsidePopover =
+        !target || !target.closest(DICT_POPOVER_SELECTOR);
+      dictWasOpenOnDownRef.current = Boolean(dictSelectionRef.current && clickedOutsidePopover);
+    } else {
+      isMouseDraggingRef.current = false;
+      dictWasOpenOnDownRef.current = false;
+    }
   };
 
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (suppressNextClickDismissRef.current) {
+      suppressNextClickDismissRef.current = false;
+      if (suppressClickTimerRef.current !== null) {
+        window.clearTimeout(suppressClickTimerRef.current);
+        suppressClickTimerRef.current = null;
+      }
+      pointerDownRef.current.active = false;
+      return;
+    }
     if (suppressTapRef.current || lightboxState) return;
-    if (dictTapSuppressRef.current) {
-      dictTapSuppressRef.current = false;
-      const selectionAfterTap = window.getSelection()?.toString().trim() || '';
-      if (!selectionAfterTap && dictSelectionRef.current) dismissDictLookup();
-      return;
-    }
-    if (dictSelectionRef.current) {
-      dismissDictLookup();
-      return;
-    }
-    const target = e.target instanceof Element ? e.target : null;
-    if (target?.closest('a, button, input, textarea, select, img, svg')) return;
 
-    // Decision 2A: drag movement > 5px or non-empty text selection never toggles chrome.
-    // Only validate pointer distance when a matching pointerdown was recorded (fixes pure-touch taps).
     const pd = pointerDownRef.current;
     const hadPointerDown = pd.active;
     pd.active = false;
-    if (hadPointerDown) {
-      const movedDist = Math.hypot(e.clientX - pd.x, e.clientY - pd.y);
-      if (movedDist > 5) return;
-    }
+    const movedDist = hadPointerDown ? Math.hypot(e.clientX - pd.x, e.clientY - pd.y) : 0;
+
+    const target = e.target instanceof Element ? e.target : null;
     const activeSel = window.getSelection()?.toString().trim() || '';
-    if (activeSel.length > 0 || (hadPointerDown && pd.hadSelection)) return;
+    if (movedDist > 5) return;
+    if (activeSel.length > 0) return;
+
+    if (dictSelectionRef.current || dictWasOpenOnDownRef.current) {
+      dictWasOpenOnDownRef.current = false;
+      if (dictSelectionRef.current) dismissDictLookup();
+      return;
+    }
+    if (target?.closest('a, button, input, textarea, select, img, svg')) return;
+    if (hadPointerDown && pd.hadSelection) return;
 
     if (tapLookupEnabled) {
-      const contentEl =
-        viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
+      const contentEl = resolveActiveContentEl();
       if (contentEl && target && contentEl.contains(target)) {
-        const hit = segmentWordAtPoint(e.clientX, e.clientY, contentEl, session?.lang);
+        const touchLike =
+          pd.pointerType === 'touch' || isCoarsePointer || coarsePointerRef.current;
+        const hit = segmentWordAtPoint(
+          e.clientX,
+          e.clientY,
+          contentEl,
+          session?.lang,
+          { applyNativeSelection: !touchLike },
+        );
         if (hit) {
-          dictTapSuppressRef.current = false;
-          setDictSelection({ word: hit.word, lang: hit.lang, rect: hit.rect, context: hit.context });
+          if (touchLike) {
+            mobileHighlightRangeRef.current = hit.range;
+            setMobileHighlightRects(hit.rects);
+          } else {
+            clearMobileHighlight();
+          }
+          openDictSelection({
+            word: hit.word,
+            lang: hit.lang,
+            rect: hit.rect,
+            context: hit.context,
+            phraseWindow: hit.windowText,
+            phraseOffset: hit.windowOffset,
+            canAdjustRange: touchLike,
+          });
           return;
         }
       }
@@ -2316,10 +2547,7 @@ export function EbookReaderModal({
     const dx = endX - startX;
     const dt = Math.max(1, Date.now() - startTime);
     if (Math.abs(dx) > 44 || Math.abs(dx) / dt > 0.34) {
-      suppressTapRef.current = true;
-      window.setTimeout(() => {
-        suppressTapRef.current = false;
-      }, 280);
+      holdSuppressTap(280);
       if (isRtlLayout) {
         if (dx < 0) goPrev();
         else goNext();
@@ -2329,6 +2557,128 @@ export function EbookReaderModal({
       }
     }
   };
+
+  // Mobile custom long-press recognizer (Scheme 4-MOB-A): zero native selection / callout.
+  const cancelLongPress = () => {
+    if (longPressTimerRef.current !== null) {
+      window.clearTimeout(longPressTimerRef.current);
+      longPressTimerRef.current = null;
+    }
+    longPressOriginRef.current = null;
+  };
+
+  const beginLongPress = (e: React.TouchEvent<HTMLDivElement>) => {
+    cancelLongPress();
+    if (e.touches.length !== 1) return;
+    const touch = e.touches[0];
+    if (!touch) return;
+    const target = e.target instanceof Element ? e.target : null;
+    if (!target || target.closest('a, button, img, svg')) return;
+    longPressOriginRef.current = { x: touch.clientX, y: touch.clientY, target: e.target };
+    longPressTimerRef.current = window.setTimeout(() => {
+      longPressTimerRef.current = null;
+      const origin = longPressOriginRef.current;
+      longPressOriginRef.current = null;
+      if (!origin || lightboxState) return;
+      const contentEl = resolveActiveContentEl();
+      if (!contentEl) return;
+      const originEl = origin.target instanceof Element ? origin.target : null;
+      if (!originEl || !contentEl.contains(originEl)) return;
+      if (originEl.closest('a, button, img, svg')) return;
+      const hit = segmentWordAtPoint(
+        origin.x,
+        origin.y,
+        contentEl,
+        session?.lang,
+        { applyNativeSelection: false },
+      );
+      if (!hit) return;
+      mobileHighlightRangeRef.current = hit.range;
+      setMobileHighlightRects(hit.rects);
+      openDictSelection({
+        word: hit.word,
+        lang: hit.lang,
+        rect: hit.rect,
+        context: hit.context,
+        phraseWindow: hit.windowText,
+        phraseOffset: hit.windowOffset,
+        canAdjustRange: true,
+      });
+      longPressFiredRef.current = true;
+      holdSuppressTap(350);
+    }, 380);
+  };
+
+  const handleStageTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
+    coarsePointerRef.current = true;
+    longPressFiredRef.current = false;
+    onPaginatedTouchStart(e);
+    beginLongPress(e);
+  };
+
+  const handleStageTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
+    onPaginatedTouchMove(e);
+    const origin = longPressOriginRef.current;
+    const touch = e.touches[0];
+    if (!origin || !touch || e.touches.length !== 1) {
+      cancelLongPress();
+      return;
+    }
+    const dist = Math.hypot(touch.clientX - origin.x, touch.clientY - origin.y);
+    if (dist > 10) cancelLongPress();
+  };
+
+  const handleStageTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+    onPaginatedTouchEnd(e);
+    if (longPressFiredRef.current) {
+      longPressFiredRef.current = false;
+      holdSuppressTap(350);
+    }
+    cancelLongPress();
+  };
+
+  const handleStageTouchCancel = () => {
+    longPressFiredRef.current = false;
+    cancelLongPress();
+    touchRef.current.active = false;
+    setDragX(0);
+  };
+
+  const handleStageContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (isCoarsePointer || coarsePointerRef.current) e.preventDefault();
+  };
+
+  const handleAdjustRange = useCallback(
+    (side: 'left' | 'right', delta: -1 | 1) => {
+      const currentRange = mobileHighlightRangeRef.current;
+      if (!currentRange) return;
+      const contentEl =
+        viewMode === 'paginated' && !verticalMode
+          ? pageContentRef.current
+          : scrollContentRef.current;
+      if (!contentEl) return;
+      const adjusted = adjustSelectionRange(
+        currentRange,
+        contentEl,
+        side,
+        delta,
+        session?.lang,
+      );
+      if (!adjusted) return;
+      mobileHighlightRangeRef.current = adjusted.range;
+      setMobileHighlightRects(adjusted.rects);
+      openDictSelection({
+        word: adjusted.word,
+        lang: adjusted.lang,
+        rect: adjusted.rect,
+        context: adjusted.context,
+        phraseWindow: adjusted.windowText,
+        phraseOffset: adjusted.windowOffset,
+        canAdjustRange: true,
+      });
+    },
+    [viewMode, verticalMode, session?.lang, openDictSelection],
+  );
 
   // Bottom progress bar click / scrub
   const calcProgIndex = (clientX: number) => {
@@ -2532,7 +2882,7 @@ export function EbookReaderModal({
               >
                 ⚙ 设置
               </Button>
-              <CloseRedButton onClick={onClose} />
+              <CloseRedButton onClick={handleModalClose} />
             </div>
           </div>
         </div>
@@ -2554,21 +2904,20 @@ export function EbookReaderModal({
               setChapterReloadNonce(n => n + 1);
             }}
           >
-            重试
+            ↻ 重试
           </Button>
         </div>
       ) : viewMode === 'paginated' && !verticalMode ? (
         <div
           ref={paginatedStageRef}
+          data-ebook-reader-stage="true"
           onPointerDown={handleStagePointerDown}
           onClick={handleStageTap}
-          onTouchStart={onPaginatedTouchStart}
-          onTouchMove={onPaginatedTouchMove}
-          onTouchEnd={onPaginatedTouchEnd}
-          onTouchCancel={() => {
-            touchRef.current.active = false;
-            setDragX(0);
-          }}
+          onTouchStart={handleStageTouchStart}
+          onTouchMove={handleStageTouchMove}
+          onTouchEnd={handleStageTouchEnd}
+          onTouchCancel={handleStageTouchCancel}
+          onContextMenu={handleStageContextMenu}
           className="flex-1 w-full h-full min-h-0 flex flex-col justify-center overflow-hidden relative"
           style={{
             paddingTop: `${topBarH + 10}px`,
@@ -2619,9 +2968,15 @@ export function EbookReaderModal({
       ) : (
         <div
           ref={scrollerRef}
+          data-ebook-reader-stage="true"
           onScroll={onScroll}
           onPointerDown={handleStagePointerDown}
           onClick={handleStageTap}
+          onTouchStart={handleStageTouchStart}
+          onTouchMove={handleStageTouchMove}
+          onTouchEnd={handleStageTouchEnd}
+          onTouchCancel={handleStageTouchCancel}
+          onContextMenu={handleStageContextMenu}
           className={`flex-1 w-full h-full min-h-0 ${
             verticalMode ? 'overflow-x-auto overflow-y-hidden ef-ebook-vertical' : 'overflow-y-auto overflow-x-hidden'
           }`}
@@ -3268,11 +3623,32 @@ export function EbookReaderModal({
         </div>
       )}
 
+      {mobileHighlightRects.length > 0 && (
+        <div className="fixed inset-0 pointer-events-none z-[310]" aria-hidden="true">
+          {mobileHighlightRects.map((rect, index) => (
+            <div
+              key={`${rect.left}-${rect.top}-${index}`}
+              className="fixed pointer-events-none"
+              style={{
+                left: rect.left,
+                top: rect.top,
+                width: rect.width,
+                height: rect.height,
+                backgroundColor: 'rgba(243, 199, 4, 0.34)',
+                borderBottom: '1px solid rgba(243, 199, 4, 0.8)',
+                borderRadius: 0,
+              }}
+            />
+          ))}
+        </div>
+      )}
+
       <EbookDictPopover
         selection={dictSelection}
         theme={pal}
         onClose={handleDictPopoverClose}
         onNavigateSettings={onNavigateSettings}
+        onAdjustRange={handleAdjustRange}
       />
 
       {lightboxState && (

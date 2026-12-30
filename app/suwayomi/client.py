@@ -114,7 +114,21 @@ def list_sources() -> list[dict[str, Any]]:
                     "nsfw": bool(s.get("isNsfw")), "enabled": True})
     return out
 
-_PREF_FIELDS = "__typename ... on CheckBoxPreference { key title summary currentValue default } ... on SwitchPreference { key title summary currentValue default } ... on ListPreference { key title summary currentValue default entries entryValues } ... on MultiSelectListPreference { key title summary currentValue default entries entryValues } ... on EditTextPreference { key title summary currentValue default }"
+_PREF_FIELDS = (
+    "__typename "
+    "... on CheckBoxPreference { cbKey: key cbTitle: title cbSummary: summary cbValue: currentValue cbDefault: default } "
+    "... on SwitchPreference { swKey: key swTitle: title swSummary: summary swValue: currentValue swDefault: default } "
+    "... on ListPreference { listKey: key listTitle: title listSummary: summary listValue: currentValue listDefault: default listEntries: entries listEntryValues: entryValues } "
+    "... on MultiSelectListPreference { multiKey: key multiTitle: title multiSummary: summary multiValue: currentValue multiDefault: default multiEntries: entries multiEntryValues: entryValues } "
+    "... on EditTextPreference { editKey: key editTitle: title editSummary: summary editValue: currentValue editDefault: default }"
+)
+_PREF_ALIASES = {
+    "CheckBoxPreference": "cb",
+    "SwitchPreference": "sw",
+    "ListPreference": "list",
+    "MultiSelectListPreference": "multi",
+    "EditTextPreference": "edit",
+}
 
 _FILTER_LEAF_FIELDS = (
     "__typename "
@@ -134,13 +148,37 @@ _FILTERS_QUERY = (
     f"query($id: LongString!) {{ source(id: $id) {{ filters {{ {_FILTER_FIELDS} }} }} }}"
 )
 
+def _pref_get(p: dict[str, Any], prefix: str, field: str, *fallbacks: str) -> Any:
+    names = [f"{prefix}{field}"] if prefix else []
+    names.extend(fallbacks)
+    for name in names:
+        value = p.get(name)
+        if value is not None:
+            return value
+    return None
+
 def _norm_pref(p: dict[str, Any], pos: int) -> dict[str, Any]:
-    value = p.get("currentValue") if p.get("currentValue") is not None else p.get("value")
-    if value is None: value = p.get("text")
-    return {"position": pos, "type": str(p.get("__typename") or p.get("type") or ""), "key": str(p.get("key") or ""),
-            "title": str(p.get("title") or ""), "summary": str(p.get("summary") or ""), "value": value,
-            "default": p.get("default"), "entries": list(p.get("entries") or []),
-            "entry_values": list(p.get("entryValues") or p.get("entry_values") or [])}
+    raw_type = p.get("__typename")
+    if raw_type is None or raw_type == "":
+        raw_type = p.get("type")
+    typename = str(raw_type) if raw_type is not None else ""
+    prefix = _PREF_ALIASES.get(typename, "")
+    key = _pref_get(p, prefix, "Key", "key")
+    title = _pref_get(p, prefix, "Title", "title")
+    summary = _pref_get(p, prefix, "Summary", "summary")
+    raw_entries = _pref_get(p, prefix, "Entries", "entries")
+    raw_entry_values = _pref_get(p, prefix, "EntryValues", "entryValues", "entry_values")
+    return {
+        "position": pos,
+        "type": typename,
+        "key": "" if key is None else str(key),
+        "title": "" if title is None else str(title),
+        "summary": "" if summary is None else str(summary),
+        "value": _pref_get(p, prefix, "Value", "currentValue", "value", "text"),
+        "default": _pref_get(p, prefix, "Default", "default"),
+        "entries": list(raw_entries) if isinstance(raw_entries, (list, tuple)) else [],
+        "entry_values": list(raw_entry_values) if isinstance(raw_entry_values, (list, tuple)) else [],
+    }
 def _norm_prefs(raw: Any) -> list[dict[str, Any]]:
     return [_norm_pref(p, i) for i, p in enumerate(raw) if isinstance(p, dict)] if isinstance(raw, list) else []
 
@@ -152,7 +190,10 @@ def update_source_preference(source_id: str, position: int, change: dict[str, An
     q = f"mutation($input: UpdateSourcePreferenceInput!) {{ updateSourcePreference(input: $input) {{ preferences {{ {_PREF_FIELDS} }} }} }}"
     payload = {**(change or {}), "position": int(position)}
     p = _dict(graphql(q, {"input": {"source": str(source_id), "change": payload}}).get("updateSourcePreference"))
-    return _norm_prefs(p.get("preferences") or _dict(p.get("source")).get("preferences"))
+    raw_prefs = p.get("preferences")
+    if raw_prefs is None:
+        raw_prefs = _dict(p.get("source")).get("preferences")
+    return _norm_prefs(raw_prefs)
 
 def _filter_int(value: Any) -> int | None:
     if value is None or isinstance(value, bool):

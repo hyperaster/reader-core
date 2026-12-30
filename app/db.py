@@ -16,15 +16,6 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "browse_layout": "pagination",
     "card_density": "standard",
     "page_size": 30,
-    "default_reader_mode": "single",
-    "default_local_manga_mode": "single",
-    "default_cloud_manga_mode": "webtoon",
-    "default_reader_dir": "rtl",
-    "default_ebook_mode": "paginated",
-    "default_epub_mode": "paginated",
-    "default_txt_mode": "paginated",
-    "default_pdf_mode": "single",
-    "webtoon_gap_px": 12,
     "transcode_mode": "always",
     "transcode_format": "webp",
     "transcode_quality": "standard",
@@ -60,12 +51,23 @@ _INT_SETTING_SPECS: dict[str, tuple[int, int, int]] = {
     # key: (default, min, max)
     "scan_depth": (4, 1, 8),
     "auto_scan_hours": (6, 0, 168),
-    "webtoon_gap_px": (12, 0, 20),
     "thumb_cache_max_mb": (512, 32, 65536),
     "extract_cache_max_mb": (1024, 32, 131072),
     "cloud_poll_hours": (4, 0, 168),
     "suwayomi_port": (14567, 1024, 65535),
 }
+
+_LEGACY_READER_SETTING_KEYS: tuple[str, ...] = (
+    "default_reader_mode",
+    "default_local_manga_mode",
+    "default_cloud_manga_mode",
+    "default_reader_dir",
+    "default_ebook_mode",
+    "default_epub_mode",
+    "default_txt_mode",
+    "default_pdf_mode",
+    "webtoon_gap_px",
+)
 
 
 def _sanitize_setting_value(key: str, value: Any) -> Any:
@@ -805,6 +807,40 @@ def _load_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     for k in list(out.keys()):
         if k in _INT_SETTING_SPECS or k in ("page_size", "browse_layout", "card_density", "transcode_quality"):
             out[k] = _sanitize_setting_value(k, out.get(k))
+    return out
+
+
+def load_legacy_reader_defaults(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Read legacy flat reader settings left in the settings table without mutating them."""
+    placeholders = ",".join("?" for _ in _LEGACY_READER_SETTING_KEYS)
+    rows = conn.execute(
+        f"SELECT key, value_json FROM settings WHERE key IN ({placeholders})",
+        _LEGACY_READER_SETTING_KEYS,
+    ).fetchall()
+    out: dict[str, Any] = {}
+    for row in rows:
+        key = str(row[0])
+        try:
+            value = json.loads(row[1])
+        except Exception:
+            continue
+        if key in (
+            "default_reader_mode",
+            "default_local_manga_mode",
+            "default_cloud_manga_mode",
+            "default_pdf_mode",
+        ):
+            if isinstance(value, str) and value in ("single", "spread", "webtoon", "webtoon_gap"):
+                out[key] = value
+        elif key == "default_reader_dir":
+            if isinstance(value, str) and value in ("rtl", "ltr"):
+                out[key] = value
+        elif key in ("default_ebook_mode", "default_epub_mode", "default_txt_mode"):
+            if isinstance(value, str) and value in ("paginated", "scroll"):
+                out[key] = value
+        elif key == "webtoon_gap_px":
+            if isinstance(value, int) and not isinstance(value, bool):
+                out[key] = max(0, min(20, value))
     return out
 
 

@@ -627,7 +627,7 @@ export function CloudBookDetailPage({
       >
         {loading && chapters.length === 0 ? (
           <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
-            正在加载云端书源档案...
+            正在加载云端书源档案…
           </div>
         ) : (
           <div className="ef-anim-page w-full flex flex-col gap-2.5">
@@ -647,7 +647,7 @@ export function CloudBookDetailPage({
                   variant="outline"
                   onClick={() => setChapterOrder(prev => (prev === 'asc' ? 'desc' : 'asc'))}
                 >
-                  {chapterOrder === 'asc' ? '正序 ↓' : '倒序 ↑'}
+                  {chapterOrder === 'asc' ? '正序' : '倒序'}
                 </Button>
               </div>
             </div>
@@ -658,7 +658,7 @@ export function CloudBookDetailPage({
                   value={chapterQuery}
                   onChange={setChapterQuery}
                   onClear={() => setChapterQuery('')}
-                  placeholder="过滤章节标题、译者或日期..."
+                  placeholder="过滤章节标题、译者或日期…"
                 />
                 {progress && (
                   <Button

@@ -3,6 +3,7 @@ import concurrent.futures
 import importlib.util
 import io
 import json
+import math
 import mimetypes
 import os
 import re
@@ -32,6 +33,14 @@ _USER_PREF_KEYS = (
     "browse_layout",
     "card_density",
     "page_size",
+    "reader_category_prefs",
+    "transcode_mode",
+    "transcode_format",
+    "transcode_quality",
+    "webp_transcode",
+)
+
+_LEGACY_READER_PREF_KEYS = (
     "default_reader_mode",
     "default_local_manga_mode",
     "default_cloud_manga_mode",
@@ -41,11 +50,16 @@ _USER_PREF_KEYS = (
     "default_txt_mode",
     "default_pdf_mode",
     "webtoon_gap_px",
-    "transcode_mode",
-    "transcode_format",
-    "transcode_quality",
-    "webp_transcode",
 )
+_READER_IMAGE_CATEGORIES = ("local_manga", "cloud_manga", "pdf")
+_READER_EBOOK_CATEGORIES = ("epub", "txt")
+_IMAGE_READER_MODES = ("single", "spread", "webtoon", "webtoon_gap")
+_READER_DIRS = ("rtl", "ltr")
+_IMAGE_SCALE_MODES = ("fit_screen", "fit_width", "fit_height", "original")
+_READER_PAPER_THEMES = ("ivory", "warm", "gray", "dark")
+_EBOOK_VIEW_MODES = ("paginated", "scroll")
+_EBOOK_COLS_MODES = ("single", "double")
+_EBOOK_FONTS = ("syht", "syst", "lxgw", "zqfs", "hcqy")
 
 
 @dataclass
@@ -310,7 +324,163 @@ def _format_book_row(
     return d
 
 
+def _sanitize_reader_category_prefs(raw: Any) -> dict[str, dict[str, Any]]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    for category in _READER_IMAGE_CATEGORIES:
+        src = raw.get(category)
+        if not isinstance(src, dict):
+            continue
+        item: dict[str, Any] = {}
+        value = src.get("mode")
+        if isinstance(value, str) and value in _IMAGE_READER_MODES:
+            item["mode"] = value
+        value = src.get("readDir")
+        if isinstance(value, str) and value in _READER_DIRS:
+            item["readDir"] = value
+        value = src.get("scaleMode")
+        if isinstance(value, str) and value in _IMAGE_SCALE_MODES:
+            item["scaleMode"] = value
+        value = src.get("paperTheme")
+        if isinstance(value, str) and value in _READER_PAPER_THEMES:
+            item["paperTheme"] = value
+        value = src.get("offsetFirstPage")
+        if isinstance(value, bool):
+            item["offsetFirstPage"] = value
+        value = src.get("webtoonPadding")
+        if isinstance(value, int) and not isinstance(value, bool):
+            item["webtoonPadding"] = max(0, min(10, value))
+        value = src.get("webtoonGap")
+        if isinstance(value, int) and not isinstance(value, bool):
+            item["webtoonGap"] = max(0, min(20, value))
+        if item:
+            out[category] = item
+
+    for category in _READER_EBOOK_CATEGORIES:
+        src = raw.get(category)
+        if not isinstance(src, dict):
+            continue
+        item = {}
+        value = src.get("viewMode")
+        if isinstance(value, str) and value in _EBOOK_VIEW_MODES:
+            item["viewMode"] = value
+        value = src.get("colsMode")
+        if isinstance(value, str) and value in _EBOOK_COLS_MODES:
+            item["colsMode"] = value
+        value = src.get("verticalMode")
+        if isinstance(value, bool):
+            item["verticalMode"] = value
+        value = src.get("paperTheme")
+        if isinstance(value, str) and value in _READER_PAPER_THEMES:
+            item["paperTheme"] = value
+        value = src.get("fontFamily")
+        if isinstance(value, str) and value in _EBOOK_FONTS:
+            item["fontFamily"] = value
+        value = src.get("fontSize")
+        if isinstance(value, int) and not isinstance(value, bool):
+            item["fontSize"] = max(15, min(30, value))
+        value = src.get("lineHeight")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            num = float(value)
+            if math.isfinite(num):
+                item["lineHeight"] = round(max(1.5, min(2.0, num)), 1)
+        value = src.get("paraGap")
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            num = float(value)
+            if math.isfinite(num):
+                item["paraGap"] = round(max(0.5, min(1.5, num)), 1)
+        value = src.get("marginPx")
+        if isinstance(value, int) and not isinstance(value, bool):
+            item["marginPx"] = max(8, min(160, value))
+        value = src.get("justify")
+        if isinstance(value, bool):
+            item["justify"] = value
+        value = src.get("tapLookupEnabled")
+        if isinstance(value, bool):
+            item["tapLookupEnabled"] = value
+        if item:
+            out[category] = item
+    return out
+
+
+def _merge_reader_category_prefs(
+    base: dict[str, dict[str, Any]],
+    patch: dict[str, dict[str, Any]],
+) -> dict[str, dict[str, Any]]:
+    merged = {category: dict(fields) for category, fields in base.items()}
+    for category, fields in patch.items():
+        if category in merged:
+            merged[category].update(fields)
+        elif fields:
+            merged[category] = dict(fields)
+    return merged
+
+
+def _sanitize_legacy_reader_prefs(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, Any] = {}
+    for key in (
+        "default_reader_mode",
+        "default_local_manga_mode",
+        "default_cloud_manga_mode",
+        "default_pdf_mode",
+    ):
+        value = raw.get(key)
+        if isinstance(value, str) and value in _IMAGE_READER_MODES:
+            out[key] = value
+    value = raw.get("default_reader_dir")
+    if isinstance(value, str) and value in _READER_DIRS:
+        out["default_reader_dir"] = value
+    for key in ("default_ebook_mode", "default_epub_mode", "default_txt_mode"):
+        value = raw.get(key)
+        if isinstance(value, str) and value in _EBOOK_VIEW_MODES:
+            out[key] = value
+    value = raw.get("webtoon_gap_px")
+    if isinstance(value, int) and not isinstance(value, bool):
+        out["webtoon_gap_px"] = max(0, min(20, value))
+    return out
+
+
+def _synthesize_reader_category_prefs(legacy: dict[str, Any]) -> dict[str, dict[str, Any]]:
+    if not legacy:
+        return {}
+    out: dict[str, dict[str, Any]] = {}
+    image_mode_fallback = legacy.get("default_reader_mode")
+    read_dir = legacy.get("default_reader_dir")
+    webtoon_gap = legacy.get("webtoon_gap_px")
+    for category, mode_key in (
+        ("local_manga", "default_local_manga_mode"),
+        ("cloud_manga", "default_cloud_manga_mode"),
+        ("pdf", "default_pdf_mode"),
+    ):
+        item: dict[str, Any] = {}
+        mode = legacy.get(mode_key) or image_mode_fallback
+        if mode:
+            item["mode"] = mode
+        if read_dir:
+            item["readDir"] = read_dir
+        if webtoon_gap is not None:
+            item["webtoonGap"] = webtoon_gap
+        if item:
+            out[category] = item
+    ebook_view_fallback = legacy.get("default_ebook_mode")
+    for category, view_key in (
+        ("epub", "default_epub_mode"),
+        ("txt", "default_txt_mode"),
+    ):
+        view_mode = legacy.get(view_key) or ebook_view_fallback
+        if view_mode:
+            out[category] = {"viewMode": view_mode}
+    return out
+
+
 def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], is_admin: bool) -> dict[str, Any]:
+    if not isinstance(global_s, dict):
+        global_s = {}
+    if not isinstance(user_prefs, dict):
+        user_prefs = {}
     if is_admin:
         merged = dict(global_s)
     else:
@@ -320,15 +490,6 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
                 "browse_layout",
                 "card_density",
                 "page_size",
-                "default_reader_mode",
-                "default_local_manga_mode",
-                "default_cloud_manga_mode",
-                "default_reader_dir",
-                "default_ebook_mode",
-                "default_epub_mode",
-                "default_txt_mode",
-                "default_pdf_mode",
-                "webtoon_gap_px",
                 "transcode_mode",
                 "transcode_format",
                 "transcode_quality",
@@ -336,7 +497,29 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
             )
         }
         merged["cloud_enabled"] = bool(global_s.get("cloud_enabled"))
+    for key in _LEGACY_READER_PREF_KEYS:
+        merged.pop(key, None)
+
+    base_category_prefs = _sanitize_reader_category_prefs(global_s.get("reader_category_prefs"))
+    user_category_prefs = _sanitize_reader_category_prefs(user_prefs.get("reader_category_prefs"))
+    legacy_defaults: dict[str, Any] = {}
+    try:
+        if config.DB_PATH.exists():
+            legacy_defaults.update(db.load_legacy_reader_defaults(db.get_conn()))
+    except Exception:
+        pass
+    legacy_defaults.update(_sanitize_legacy_reader_prefs(global_s))
+    legacy_defaults.update(_sanitize_legacy_reader_prefs(user_prefs))
+    for category, fields in _synthesize_reader_category_prefs(legacy_defaults).items():
+        if category not in base_category_prefs and category not in user_category_prefs:
+            base_category_prefs[category] = fields
+    merged["reader_category_prefs"] = _merge_reader_category_prefs(
+        base_category_prefs, user_category_prefs
+    )
+
     for k in _USER_PREF_KEYS:
+        if k == "reader_category_prefs":
+            continue
         if k in user_prefs and user_prefs[k] is not None:
             merged[k] = user_prefs[k]
     merged["stream_mode"] = "NTFY" if global_s.get("ntfy_enabled") else "NONE"
@@ -581,18 +764,12 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     if k == "page_size":
                         iv = int(val)
                         val = iv if iv in (30, 50, 80, 100) else 30
+                    elif k == "reader_category_prefs":
+                        val = _sanitize_reader_category_prefs(val)
                     elif k == "browse_layout":
                         val = val if val in ("pagination", "waterfall") else "pagination"
                     elif k == "card_density":
                         val = val if val in ("comfortable", "standard", "compact") else "standard"
-                    elif k in ("default_reader_mode", "default_local_manga_mode", "default_cloud_manga_mode", "default_pdf_mode"):
-                        val = val if val in ("single", "spread", "webtoon", "webtoon_gap") else "single"
-                    elif k == "default_reader_dir":
-                        val = val if val in ("rtl", "ltr") else "rtl"
-                    elif k in ("default_ebook_mode", "default_epub_mode", "default_txt_mode"):
-                        val = val if val in ("paginated", "scroll") else "paginated"
-                    elif k == "webtoon_gap_px":
-                        val = max(0, min(20, int(val)))
                     elif k == "transcode_mode":
                         val = val if val in ("always", "cellular", "off") else "always"
                     elif k == "transcode_format":
@@ -600,6 +777,17 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     elif k == "transcode_quality":
                         val = val if val in ("standard", "high", "lossless") else "standard"
                     filtered[k] = val
+            if "reader_category_prefs" in filtered:
+                current_prefs = user.get("prefs") if isinstance(user, dict) else {}
+                existing_category_prefs = (
+                    current_prefs.get("reader_category_prefs")
+                    if isinstance(current_prefs, dict)
+                    else None
+                )
+                filtered["reader_category_prefs"] = _merge_reader_category_prefs(
+                    _sanitize_reader_category_prefs(existing_category_prefs),
+                    filtered["reader_category_prefs"],
+                )
             prefs = auth.update_user_prefs(uid, filtered)
             merged = _merge_user_settings(db.get_settings(), prefs, is_admin)
             return json_resp({"ok": True, "prefs": prefs, "settings": merged})

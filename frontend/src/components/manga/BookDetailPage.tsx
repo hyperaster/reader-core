@@ -616,7 +616,7 @@ export function BookDetailPage({
               onClick={() => void toggleEditMode()}
               className="!px-2 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
             >
-              {editing ? '关闭编辑' : '✎ 编辑元数据'}
+              {editing ? '关闭编辑' : '✎ 编辑信息'}
             </Button>
           )}
         </div>
@@ -736,7 +736,7 @@ export function BookDetailPage({
                     )}
 
                     <p className="m-0 text-[12.5px] text-[var(--text-2)] leading-relaxed whitespace-pre-wrap max-h-[96px] overflow-y-auto pr-1">
-                      {book.description || '暂无简介信息，管理员可点击右上角「编辑元数据」手动补全。'}
+                      {book.description || '暂无简介信息，管理员可点击右上角「编辑信息」手动补全。'}
                     </p>
                   </div>
                 </div>
@@ -763,7 +763,7 @@ export function BookDetailPage({
                             window.location.href = `/api/library/books/${book.id}/download`;
                           }}
                         >
-                          ↓ 下载
+                          下载
                         </Button>
                       )}
                       <Dropdown
@@ -931,7 +931,7 @@ export function BookDetailPage({
                   variant="outline"
                   onClick={() => setTocOrder(prev => (prev === 'asc' ? 'desc' : 'asc'))}
                 >
-                  {tocOrder === 'asc' ? '正序 ↓' : '倒序 ↑'}
+                  {tocOrder === 'asc' ? '正序' : '倒序'}
                 </Button>
               </div>
             </div>

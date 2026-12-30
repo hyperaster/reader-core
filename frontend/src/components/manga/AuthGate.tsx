@@ -70,7 +70,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
         <form onSubmit={submit} className="p-5 flex flex-col gap-3.5">
           <div className="text-[12.5px] text-[var(--text-2)] leading-relaxed">
             {setupRequired
-              ? '首次启动需创建管理员账号，创建后可配置本地漫画与文书书库，并支持添加多用户读者账号。'
+              ? '首次启动需创建管理员账号，创建后可配置本地漫画与文书书库，并支持多账号普通用户管理。'
               : '请输入账号密码登录 READER HUB，所有书架、书签与阅读进度按账号独立隔离保存。'}
           </div>
           <Field
@@ -111,7 +111,7 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
             </div>
           )}
           <Button type="submit" variant="accent" disabled={loading} className="w-full mt-1">
-            {loading ? '提交中...' : setupRequired ? '创建管理员并进入书库' : '登录系统'}
+            {loading ? '提交中...' : setupRequired ? 'INITIALIZE // 完成初始化' : 'LOGIN // 登录系统'}
           </Button>
         </form>
       </div>

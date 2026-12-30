@@ -265,10 +265,21 @@ export interface CloudDetailTarget {
 
 export type DictLang = 'zh' | 'en' | 'ja';
 
+export interface DictExampleItem {
+  text: string;
+  translation?: string;
+  reading?: string;
+}
+
+export interface DictSenseItem {
+  gloss: string;
+  examples?: DictExampleItem[];
+}
+
 export interface DictEntrySection {
   label: string;
   pos?: string;
-  items: string[];
+  items: Array<string | DictSenseItem>;
 }
 
 export interface DictLookupEntry {
@@ -277,6 +288,7 @@ export interface DictLookupEntry {
   pitch?: string;
   pos?: string;
   source_name?: string;
+  is_phrase?: boolean;
   sections: DictEntrySection[];
 }
 
@@ -286,8 +298,10 @@ export interface DictLookupResponse {
   lang: DictLang;
   installed: boolean;
   matched_word: string;
+  matched_phrase?: string;
   lemma: string;
   entries: DictLookupEntry[];
+  fallback_entries?: DictLookupEntry[];
 }
 
 export interface DictPackStatus {
@@ -392,6 +406,44 @@ export interface BookmarkItem {
 export type ImageReaderMode = 'single' | 'spread' | 'webtoon' | 'webtoon_gap';
 export type ImageReaderDir = 'rtl' | 'ltr';
 export type EbookViewMode = 'paginated' | 'scroll';
+export type ReaderCategory = 'local_manga' | 'cloud_manga' | 'pdf' | 'epub' | 'txt';
+export type ImageScaleMode = 'fit_screen' | 'fit_width' | 'fit_height' | 'original';
+export type ReaderPaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
+export type EbookFont = 'syht' | 'syst' | 'lxgw' | 'zqfs' | 'hcqy';
+export type EbookCols = 'single' | 'double';
+
+export interface ImageCategoryPrefs {
+  mode?: ImageReaderMode;
+  readDir?: ImageReaderDir;
+  scaleMode?: ImageScaleMode;
+  paperTheme?: ReaderPaperTheme;
+  offsetFirstPage?: boolean;
+  webtoonPadding?: number;
+  webtoonGap?: number;
+}
+
+export interface EbookCategoryPrefs {
+  viewMode?: EbookViewMode;
+  colsMode?: EbookCols;
+  verticalMode?: boolean;
+  paperTheme?: ReaderPaperTheme;
+  fontFamily?: EbookFont;
+  fontSize?: number;
+  lineHeight?: number;
+  paraGap?: number;
+  marginPx?: number;
+  justify?: boolean;
+  tapLookupEnabled?: boolean;
+}
+
+export interface ReaderCategoryPrefsMap {
+  local_manga?: ImageCategoryPrefs;
+  cloud_manga?: ImageCategoryPrefs;
+  pdf?: ImageCategoryPrefs;
+  epub?: EbookCategoryPrefs;
+  txt?: EbookCategoryPrefs;
+}
+
 export type CardDensity = 'comfortable' | 'standard' | 'compact';
 export type TranscodeMode = 'always' | 'cellular' | 'off';
 export type TranscodeFormat = 'webp' | 'avif' | 'jpeg';
@@ -405,15 +457,7 @@ export interface AppSettings {
   browse_layout: 'pagination' | 'waterfall';
   card_density: CardDensity;
   page_size: number;
-  default_reader_mode: ImageReaderMode;
-  default_local_manga_mode: ImageReaderMode;
-  default_cloud_manga_mode: ImageReaderMode;
-  default_reader_dir: ImageReaderDir;
-  default_ebook_mode: EbookViewMode;
-  default_epub_mode: EbookViewMode;
-  default_txt_mode: EbookViewMode;
-  default_pdf_mode: ImageReaderMode;
-  webtoon_gap_px: number;
+  reader_category_prefs?: ReaderCategoryPrefsMap;
   transcode_mode: TranscodeMode;
   transcode_format: TranscodeFormat;
   transcode_quality: TranscodeQuality;
@@ -645,12 +689,20 @@ export const api = {
 
   // EPUB Offline Dictionary
   lookupDict: (
-    params: { word: string; lang?: 'auto' | DictLang; candidates?: string[] },
+    params: {
+      word: string;
+      lang?: 'auto' | DictLang;
+      candidates?: string[];
+      phrase_window?: string;
+      phrase_offset?: number;
+    },
     signal?: AbortSignal,
   ) => {
     const sp = new URLSearchParams({ word: params.word });
     if (params.lang) sp.set('lang', params.lang);
     if (params.candidates && params.candidates.length > 0) sp.set('candidates', params.candidates.join(','));
+    if (params.phrase_window !== undefined) sp.set('phrase_window', params.phrase_window);
+    if (params.phrase_offset !== undefined) sp.set('phrase_offset', String(params.phrase_offset));
     return req<DictLookupResponse>(`/api/reader/dict/lookup?${sp.toString()}`, { signal });
   },
   dictStatus: (signal?: AbortSignal) =>
@@ -916,12 +968,6 @@ export const api = {
   bookDownloadUrl: (bookId: number, chapterId?: number): string =>
     `/api/library/books/${bookId}/download${chapterId ? `?chapter_id=${chapterId}` : ''}`,
   getDiagnostics: () => req<DiagnosticsInfo>('/api/admin/diagnostics'),
-  exportUserData: () => req<Record<string, unknown>>('/api/auth/export'),
-  importUserData: (payload: Record<string, unknown>) =>
-    req<{ ok: boolean; imported?: Record<string, number> }>('/api/auth/import', {
-      method: 'POST',
-      body: JSON.stringify(payload),
-    }),
   resetScrape: (bookId?: number) =>
     req<{ ok: boolean; reset: number }>('/api/admin/scrape/reset', {
       method: 'POST',

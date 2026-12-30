@@ -175,48 +175,51 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
   return (
     <div className="flex flex-col gap-4 min-w-0">
       <Panel idx="01" title="REPOS // 扩展仓库源" tag={`${repos.length} REPO`} bodyClassName="p-4 flex flex-col gap-3">
-        <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center">
+        <div className="flex flex-col sm:flex-row sm:items-start gap-2">
           <div className="flex-1 min-w-0">
             <Field
+              label="扩展仓库地址"
+              hint="填写兼容的扩展仓库索引地址，或直接上传本地 .APK 扩展包。"
               value={repoUrl}
               onChange={e => setRepoUrl(e.target.value)}
               onKeyDown={e => { if (e.key === 'Enter') void handleAddRepo(); }}
-              placeholder="输入 Tachiyomi / Mihon 扩展仓库 INDEX.MIN.JSON 链接..."
-              aria-label="扩展仓库 INDEX.MIN.JSON 链接"
+              aria-label="扩展仓库地址"
             />
           </div>
-          <Button variant="accent" disabled={addingRepo || !repoUrl.trim()} onClick={() => void handleAddRepo()}>
-            {addingRepo ? '添加中...' : '+ 添加仓库'}
-          </Button>
-          <Button variant="outline" disabled={refreshingExt} onClick={() => void handleRefreshExtensions()}>
-            {refreshingExt ? '刷新中...' : '↻ 刷新扩展'}
-          </Button>
-          <Button
-            variant="outline"
-            disabled={uploadingApk}
-            onClick={() => document.getElementById(apkInputId.current)?.click()}
-          >
-            {uploadingApk ? '上传中...' : '+ 上传 APK'}
-          </Button>
-          <div className="hidden">
-            <Field
-              id={apkInputId.current}
-              type="file"
-              accept=".APK,application/vnd.android.package-archive"
-              className="hidden"
+          <div className="flex flex-wrap items-center gap-2 sm:pt-[24px]">
+            <Button variant="accent" disabled={addingRepo || !repoUrl.trim()} onClick={() => void handleAddRepo()}>
+              {addingRepo ? '添加中...' : '+ 添加仓库'}
+            </Button>
+            <Button variant="outline" disabled={refreshingExt} onClick={() => void handleRefreshExtensions()}>
+              {refreshingExt ? '刷新中...' : '↻ 刷新扩展'}
+            </Button>
+            <Button
+              variant="outline"
               disabled={uploadingApk}
-              onChange={e => {
-                const file = e.target.files?.[0];
-                if (file) void handleUploadApk(file);
-                e.target.value = '';
-              }}
-            />
+              onClick={() => document.getElementById(apkInputId.current)?.click()}
+            >
+              {uploadingApk ? '上传中...' : '+ 上传扩展'}
+            </Button>
+            <div className="hidden">
+              <Field
+                id={apkInputId.current}
+                type="file"
+                accept=".APK,application/vnd.android.package-archive"
+                className="hidden"
+                disabled={uploadingApk}
+                onChange={e => {
+                  const file = e.target.files?.[0];
+                  if (file) void handleUploadApk(file);
+                  e.target.value = '';
+                }}
+              />
+            </div>
           </div>
         </div>
 
         {repos.length === 0 ? (
           <div className="py-8 px-4 text-center text-[12.5px] leading-relaxed text-[var(--text-2)] border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)]">
-            尚未添加扩展仓库。支持标准 Suwayomi / Mihon / Tachiyomi 仓库 INDEX.MIN.JSON，或直接上传本地 .APK 扩展包。
+            尚未添加扩展仓库。支持标准 SUWAYOMI / MIHON / TACHIYOMI 仓库 INDEX.MIN.JSON，或直接上传本地 .APK 扩展包。
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -256,7 +259,7 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
         {loadingExt ? (
           <div className="py-10 text-center ef-mono text-[12px] text-[var(--text-3)]">正在加载扩展包列表...</div>
         ) : extensions.length === 0 ? (
-          <div className="py-10 px-4 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] text-[12.5px] text-[var(--text-2)]">尚未获取到扩展包。请添加扩展仓库后点击「↻ 刷新扩展」，或直接上传本地 APK 扩展包。</div>
+          <div className="py-10 px-4 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] text-[12.5px] text-[var(--text-2)]">尚未获取到扩展包。请先添加扩展仓库并点击「↻ 刷新扩展」，或直接上传本地 .APK 扩展包。</div>
         ) : filtered.length === 0 ? (
           <div className="py-10 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] ef-mono text-[12px] text-[var(--text-3)]">
             当前筛选条件下未找到扩展包

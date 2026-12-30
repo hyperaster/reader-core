@@ -14,7 +14,10 @@ export interface SegmentedHit {
   lang: DictLang;
   range: Range;
   rect: RectBox;
+  rects: RectBox[];
   context: string;
+  windowText: string;
+  windowOffset: number;
 }
 
 const HIRAGANA_KATAKANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/;
@@ -23,6 +26,10 @@ const CJK_OR_KANA_RE = /[\u3040-\u30FF\u4E00-\u9FFF]/;
 const ASCII_WORD_CHAR_RE = /[A-Za-z0-9'-]/;
 const ASCII_LETTER_RE = /[A-Za-z]/;
 const CONTEXT_RADIUS = 30;
+const PHRASE_WINDOW_RADIUS = 80;
+const BLOCK_SELECTOR =
+  'p, div, li, blockquote, h1, h2, h3, h4, h5, h6, td, dd, dt';
+const RUBY_ANNOTATION_SELECTOR = 'rt, rp';
 
 function trimPunctuation(text: string): string {
   return (text || '').replace(/^[\s\p{P}\p{S}]+|[\s\p{P}\p{S}]+$/gu, '');
@@ -198,25 +205,262 @@ function locateCaret(clientX: number, clientY: number): CaretPositionLike | null
   return null;
 }
 
+export function isInsideRubyAnnotation(node: Node | null): boolean {
+  let current: Node | null = node;
+  while (current) {
+    if (current.nodeType === Node.ELEMENT_NODE) {
+      const tag = (current as Element).tagName.toLowerCase();
+      if (tag === 'rt' || tag === 'rp') return true;
+    }
+    current = current.parentNode;
+  }
+  return false;
+}
+
+export function extractRangeTextExcludingRuby(range: Range): string {
+  try {
+    if (isInsideRubyAnnotation(range.commonAncestorContainer)) return '';
+    const fragment = range.cloneContents();
+    fragment.querySelectorAll(RUBY_ANNOTATION_SELECTOR).forEach(el => el.remove());
+    return (fragment.textContent || '').replace(/\s+/g, ' ').trim();
+  } catch {
+    return '';
+  }
+}
+
+export interface BlockTextSegment {
+  node: Text;
+  start: number;
+  end: number;
+}
+
+export interface BlockTextMap {
+  block: HTMLElement;
+  fullText: string;
+  segments: BlockTextSegment[];
+  domPointToTextIndex: (node: Node, offset: number) => number | null;
+  textSpanToRange: (start: number, end: number) => Range | null;
+}
+
+function findBlockWithinRoot(anchorNode: Node, rootEl: HTMLElement): HTMLElement {
+  let current: Element | null =
+    anchorNode.nodeType === Node.ELEMENT_NODE
+      ? (anchorNode as Element)
+      : anchorNode.parentElement;
+  while (current && current !== rootEl) {
+    if (current.matches(BLOCK_SELECTOR)) return current as HTMLElement;
+    current = current.parentElement;
+  }
+  return rootEl;
+}
+
+export function buildBlockTextMap(
+  anchorNode: Node,
+  rootEl: HTMLElement,
+): BlockTextMap {
+  const block = findBlockWithinRoot(anchorNode, rootEl);
+  const segments: BlockTextSegment[] = [];
+  const walker = document.createTreeWalker(block, NodeFilter.SHOW_TEXT);
+  let fullText = '';
+  let node = walker.nextNode();
+  while (node) {
+    if (
+      node.nodeType === Node.TEXT_NODE &&
+      !isInsideRubyAnnotation(node)
+    ) {
+      const textNode = node as Text;
+      const value = textNode.data || '';
+      if (value.length > 0) {
+        const start = fullText.length;
+        fullText += value;
+        segments.push({ node: textNode, start, end: fullText.length });
+      }
+    }
+    node = walker.nextNode();
+  }
+
+  const domPointToTextIndex = (pointNode: Node, offset: number): number | null => {
+    if (isInsideRubyAnnotation(pointNode)) return null;
+    if (pointNode !== block && !block.contains(pointNode)) return null;
+
+    const direct = segments.find(segment => segment.node === pointNode);
+    if (direct) {
+      const clamped = Math.max(0, Math.min(offset, direct.node.length));
+      return direct.start + clamped;
+    }
+
+    const pointRange = document.createRange();
+    try {
+      pointRange.setStart(pointNode, offset);
+      pointRange.collapse(true);
+    } catch {
+      return null;
+    }
+
+    let index = 0;
+    for (const segment of segments) {
+      try {
+        const startRelation = pointRange.comparePoint(segment.node, 0);
+        const endRelation = pointRange.comparePoint(
+          segment.node,
+          segment.node.length,
+        );
+        if (endRelation === -1 || (endRelation === 0 && startRelation === -1)) {
+          index += segment.end - segment.start;
+        }
+      } catch {
+        return null;
+      }
+    }
+    return index;
+  };
+
+  const textSpanToRange = (rawStart: number, rawEnd: number): Range | null => {
+    const start = Math.max(0, Math.min(rawStart, fullText.length));
+    const end = Math.max(0, Math.min(rawEnd, fullText.length));
+    if (end <= start) return null;
+
+    let startSegment: BlockTextSegment | undefined;
+    let endSegment: BlockTextSegment | undefined;
+    for (const segment of segments) {
+      if (!startSegment && segment.end > start) startSegment = segment;
+      if (segment.start < end) endSegment = segment;
+    }
+    if (!startSegment || !endSegment) return null;
+
+    const startOffset = Math.max(
+      0,
+      Math.min(start - startSegment.start, startSegment.node.length),
+    );
+    const endOffset = Math.max(
+      0,
+      Math.min(end - endSegment.start, endSegment.node.length),
+    );
+    if (
+      startSegment === endSegment
+        ? startOffset >= endOffset
+        : startOffset >= startSegment.node.length || endOffset <= 0
+    ) {
+      return null;
+    }
+
+    const range = document.createRange();
+    try {
+      range.setStart(startSegment.node, startOffset);
+      range.setEnd(endSegment.node, endOffset);
+      return range;
+    } catch {
+      return null;
+    }
+  };
+
+  return { block, fullText, segments, domPointToTextIndex, textSpanToRange };
+}
+
+function toRectBox(rect: DOMRect | DOMRectReadOnly): RectBox {
+  return {
+    top: rect.top,
+    bottom: rect.bottom,
+    left: rect.left,
+    right: rect.right,
+    width: rect.width,
+    height: rect.height,
+  };
+}
+
+function measureRange(range: Range): { rect: RectBox; rects: RectBox[] } {
+  return {
+    rect: toRectBox(range.getBoundingClientRect()),
+    rects: Array.from(range.getClientRects())
+      .filter(rect => rect.width > 0 && rect.height > 0)
+      .map(toRectBox),
+  };
+}
+
+function buildContext(fullText: string, start: number, end: number): string {
+  return fullText
+    .slice(
+      Math.max(0, start - CONTEXT_RADIUS),
+      Math.min(fullText.length, end + CONTEXT_RADIUS),
+    )
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+
+function buildPhraseWindow(
+  fullText: string,
+  start: number,
+  end: number,
+): { windowText: string; windowOffset: number } {
+  const windowStart = Math.max(0, start - PHRASE_WINDOW_RADIUS);
+  const windowEnd = Math.min(fullText.length, end + PHRASE_WINDOW_RADIUS);
+  return {
+    windowText: fullText.slice(windowStart, windowEnd),
+    windowOffset: start - windowStart,
+  };
+}
+
+function previousEnglishWordStart(str: string, from: number): number | null {
+  let end = Math.max(0, Math.min(from, str.length));
+  while (end > 0 && !isAsciiWordChar(str[end - 1])) end -= 1;
+  if (end === 0) return null;
+  let start = end;
+  while (start > 0 && isAsciiWordChar(str[start - 1])) start -= 1;
+  ({ start, end } = trimAsciiWord(str, start, end));
+  if (start >= end || !ASCII_LETTER_RE.test(str.slice(start, end))) return null;
+  return start;
+}
+
+function nextEnglishWordEnd(str: string, from: number): number | null {
+  let start = Math.max(0, Math.min(from, str.length));
+  while (start < str.length && !isAsciiWordChar(str[start])) start += 1;
+  if (start >= str.length) return null;
+  let end = start;
+  while (end < str.length && isAsciiWordChar(str[end])) end += 1;
+  ({ start, end } = trimAsciiWord(str, start, end));
+  if (start >= end || !ASCII_LETTER_RE.test(str.slice(start, end))) return null;
+  return end;
+}
+
+function previousCjkCharacter(str: string, from: number): number | null {
+  for (let index = Math.min(from, str.length) - 1; index >= 0; index -= 1) {
+    if (isCjkOrKanaChar(str[index])) return index;
+  }
+  return null;
+}
+
+function nextCjkCharacterEnd(str: string, from: number): number | null {
+  for (let index = Math.max(0, from); index < str.length; index += 1) {
+    if (isCjkOrKanaChar(str[index])) return index + 1;
+  }
+  return null;
+}
+
+function isWordEdgeCharacter(char: string | undefined): boolean {
+  return Boolean(char && /[\p{L}\p{N}]/u.test(char));
+}
+
 export function segmentWordAtPoint(
   clientX: number,
   clientY: number,
   rootEl: HTMLElement,
   bookLang?: string,
+  options?: { applyNativeSelection?: boolean },
 ): SegmentedHit | null {
   const caret = locateCaret(clientX, clientY);
   if (!caret) return null;
 
   const node = caret.offsetNode;
-  if (node.nodeType !== Node.TEXT_NODE || !rootEl.contains(node)) return null;
+  if (!rootEl.contains(node) || isInsideRubyAnnotation(node)) return null;
 
-  const str = node.textContent || '';
+  const map = buildBlockTextMap(node, rootEl);
+  const str = map.fullText;
   if (!str) return null;
 
-  const offset = Math.max(0, Math.min(caret.offset, Math.max(0, str.length - 1)));
-  const context = str
-    .slice(Math.max(0, offset - CONTEXT_RADIUS), Math.min(str.length, offset + CONTEXT_RADIUS + 1))
-    .trim();
+  const mappedIndex = map.domPointToTextIndex(node, caret.offset);
+  if (mappedIndex === null) return null;
+  const offset = Math.max(0, Math.min(mappedIndex, str.length - 1));
+  const caretContext = buildContext(str, offset, offset + 1);
 
   const asciiRange = expandAsciiAt(str, offset);
   let selectedRange: { start: number; end: number } | null = null;
@@ -232,39 +476,202 @@ export function segmentWordAtPoint(
         ? str[offset - 1]
         : '';
     if (!localChar) return null;
-    const cjkLang = detectTextLang(localChar, bookLang, context);
+    const cjkLang = detectTextLang(localChar, bookLang, caretContext);
     selectedRange = segmentCjkAt(str, offset, cjkLang === 'ja' ? 'ja' : 'zh');
     if (!selectedRange) return null;
-    lang = detectTextLang(str.slice(selectedRange.start, selectedRange.end), bookLang, context);
+    lang = detectTextLang(
+      str.slice(selectedRange.start, selectedRange.end),
+      bookLang,
+      caretContext,
+    );
   }
 
   const word = str.slice(selectedRange.start, selectedRange.end);
   if (!word.trim() || !/[\p{L}\p{N}]/u.test(word)) return null;
 
-  const range = document.createRange();
-  range.setStart(node, selectedRange.start);
-  range.setEnd(node, selectedRange.end);
+  const range = map.textSpanToRange(selectedRange.start, selectedRange.end);
+  if (!range) return null;
 
-  const selection = window.getSelection();
-  if (selection) {
-    selection.removeAllRanges();
-    selection.addRange(range);
+  if (options?.applyNativeSelection !== false) {
+    const selection = window.getSelection();
+    if (selection) {
+      selection.removeAllRanges();
+      selection.addRange(range);
+    }
   }
 
-  const rect = range.getBoundingClientRect();
+  const { rect, rects } = measureRange(range);
+  const context = buildContext(str, selectedRange.start, selectedRange.end);
+  const { windowText, windowOffset } = buildPhraseWindow(
+    str,
+    selectedRange.start,
+    selectedRange.end,
+  );
   return {
     word,
     lang,
     range,
-    rect: {
-      top: rect.top,
-      bottom: rect.bottom,
-      left: rect.left,
-      right: rect.right,
-      width: rect.width,
-      height: rect.height,
-    },
+    rect,
+    rects,
     context,
+    windowText,
+    windowOffset,
+  };
+}
+
+export function extractWindowExcludingRuby(
+  range: Range,
+  rootEl: HTMLElement,
+): {
+  word: string;
+  context: string;
+  windowText: string;
+  windowOffset: number;
+  rect: RectBox;
+  rects: RectBox[];
+} | null {
+  if (
+    range.collapsed ||
+    !rootEl.contains(range.startContainer) ||
+    !rootEl.contains(range.endContainer)
+  ) {
+    return null;
+  }
+
+  const word = extractRangeTextExcludingRuby(range);
+  if (!word || !/[\p{L}\p{N}]/u.test(word)) return null;
+
+  const { rect, rects } = measureRange(range);
+  if (rect.width === 0 && rect.height === 0) return null;
+
+  let context = word;
+  let windowText = word;
+  let windowOffset = 0;
+  const map = buildBlockTextMap(range.startContainer, rootEl);
+  if (
+    map.block.contains(range.endContainer) &&
+    !isInsideRubyAnnotation(range.startContainer) &&
+    !isInsideRubyAnnotation(range.endContainer)
+  ) {
+    const startIndex = map.domPointToTextIndex(
+      range.startContainer,
+      range.startOffset,
+    );
+    const endIndex = map.domPointToTextIndex(range.endContainer, range.endOffset);
+    if (startIndex !== null && endIndex !== null && endIndex > startIndex) {
+      context = buildContext(map.fullText, startIndex, endIndex);
+      const phraseWindow = buildPhraseWindow(map.fullText, startIndex, endIndex);
+      if (phraseWindow.windowText) {
+        windowText = phraseWindow.windowText;
+        windowOffset = phraseWindow.windowOffset;
+      }
+    }
+  }
+
+  return { word, context, windowText, windowOffset, rect, rects };
+}
+
+export function adjustSelectionRange(
+  currentRange: Range,
+  rootEl: HTMLElement,
+  side: 'left' | 'right',
+  delta: -1 | 1,
+  bookLang?: string,
+): SegmentedHit | null {
+  if (
+    currentRange.collapsed ||
+    !rootEl.contains(currentRange.startContainer) ||
+    !rootEl.contains(currentRange.endContainer)
+  ) {
+    return null;
+  }
+
+  const map = buildBlockTextMap(currentRange.startContainer, rootEl);
+  if (!map.block.contains(currentRange.endContainer)) return null;
+  const startIndex = map.domPointToTextIndex(
+    currentRange.startContainer,
+    currentRange.startOffset,
+  );
+  const endIndex = map.domPointToTextIndex(
+    currentRange.endContainer,
+    currentRange.endOffset,
+  );
+  if (startIndex === null || endIndex === null || endIndex <= startIndex) {
+    return null;
+  }
+
+  const initialWord = map.fullText
+    .slice(startIndex, endIndex)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!initialWord || !/[\p{L}\p{N}]/u.test(initialWord)) return null;
+  const initialContext = buildContext(map.fullText, startIndex, endIndex);
+  const lang = detectTextLang(initialWord, bookLang, initialContext);
+  const usesEnglishWords = lang === 'en';
+  const moveLeft = side === 'left' ? delta === 1 : delta === -1;
+  let newStart = startIndex;
+  let newEnd = endIndex;
+
+  if (side === 'left') {
+    const movedStart = usesEnglishWords
+      ? (moveLeft
+          ? previousEnglishWordStart(map.fullText, startIndex)
+          : nextEnglishWordEnd(map.fullText, startIndex))
+      : (moveLeft
+          ? previousCjkCharacter(map.fullText, startIndex)
+          : nextCjkCharacterEnd(map.fullText, startIndex));
+    newStart = movedStart ?? -1;
+  } else {
+    const movedEnd = usesEnglishWords
+      ? (moveLeft
+          ? previousEnglishWordStart(map.fullText, endIndex)
+          : nextEnglishWordEnd(map.fullText, endIndex))
+      : (moveLeft
+          ? previousCjkCharacter(map.fullText, endIndex)
+          : nextCjkCharacterEnd(map.fullText, endIndex));
+    newEnd = movedEnd ?? -1;
+  }
+  if (newStart < 0 || newEnd < 0) return null;
+
+  while (
+    newStart < newEnd &&
+    !isWordEdgeCharacter(map.fullText[newStart])
+  ) {
+    newStart += 1;
+  }
+  while (
+    newEnd > newStart &&
+    !isWordEdgeCharacter(map.fullText[newEnd - 1])
+  ) {
+    newEnd -= 1;
+  }
+  if (newEnd <= newStart) return null;
+
+  const word = map.fullText
+    .slice(newStart, newEnd)
+    .replace(/\s+/g, ' ')
+    .trim();
+  if (!word || !/[\p{L}\p{N}]/u.test(word)) return null;
+  const range = map.textSpanToRange(newStart, newEnd);
+  if (!range) return null;
+
+  const { rect, rects } = measureRange(range);
+  const context = buildContext(map.fullText, newStart, newEnd);
+  const adjustedLang = detectTextLang(word, bookLang, context);
+  const { windowText, windowOffset } = buildPhraseWindow(
+    map.fullText,
+    newStart,
+    newEnd,
+  );
+  return {
+    word,
+    lang: adjustedLang,
+    range,
+    rect,
+    rects,
+    context,
+    windowText,
+    windowOffset,
   };
 }
 

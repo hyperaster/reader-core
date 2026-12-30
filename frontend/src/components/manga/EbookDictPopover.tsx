@@ -1,6 +1,12 @@
 import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
 import { createPortal } from 'react-dom';
-import { api, type DictLookupResponse } from '../../api/client';
+import {
+  api,
+  type DictExampleItem,
+  type DictEntrySection,
+  type DictLookupEntry,
+  type DictLookupResponse,
+} from '../../api/client';
 import {
   deinflectJapanese,
   lemmatizeEnglish,
@@ -22,6 +28,9 @@ export interface EbookDictSelection {
   lang: DictLang;
   rect: RectBox;
   context?: string;
+  phraseWindow?: string;
+  phraseOffset?: number;
+  canAdjustRange?: boolean;
 }
 
 export interface EbookDictPopoverProps {
@@ -29,6 +38,7 @@ export interface EbookDictPopoverProps {
   theme: EbookDictTheme;
   onClose: () => void;
   onNavigateSettings?: () => void;
+  onAdjustRange?: (side: 'left' | 'right', delta: -1 | 1) => void;
 }
 
 const LOOKUP_CACHE_LIMIT = 64;
@@ -42,8 +52,18 @@ const KNOWN_SECTION_LABELS = new Set(['中文释义', '英中释义', '英英释
 
 const lookupCache = new Map<string, DictLookupResponse>();
 
-function lookupCacheKey(lang: DictLang, word: string): string {
-  return `${lang}\u0000${word.trim().toLowerCase()}`;
+function lookupCacheKey(
+  lang: DictLang,
+  word: string,
+  phraseWindow?: string,
+  phraseOffset?: number,
+): string {
+  return [
+    lang,
+    word.trim().toLowerCase(),
+    phraseWindow ?? '',
+    phraseOffset === undefined ? '' : String(phraseOffset),
+  ].join('\u0000');
 }
 
 function readLookupCache(key: string): DictLookupResponse | null {
@@ -134,6 +154,261 @@ function formatPitch(pitch: string | undefined): string {
   return value.startsWith('[') && value.endsWith(']') ? value : `[${value}]`;
 }
 
+function normalizeSenseItem(item: DictEntrySection['items'][number]) {
+  if (typeof item === 'string') return { gloss: item, examples: [] };
+  return {
+    gloss: item.gloss,
+    examples: item.examples ?? [],
+  };
+}
+
+interface SenseExampleListProps {
+  examples: DictExampleItem[];
+  toggleKey: string;
+  expanded: boolean;
+  mutedColor: string;
+  onToggle: (key: string) => void;
+}
+
+function SenseExampleList({
+  examples,
+  toggleKey,
+  expanded,
+  mutedColor,
+  onToggle,
+}: SenseExampleListProps) {
+  const renderExample = (example: DictExampleItem, index: number) => (
+    <div key={index} className="flex flex-col gap-0.5 min-w-0">
+      <div className="text-[11.5px] leading-[1.5] break-words">{example.text}</div>
+      {example.reading && (
+        <div className="ef-mono text-[10px] leading-[1.35] opacity-70 break-all">
+          {example.reading}
+        </div>
+      )}
+      {example.translation && (
+        <div
+          className="text-[11px] leading-[1.45] break-words"
+          style={{ color: mutedColor }}
+        >
+          {example.translation}
+        </div>
+      )}
+    </div>
+  );
+
+  return (
+    <div className="border-l-2 border-[#f3c704] pl-2 mt-1 flex flex-col gap-1">
+      {renderExample(examples[0], 0)}
+      {expanded && examples.slice(1).map(renderExample)}
+      {examples.length > 1 && (
+        <button
+          type="button"
+          onClick={() => onToggle(toggleKey)}
+          className="ef-pressable self-start p-0 border-0 bg-transparent text-[10.5px] leading-[1.4] font-bold text-[#f3c704] cursor-pointer hover:opacity-80"
+        >
+          {expanded
+            ? `收起其余 ${examples.length - 1} 条例句 ▴`
+            : `展开其余 ${examples.length - 1} 条例句 ▾`}
+        </button>
+      )}
+    </div>
+  );
+}
+
+interface DictSectionBlockProps {
+  entry: DictLookupEntry;
+  section: DictEntrySection;
+  sectionIndex: number;
+  entryIndex: number;
+  entryCount: number;
+  showEntryMeta: boolean;
+  activeLang: DictLang;
+  theme: EbookDictTheme;
+  mutedColor: string;
+  keyPrefix: string;
+  expandedExampleKeys: Set<string>;
+  onToggleExamples: (key: string) => void;
+}
+
+function DictSectionBlock({
+  entry,
+  section,
+  sectionIndex,
+  entryIndex,
+  entryCount,
+  showEntryMeta,
+  activeLang,
+  theme,
+  mutedColor,
+  keyPrefix,
+  expandedExampleKeys,
+  onToggleExamples,
+}: DictSectionBlockProps) {
+  return (
+    <section
+      key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
+      className="flex flex-col gap-1.5 min-w-0"
+    >
+      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+        <span
+          className="ef-mono inline-flex items-center px-1.5 py-[2px] border text-[10px] leading-[1.3] font-extrabold"
+          style={{ background: theme.barBg, borderColor: theme.border }}
+        >
+          {resolveSectionLabel(section.label, activeLang)}
+        </span>
+        {entry.pos && (
+          <span
+            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
+            style={{ borderColor: theme.border, color: mutedColor }}
+          >
+            {entry.pos}
+          </span>
+        )}
+        {section.pos && section.pos !== entry.pos && (
+          <span
+            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
+            style={{ borderColor: theme.border, color: mutedColor }}
+          >
+            {section.pos}
+          </span>
+        )}
+        {!showEntryMeta && entryCount === 1 && entry.source_name && (
+          <span
+            className="ef-mono text-[10px] leading-[1.4]"
+            style={{ color: mutedColor }}
+          >
+            {entry.source_name}
+          </span>
+        )}
+      </div>
+
+      <ol className="m-0 p-0 list-none flex flex-col gap-1.5">
+        {section.items.map((item, itemIndex) => {
+          const sense = normalizeSenseItem(item);
+          const toggleKey = `${keyPrefix}|${entryIndex}|${sectionIndex}|${itemIndex}`;
+          const expanded = expandedExampleKeys.has(toggleKey);
+          return (
+            <li
+              key={`${itemIndex}-${sense.gloss.slice(0, 24)}`}
+              className="flex items-start gap-1.5 text-[12.5px] leading-[1.55] min-w-0"
+            >
+              <span
+                className="ef-mono shrink-0 mt-[2px] text-[10.5px] font-bold"
+                style={{ color: mutedColor }}
+              >
+                {itemIndex + 1}.
+              </span>
+              <div className="min-w-0 flex-1">
+                <div className="break-words">{sense.gloss}</div>
+                {sense.examples.length > 0 && (
+                  <SenseExampleList
+                    examples={sense.examples}
+                    toggleKey={toggleKey}
+                    expanded={expanded}
+                    mutedColor={mutedColor}
+                    onToggle={onToggleExamples}
+                  />
+                )}
+              </div>
+            </li>
+          );
+        })}
+      </ol>
+    </section>
+  );
+}
+
+interface DictEntryListProps {
+  entryList: DictLookupEntry[];
+  primaryHeadword: string;
+  activeLang: DictLang;
+  theme: EbookDictTheme;
+  mutedColor: string;
+  keyPrefix: string;
+  expandedExampleKeys: Set<string>;
+  onToggleExamples: (key: string) => void;
+}
+
+function DictEntryList({
+  entryList,
+  primaryHeadword,
+  activeLang,
+  theme,
+  mutedColor,
+  keyPrefix,
+  expandedExampleKeys,
+  onToggleExamples,
+}: DictEntryListProps) {
+  return (
+    <>
+      {entryList.map((entry, entryIndex) => {
+        const entryReading = formatReading(entry.reading, activeLang);
+        const entryPitch = formatPitch(entry.pitch);
+        const showEntryMeta =
+          entryList.length > 1 ||
+          (Boolean(entry.headword) && entry.headword !== primaryHeadword);
+        return (
+          <article
+            key={`${keyPrefix}-${entry.headword}-${entry.source_name || ''}-${entryIndex}`}
+            className="flex flex-col gap-2 min-w-0"
+          >
+            {showEntryMeta && (
+              <div
+                className="flex items-start justify-between gap-2 pb-1.5 border-b"
+                style={{ borderBottomColor: theme.border }}
+              >
+                <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                  {entry.headword && (
+                    <span className="text-[13px] font-extrabold break-words">
+                      {entry.headword}
+                    </span>
+                  )}
+                  {entryReading && (
+                    <span className="ef-mono text-[10.5px] font-bold opacity-70 break-all">
+                      {entryReading}
+                    </span>
+                  )}
+                  {entryPitch && (
+                    <span className="ef-mono inline-flex items-center px-1 py-[1px] text-[10px] leading-[1.25] font-extrabold bg-[#f3c704] text-[#181a1f] shrink-0">
+                      {entryPitch}
+                    </span>
+                  )}
+                </div>
+                {entry.source_name && (
+                  <span
+                    className="ef-mono text-[10px] leading-[1.4] shrink-0"
+                    style={{ color: mutedColor }}
+                  >
+                    {entry.source_name}
+                  </span>
+                )}
+              </div>
+            )}
+
+            {entry.sections.map((section, sectionIndex) => (
+              <DictSectionBlock
+                key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
+                entry={entry}
+                section={section}
+                sectionIndex={sectionIndex}
+                entryIndex={entryIndex}
+                entryCount={entryList.length}
+                showEntryMeta={showEntryMeta}
+                activeLang={activeLang}
+                theme={theme}
+                mutedColor={mutedColor}
+                keyPrefix={keyPrefix}
+                expandedExampleKeys={expandedExampleKeys}
+                onToggleExamples={onToggleExamples}
+              />
+            ))}
+          </article>
+        );
+      })}
+    </>
+  );
+}
+
 interface PopoverViewport {
   width: number;
   height: number;
@@ -210,9 +485,11 @@ export function EbookDictPopover({
   theme,
   onClose,
   onNavigateSettings,
+  onAdjustRange,
 }: EbookDictPopoverProps) {
   const { toast } = useToast();
   const rootRef = useRef<HTMLDivElement>(null);
+  const openedAtRef = useRef(0);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -223,18 +500,33 @@ export function EbookDictPopover({
   );
   const [langOverride, setLangOverride] = useState<{ key: string; lang: DictLang } | null>(null);
   const [queryState, setQueryState] = useState<QueryState>(EMPTY_QUERY_STATE);
+  const [expandedExampleKeys, setExpandedExampleKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
+  const [fallbackExpanded, setFallbackExpanded] = useState(false);
 
   const hasSelection = Boolean(selection);
   const lookupWord = selection?.word ?? '';
   const normalizedWord = lookupWord.trim();
-  const selectionKey = selection ? `${lookupWord}\u0000${selection.lang}` : '';
+  const phraseWindow = selection?.phraseWindow;
+  const phraseOffset = selection?.phraseOffset;
+  const selectionKey = selection
+    ? [
+        lookupWord,
+        selection.lang,
+        phraseWindow ?? '',
+        phraseOffset ?? '',
+      ].join('\u0000')
+    : '';
   const activeLang: DictLang = selection
     ? langOverride?.key === selectionKey
       ? langOverride.lang
       : selection.lang
     : 'zh';
   const currentLookupKey =
-    selection && normalizedWord ? lookupCacheKey(activeLang, lookupWord) : '';
+    selection && normalizedWord
+      ? lookupCacheKey(activeLang, lookupWord, phraseWindow, phraseOffset)
+      : '';
 
   useEffect(() => {
     const syncViewport = () => {
@@ -258,6 +550,15 @@ export function EbookDictPopover({
   }, [hasSelection]);
 
   useEffect(() => {
+    if (hasSelection) openedAtRef.current = performance.now();
+  }, [hasSelection, selectionKey]);
+
+  useEffect(() => {
+    setExpandedExampleKeys(prev => (prev.size === 0 ? prev : new Set()));
+    setFallbackExpanded(false);
+  }, [currentLookupKey]);
+
+  useEffect(() => {
     if (!hasSelection || !normalizedWord) {
       setQueryState(prev =>
         prev.key === '' &&
@@ -271,7 +572,7 @@ export function EbookDictPopover({
     }
 
     const word = lookupWord;
-    const key = lookupCacheKey(activeLang, word);
+    const key = lookupCacheKey(activeLang, word, phraseWindow, phraseOffset);
     const cached = readLookupCache(key);
     if (cached) {
       setQueryState({ key, response: cached, loading: false, error: null });
@@ -289,7 +590,20 @@ export function EbookDictPopover({
     setQueryState({ key, response: null, loading: true, error: null });
 
     void api
-      .lookupDict({ word, lang: activeLang, candidates }, controller.signal)
+      .lookupDict(
+        {
+          word,
+          lang: activeLang,
+          candidates,
+          ...(phraseWindow !== undefined
+            ? { phrase_window: phraseWindow }
+            : {}),
+          ...(phraseOffset !== undefined
+            ? { phrase_offset: phraseOffset }
+            : {}),
+        },
+        controller.signal,
+      )
       .then(response => {
         if (!alive || controller.signal.aborted) return;
         writeLookupCache(key, response);
@@ -310,7 +624,14 @@ export function EbookDictPopover({
       alive = false;
       controller.abort();
     };
-  }, [hasSelection, lookupWord, normalizedWord, activeLang]);
+  }, [
+    hasSelection,
+    lookupWord,
+    normalizedWord,
+    activeLang,
+    phraseWindow,
+    phraseOffset,
+  ]);
 
   useEffect(() => {
     if (!hasSelection) return;
@@ -318,6 +639,13 @@ export function EbookDictPopover({
       const root = rootRef.current;
       const target = event.target;
       if (root && target instanceof Node && root.contains(target)) return;
+      if (!(event.timeStamp > openedAtRef.current + 60)) return;
+      if (
+        target instanceof Element &&
+        target.closest('.ef-ebook-article, .ef-ebook-vertical, [data-ebook-reader-stage]')
+      ) {
+        return;
+      }
       onCloseRef.current();
     };
     const handleKeyDown = (event: KeyboardEvent) => {
@@ -341,8 +669,13 @@ export function EbookDictPopover({
   const error = stateMatches ? queryState.error : null;
   const entries = response?.entries ?? [];
   const primaryEntry = entries[0];
+  const matchedPhrase = response?.matched_phrase?.trim() ?? '';
+  const fallbackEntries = response?.fallback_entries ?? [];
   const headword =
-    response?.matched_word?.trim() || primaryEntry?.headword?.trim() || lookupWord;
+    matchedPhrase ||
+    response?.matched_word?.trim() ||
+    primaryEntry?.headword?.trim() ||
+    lookupWord;
   const readingText = formatReading(primaryEntry?.reading, activeLang);
   const pitchText = formatPitch(primaryEntry?.pitch);
   const showLemma = Boolean(response?.lemma && response.lemma !== response.query);
@@ -360,6 +693,7 @@ export function EbookDictPopover({
     if (!response || response.entries.length === 0) return selection.word;
     const lines: string[] = [];
     const primary =
+      response.matched_phrase?.trim() ||
       response.matched_word.trim() ||
       response.entries[0]?.headword?.trim() ||
       selection.word;
@@ -376,7 +710,16 @@ export function EbookDictPopover({
         if (section.pos && section.pos !== entry.pos) posParts.push(section.pos);
         const pos = posParts.length > 0 ? ` ${posParts.join(' / ')}` : '';
         lines.push(`【${resolveSectionLabel(section.label, activeLang)}】${pos}`);
-        section.items.forEach((item, index) => lines.push(`${index + 1}. ${item}`));
+        section.items.forEach((item, index) => {
+          const sense = normalizeSenseItem(item);
+          lines.push(`${index + 1}. ${sense.gloss}`);
+          const firstExample = sense.examples[0];
+          if (firstExample) {
+            lines.push(`   例：${firstExample.text}`);
+            if (firstExample.reading) lines.push(`   读音：${firstExample.reading}`);
+            if (firstExample.translation) lines.push(`   译：${firstExample.translation}`);
+          }
+        });
       }
     }
     return lines.join('\n').trim();
@@ -411,6 +754,15 @@ export function EbookDictPopover({
     setLangOverride({ key: selectionKey, lang });
   };
 
+  const handleToggleExamples = (key: string) => {
+    setExpandedExampleKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
   const handleNavigateSettings = () => {
     onClose();
     onNavigateSettings?.();
@@ -438,14 +790,20 @@ export function EbookDictPopover({
       />
 
       <div
-        className="shrink-0 flex items-start justify-between gap-2 px-3 py-2 border-b"
+        className="shrink-0 px-3 py-2 border-b"
         style={{ background: theme.barBg, borderBottomColor: theme.border }}
       >
+        <div className="flex items-start justify-between gap-2">
         <div className="min-w-0 flex-1">
           <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
             <span className="text-[17px] leading-[1.2] font-extrabold break-words">
               {headword}
             </span>
+            {matchedPhrase && (
+              <span className="ef-mono inline-flex items-center px-1 py-[1px] text-[10px] leading-[1.25] font-extrabold bg-[#f3c704] text-[#181a1f] shrink-0">
+                短语
+              </span>
+            )}
             {readingText && (
               <span className="ef-mono text-[11px] leading-[1.3] font-bold opacity-70 break-all">
                 {readingText}
@@ -511,6 +869,75 @@ export function EbookDictPopover({
             ✕
           </button>
         </div>
+        </div>
+
+        {selection.canAdjustRange && onAdjustRange && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1">
+            <span
+              className="ef-mono text-[9.5px] leading-none font-bold"
+              style={{ color: mutedColor }}
+            >
+              选区微调：
+            </span>
+            <span
+              className="ef-mono text-[9.5px] leading-none font-bold"
+              style={{ color: mutedColor }}
+            >
+              左
+            </span>
+            <button
+              type="button"
+              title="向左扩展选区"
+              aria-label="向左扩展选区"
+              onClick={() => onAdjustRange('left', 1)}
+              className="ef-pressable h-[24px] px-1.5 border text-[10px] leading-none font-extrabold cursor-pointer bg-transparent opacity-85 hover:opacity-100"
+              style={{ borderColor: theme.border, color: theme.fg }}
+            >
+              ← 扩
+            </button>
+            <button
+              type="button"
+              title="向右收缩选区左边缘"
+              aria-label="向右收缩选区左边缘"
+              onClick={() => onAdjustRange('left', -1)}
+              className="ef-pressable h-[24px] px-1.5 border text-[10px] leading-none font-extrabold cursor-pointer bg-transparent opacity-85 hover:opacity-100"
+              style={{ borderColor: theme.border, color: theme.fg }}
+            >
+              缩 →
+            </button>
+            <span
+              aria-hidden="true"
+              className="mx-0.5 h-[14px] w-px"
+              style={{ background: theme.border }}
+            />
+            <span
+              className="ef-mono text-[9.5px] leading-none font-bold"
+              style={{ color: mutedColor }}
+            >
+              右
+            </span>
+            <button
+              type="button"
+              title="向左收缩选区右边缘"
+              aria-label="向左收缩选区右边缘"
+              onClick={() => onAdjustRange('right', -1)}
+              className="ef-pressable h-[24px] px-1.5 border text-[10px] leading-none font-extrabold cursor-pointer bg-transparent opacity-85 hover:opacity-100"
+              style={{ borderColor: theme.border, color: theme.fg }}
+            >
+              ← 缩
+            </button>
+            <button
+              type="button"
+              title="向右扩展选区"
+              aria-label="向右扩展选区"
+              onClick={() => onAdjustRange('right', 1)}
+              className="ef-pressable h-[24px] px-1.5 border text-[10px] leading-none font-extrabold cursor-pointer bg-transparent opacity-85 hover:opacity-100"
+              style={{ borderColor: theme.border, color: theme.fg }}
+            >
+              扩 →
+            </button>
+          </div>
+        )}
       </div>
 
       <div className="overflow-y-auto overscroll-contain flex-1 min-h-0 px-3 py-3">
@@ -568,108 +995,46 @@ export function EbookDictPopover({
           </div>
         ) : (
           <div className="flex flex-col gap-3.5">
-            {entries.map((entry, entryIndex) => {
-              const entryReading = formatReading(entry.reading, activeLang);
-              const entryPitch = formatPitch(entry.pitch);
-              const showEntryMeta =
-                entries.length > 1 || (Boolean(entry.headword) && entry.headword !== headword);
-              return (
-                <article
-                  key={`${entry.headword}-${entry.source_name || ''}-${entryIndex}`}
-                  className="flex flex-col gap-2 min-w-0"
+            <DictEntryList
+              entryList={entries}
+              primaryHeadword={headword}
+              activeLang={activeLang}
+              theme={theme}
+              mutedColor={mutedColor}
+              keyPrefix="main"
+              expandedExampleKeys={expandedExampleKeys}
+              onToggleExamples={handleToggleExamples}
+            />
+            {matchedPhrase && fallbackEntries.length > 0 && (
+              <div
+                className="pt-2 border-t"
+                style={{ borderTopColor: theme.border }}
+              >
+                <button
+                  type="button"
+                  onClick={() => setFallbackExpanded(prev => !prev)}
+                  className="ef-pressable w-full px-0 py-1 border-0 bg-transparent text-left ef-mono text-[11px] leading-[1.45] font-bold text-[#f3c704] cursor-pointer hover:opacity-80"
                 >
-                  {showEntryMeta && (
-                    <div
-                      className="flex items-start justify-between gap-2 pb-1.5 border-b"
-                      style={{ borderBottomColor: theme.border }}
-                    >
-                      <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
-                        {entry.headword && (
-                          <span className="text-[13px] font-extrabold break-words">
-                            {entry.headword}
-                          </span>
-                        )}
-                        {entryReading && (
-                          <span className="ef-mono text-[10.5px] font-bold opacity-70 break-all">
-                            {entryReading}
-                          </span>
-                        )}
-                        {entryPitch && (
-                          <span className="ef-mono inline-flex items-center px-1 py-[1px] text-[10px] leading-[1.25] font-extrabold bg-[#f3c704] text-[#181a1f] shrink-0">
-                            {entryPitch}
-                          </span>
-                        )}
-                      </div>
-                      {entry.source_name && (
-                        <span
-                          className="ef-mono text-[10px] leading-[1.4] shrink-0"
-                          style={{ color: mutedColor }}
-                        >
-                          {entry.source_name}
-                        </span>
-                      )}
-                    </div>
-                  )}
-
-                  {entry.sections.map((section, sectionIndex) => (
-                    <section
-                      key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
-                      className="flex flex-col gap-1.5 min-w-0"
-                    >
-                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
-                        <span
-                          className="ef-mono inline-flex items-center px-1.5 py-[2px] border text-[10px] leading-[1.3] font-extrabold"
-                          style={{ background: theme.barBg, borderColor: theme.border }}
-                        >
-                          {resolveSectionLabel(section.label, activeLang)}
-                        </span>
-                        {entry.pos && (
-                          <span
-                            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
-                            style={{ borderColor: theme.border, color: mutedColor }}
-                          >
-                            {entry.pos}
-                          </span>
-                        )}
-                        {section.pos && section.pos !== entry.pos && (
-                          <span
-                            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
-                            style={{ borderColor: theme.border, color: mutedColor }}
-                          >
-                            {section.pos}
-                          </span>
-                        )}
-                        {entries.length === 1 && entry.source_name && (
-                          <span
-                            className="ef-mono text-[10px] leading-[1.4]"
-                            style={{ color: mutedColor }}
-                          >
-                            {entry.source_name}
-                          </span>
-                        )}
-                      </div>
-
-                      <ol className="m-0 p-0 list-none flex flex-col gap-1">
-                        {section.items.map((item, itemIndex) => (
-                          <li
-                            key={`${itemIndex}-${item.slice(0, 24)}`}
-                            className="flex items-start gap-1.5 text-[12.5px] leading-[1.55] min-w-0"
-                          >
-                            <span
-                              className="ef-mono shrink-0 mt-[2px] text-[10.5px] font-bold"
-                              style={{ color: mutedColor }}
-                            >
-                              {itemIndex + 1}.
-                            </span>
-                            <span className="min-w-0 break-words">{item}</span>
-                          </li>
-                        ))}
-                      </ol>
-                    </section>
-                  ))}
-                </article>
-              );
-            })}
+                  {fallbackExpanded
+                    ? `收起单词「${selection.word}」释义 ▴`
+                    : `查看单词「${selection.word}」释义 ▾`}
+                </button>
+                {fallbackExpanded && (
+                  <div className="mt-2 flex flex-col gap-3">
+                    <DictEntryList
+                      entryList={fallbackEntries}
+                      primaryHeadword={headword}
+                      activeLang={activeLang}
+                      theme={theme}
+                      mutedColor={mutedColor}
+                      keyPrefix="fallback"
+                      expandedExampleKeys={expandedExampleKeys}
+                      onToggleExamples={handleToggleExamples}
+                    />
+                  </div>
+                )}
+              </div>
+            )}
           </div>
         )}
       </div>

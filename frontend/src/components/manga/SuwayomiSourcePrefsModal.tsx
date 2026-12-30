@@ -52,7 +52,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
         setTextDrafts(drafts);
       })
       .catch(err => {
-        if (alive) toast(`加载书源配置失败：${err instanceof Error ? err.message : String(err)}`);
+        if (alive) toast(`加载书源设置失败：${err instanceof Error ? err.message : String(err)}`);
       })
       .finally(() => { if (alive) setLoading(false); });
     return () => { alive = false; };
@@ -72,7 +72,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
         }
         toast('设置已保存');
       } catch (err) {
-        toast(`保存设置失败：${err instanceof Error ? err.message : String(err)}`);
+        toast(`保存书源设置失败：${err instanceof Error ? err.message : String(err)}`);
       } finally {
         setSavingPos(null);
       }
@@ -89,9 +89,9 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
       title={source ? `SOURCE PREFS // ${source.display_name || source.name}` : 'SOURCE PREFS // 书源设置'}
     >
       {loading ? (
-        <div className="px-4 py-8 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)]">正在加载书源配置...</div>
+        <div className="px-4 py-8 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)]">正在加载书源设置...</div>
       ) : prefs.length === 0 ? (
-        <div className="px-4 py-8 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">该书源暂无可配置参数</div>
+        <div className="px-4 py-8 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">该书源暂无可配置项</div>
       ) : (
         <div className="flex flex-col gap-2.5">
           {prefs.map(pref => {
@@ -156,6 +156,9 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
               );
             }
             if (type.includes('List')) {
+              const entryValues = pref.entry_values && pref.entry_values.length > 0
+                ? pref.entry_values
+                : pref.entries || [];
               return (
                 <PrefRow
                   key={pref.position}
@@ -166,7 +169,7 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
                       size="sm"
                       className={saving ? 'pointer-events-none opacity-50' : ''}
                       value={String(pref.value ?? pref.default ?? '')}
-                      options={(pref.entry_values || []).map((val, i) => ({
+                      options={entryValues.map((val, i) => ({
                         value: val,
                         label: pref.entries?.[i] || val,
                       }))}

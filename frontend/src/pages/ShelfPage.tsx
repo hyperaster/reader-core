@@ -482,7 +482,7 @@ export function ShelfPage({
 
   const checkUpdates = async () => {
     if (!cloudEnabled) {
-      toast('云端书库功能未开启，请在系统设置中开启 Suwayomi 内核');
+      toast('云端书库功能未开启，请在系统设置中开启云端内核');
       return;
     }
     setChecking(true);
@@ -668,23 +668,6 @@ export function ShelfPage({
         }
       />
 
-      {cloudEnabled && (
-        <div className="bg-[var(--surface)] border border-[var(--border)] p-3 flex flex-wrap items-center gap-2">
-          <span className="ef-mono text-[11px] font-bold tracking-[0.08em] text-[var(--text-3)]">
-            DOMAIN // 书架分区
-          </span>
-          <OptionGroup<ShelfScope>
-            size="md"
-            value={scope}
-            onChange={nextScope => applyScope(nextScope)}
-            options={[
-              { value: 'local', label: `本地书架 (${localCnt})` },
-              { value: 'cloud', label: `云端书架 (${cloudCnt})` },
-            ]}
-          />
-        </div>
-      )}
-
       {scope === 'cloud' ? (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
           <div className="ef-pressable group cursor-pointer transition-transform hover:-translate-y-0.5 [&>div]:transition-colors [&>div]:hover:border-[var(--accent-ui)]" onClick={() => switchTab('default')}>
@@ -719,16 +702,31 @@ export function ShelfPage({
 
       {/* Shelf Group Tabs (1:1 unified with VOICE HUB CollectionsPage) */}
       <div className="flex flex-wrap items-center gap-1.5 bg-[var(--surface)] border border-[var(--border)] p-3">
-        {pills.map(p => (
-          <Button
-            key={p.id}
-            size="sm"
-            variant={activeTab === p.id ? 'accent' : 'outline'}
-            onClick={() => switchTab(p.id)}
-          >
-            {p.name} ({p.count})
-          </Button>
-        ))}
+        <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+          {pills.map(p => (
+            <Button
+              key={p.id}
+              size="sm"
+              variant={activeTab === p.id ? 'accent' : 'outline'}
+              onClick={() => switchTab(p.id)}
+            >
+              {p.name} ({p.count})
+            </Button>
+          ))}
+        </div>
+        {cloudEnabled && (
+          <div className="ml-auto shrink-0 max-w-full">
+            <OptionGroup<ShelfScope>
+              size="sm"
+              value={scope}
+              onChange={nextScope => applyScope(nextScope)}
+              options={[
+                { value: 'local', label: `本地书架 (${localCnt})` },
+                { value: 'cloud', label: `云端书架 (${cloudCnt})` },
+              ]}
+            />
+          </div>
+        )}
       </div>
 
       <div className="bg-[var(--surface)] border border-[var(--border)] p-3 flex flex-wrap items-center gap-2">

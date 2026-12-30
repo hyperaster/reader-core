@@ -29,10 +29,10 @@ import { ShelfPage } from './pages/ShelfPage';
 import { SourcesPage } from './pages/SourcesPage';
 
 const ALL_NAV_ITEMS: NavItem[] = [
-  { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 / 本地漫画与文书总书库' },
-  { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 / 云端扩展书源与在线浏览' },
-  { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 / 个人订阅架与追更管理' },
-  { id: 'settings', idx: '04', cn: '系统设置', mobileCn: '设置', en: 'SETTINGS', crumb: '04 / 系统配置与权限管理' },
+  { id: 'library', idx: '01', cn: '本地书库', mobileCn: '书库', en: 'LIBRARY', crumb: '01 // 本地书库 LIBRARY' },
+  { id: 'sources', idx: '02', cn: '云端书源', mobileCn: '书源', en: 'SOURCES', crumb: '02 // 云端书源 SOURCES' },
+  { id: 'shelf', idx: '03', cn: '订阅书架', mobileCn: '书架', en: 'BOOKSHELF', crumb: '03 // 订阅书架 BOOKSHELF' },
+  { id: 'settings', idx: '04', cn: '系统设置', mobileCn: '设置', en: 'SETTINGS', crumb: '04 // 系统设置 SETTINGS' },
 ];
 
 const VALID_TABS = new Set(ALL_NAV_ITEMS.map(n => n.id));
@@ -139,27 +139,19 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.2.9');
+  const [version, setVersion] = useState('0.3.0');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
     card_density: 'standard',
     page_size: 30,
-    default_reader_mode: 'single',
-    default_local_manga_mode: 'single',
-    default_cloud_manga_mode: 'webtoon',
-    default_reader_dir: 'rtl',
-    default_ebook_mode: 'paginated',
-    default_epub_mode: 'paginated',
-    default_txt_mode: 'paginated',
-    default_pdf_mode: 'single',
-    webtoon_gap_px: 12,
     transcode_mode: 'always',
     transcode_format: 'webp',
     transcode_quality: 'standard',
     webp_transcode: true,
     stream_mode: 'NONE',
     cloud_enabled: false,
+    reader_category_prefs: {},
   });
   const [settingsLoaded, setSettingsLoaded] = useState(false);
 
@@ -185,17 +177,29 @@ function ReaderHubApp() {
     if (Boolean(settings.cloud_enabled)) return ALL_NAV_ITEMS;
     return [
       ALL_NAV_ITEMS[0],
-      { ...ALL_NAV_ITEMS[2], idx: '02', crumb: '02 / 个人订阅架与追更管理' },
-      { ...ALL_NAV_ITEMS[3], idx: '03', crumb: '03 / 系统配置与权限管理' },
+      { ...ALL_NAV_ITEMS[2], idx: '02', crumb: '02 // 订阅书架 BOOKSHELF' },
+      { ...ALL_NAV_ITEMS[3], idx: '03', crumb: '03 // 系统设置 SETTINGS' },
     ];
   }, [settings.cloud_enabled]);
 
   const bumpRefresh = useCallback(() => setRefreshTick(t => t + 1), []);
 
+  const handleSelectTab = useCallback((id: string) => {
+    setActiveTab(id);
+    setSelectedBookId(null);
+    setSelectedBookTitle('');
+    setSelectedCloudBook(null);
+    setSelectedCloudTitle('');
+    if (id === 'sources') {
+      setSourceViewState({ viewTab: 'sources', sourceId: null });
+    }
+    window.scrollTo({ top: 0, behavior: 'instant' as ScrollBehavior });
+  }, []);
+
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.2.9');
+      setVersion(res.version || '0.3.0');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -384,12 +388,12 @@ function ReaderHubApp() {
       <AppShell
         brandTitle="READER HUB"
         brandVersion={`V${version}`}
-        brandSub="UNIFIED MANGA & DOCUMENT READER"
+        brandSub="ENDFIELD // UNIFIED READER TERMINAL"
         brandIconLight={`/icons/icon-light-256.png?v=${version}`}
         brandIconDark={`/icons/icon-dark-256.png?v=${version}`}
         navItems={navItems}
         activeTab={activeTab}
-        onSelectTab={setActiveTab}
+        onSelectTab={handleSelectTab}
         theme={theme}
         themePref={pref}
         onToggleTheme={cycleTheme}

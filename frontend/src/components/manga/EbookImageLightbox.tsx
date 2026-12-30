@@ -767,7 +767,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
               <div className="ef-mono text-[12px] font-bold text-[#ff6b86]">图像加载失败</div>
               <div className="max-w-[300px] text-[11.5px] text-white/65 break-all">{current.src}</div>
               <button type="button" onClick={retryImage} className={lbBtnCls()}>
-                ↻ 重新加载
+                ↻ 重试
               </button>
             </div>
           </div>

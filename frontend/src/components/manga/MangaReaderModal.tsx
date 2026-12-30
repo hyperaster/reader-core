@@ -4,8 +4,10 @@ import {
   api,
   type AppSettings,
   type BookmarkItem,
+  type ImageCategoryPrefs,
   type ImageReaderDir,
   type ImageReaderMode,
+  type ReaderCategoryPrefsMap,
   type ReaderSession,
   type TranscodeFormat,
   type TranscodeMode,
@@ -57,58 +59,127 @@ const QUALITY_PRESETS: { value: ReaderQualityPreset; label: string }[] = [
   { value: 'original', label: '原图' },
 ];
 
-const GAP_STORAGE_KEY = 'rdhub_webtoon_gap_px_v1';
-const USER_PREFS_PREFIX = 'rdhub_reader_prefs';
+type ImageCategory = 'local_manga' | 'cloud_manga' | 'pdf';
 
-interface UserReaderPrefs {
-  paperTheme?: PaperTheme;
-  scaleMode?: ScaleMode;
-  offsetFirstPage?: boolean;
-  webtoonPadding?: number;
-  webtoonGap?: number;
-  mode?: ImageReaderMode;
-  readDir?: ImageReaderDir;
+const CATEGORY_PREFS_STORAGE_PREFIX = 'rdhub_cat_prefs';
+const IMAGE_CATEGORIES: ImageCategory[] = ['local_manga', 'cloud_manga', 'pdf'];
+
+const CATEGORY_DEFAULTS: Record<ImageCategory, Required<ImageCategoryPrefs>> = {
+  local_manga: {
+    mode: 'single',
+    readDir: 'rtl',
+    scaleMode: 'fit_screen',
+    paperTheme: 'dark',
+    offsetFirstPage: false,
+    webtoonPadding: 0,
+    webtoonGap: 12,
+  },
+  cloud_manga: {
+    mode: 'webtoon',
+    readDir: 'rtl',
+    scaleMode: 'fit_screen',
+    paperTheme: 'dark',
+    offsetFirstPage: false,
+    webtoonPadding: 0,
+    webtoonGap: 12,
+  },
+  pdf: {
+    mode: 'single',
+    readDir: 'ltr',
+    scaleMode: 'fit_screen',
+    paperTheme: 'dark',
+    offsetFirstPage: false,
+    webtoonPadding: 0,
+    webtoonGap: 12,
+  },
+};
+
+function resolveImageCategory(session: ReaderSession): ImageCategory {
+  if (session.format.toLowerCase() === 'pdf') return 'pdf';
+  if (session.sourceType === 'cloud') return 'cloud_manga';
+  return 'local_manga';
 }
 
-function readerPrefsStorageKey(userId: number): string {
-  return `${USER_PREFS_PREFIX}_u${userId || 0}`;
+function categoryPrefsStorageKey(userId: number): string {
+  return `${CATEGORY_PREFS_STORAGE_PREFIX}_u${userId || 0}_v2`;
 }
 
-function loadUserReaderPrefs(userId: number): UserReaderPrefs {
+function loadCategoryLocalMirrorMap(userId: number): ReaderCategoryPrefsMap {
   try {
-    const raw = localStorage.getItem(readerPrefsStorageKey(userId));
+    const raw = localStorage.getItem(categoryPrefsStorageKey(userId));
     if (!raw) return {};
     const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object') return {};
-    return parsed as UserReaderPrefs;
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+    const record = parsed as Record<string, unknown>;
+    const mirror: ReaderCategoryPrefsMap = {};
+    IMAGE_CATEGORIES.forEach(cat => {
+      const entry = record[cat];
+      if (entry && typeof entry === 'object' && !Array.isArray(entry)) {
+        mirror[cat] = entry as ImageCategoryPrefs;
+      }
+    });
+    return mirror;
   } catch {
     return {};
   }
 }
 
-function saveUserReaderPrefs(userId: number, prefs: UserReaderPrefs) {
+function loadCategoryLocalMirror(userId: number, cat: ImageCategory): ImageCategoryPrefs {
+  return loadCategoryLocalMirrorMap(userId)[cat] || {};
+}
+
+function saveCategoryLocalMirror(userId: number, cat: ImageCategory, prefs: ImageCategoryPrefs) {
   try {
-    localStorage.setItem(readerPrefsStorageKey(userId), JSON.stringify(prefs));
+    const mirror = loadCategoryLocalMirrorMap(userId);
+    mirror[cat] = prefs;
+    localStorage.setItem(categoryPrefsStorageKey(userId), JSON.stringify(mirror));
   } catch {}
 }
 
-function loadSavedGapPx(settings: Partial<AppSettings>, userId = 0): number {
-  if (typeof settings.webtoon_gap_px === 'number' && !Number.isNaN(settings.webtoon_gap_px)) {
-    return Math.max(0, Math.min(20, Math.round(settings.webtoon_gap_px)));
-  }
-  try {
-    const scopedRaw = localStorage.getItem(`${GAP_STORAGE_KEY}_u${userId || 0}`);
-    if (scopedRaw !== null) {
-      const n = Number(scopedRaw);
-      if (!Number.isNaN(n)) return Math.max(0, Math.min(20, Math.round(n)));
-    }
-    const raw = localStorage.getItem(GAP_STORAGE_KEY);
-    if (raw !== null) {
-      const n = Number(raw);
-      if (!Number.isNaN(n)) return Math.max(0, Math.min(20, Math.round(n)));
-    }
-  } catch {}
-  return 12;
+function resolveCategoryPrefs(
+  settings: Partial<AppSettings>,
+  userId: number,
+  cat: ImageCategory,
+): Required<ImageCategoryPrefs> {
+  const defaults = CATEGORY_DEFAULTS[cat];
+  const merged: ImageCategoryPrefs = {
+    ...defaults,
+    ...loadCategoryLocalMirror(userId, cat),
+    ...(settings.reader_category_prefs?.[cat] || {}),
+  };
+  const mode: ImageReaderMode =
+    merged.mode === 'single' || merged.mode === 'spread' || merged.mode === 'webtoon' || merged.mode === 'webtoon_gap'
+      ? merged.mode
+      : defaults.mode;
+  const readDir: ImageReaderDir = merged.readDir === 'ltr' || merged.readDir === 'rtl' ? merged.readDir : defaults.readDir;
+  const scaleMode: ScaleMode =
+    merged.scaleMode === 'fit_screen' ||
+    merged.scaleMode === 'fit_width' ||
+    merged.scaleMode === 'fit_height' ||
+    merged.scaleMode === 'original'
+      ? merged.scaleMode
+      : defaults.scaleMode;
+  const paperTheme: PaperTheme =
+    merged.paperTheme && merged.paperTheme in THEME_MAP ? merged.paperTheme : defaults.paperTheme;
+  const offsetFirstPage =
+    typeof merged.offsetFirstPage === 'boolean' ? merged.offsetFirstPage : defaults.offsetFirstPage;
+  const webtoonPadding =
+    typeof merged.webtoonPadding === 'number' && Number.isFinite(merged.webtoonPadding)
+      ? Math.max(0, Math.min(10, Math.round(merged.webtoonPadding)))
+      : defaults.webtoonPadding;
+  const webtoonGap =
+    typeof merged.webtoonGap === 'number' && Number.isFinite(merged.webtoonGap)
+      ? Math.max(0, Math.min(20, Math.round(merged.webtoonGap)))
+      : defaults.webtoonGap;
+  return {
+    mode,
+    readDir,
+    scaleMode,
+    paperTheme,
+    offsetFirstPage,
+    webtoonPadding,
+    webtoonGap,
+  };
 }
 
 function cloudBmStorageKey(userId: number, sourceId?: string, remoteId?: string): string {
@@ -162,30 +233,6 @@ function isCellularNetwork(): boolean {
   return conn.effectiveType === '2g' || conn.effectiveType === '3g' || conn.effectiveType === 'slow-2g';
 }
 
-function resolveInitialMode(settings: Partial<AppSettings>, session: ReaderSession): ImageReaderMode {
-  let raw: string;
-  if (session.format.toLowerCase() === 'pdf') {
-    raw = String(settings.default_pdf_mode || 'single');
-  } else if (session.sourceType === 'cloud') {
-    raw = String(settings.default_cloud_manga_mode || settings.default_reader_mode || 'webtoon');
-  } else {
-    raw = String(settings.default_local_manga_mode || settings.default_reader_mode || 'single');
-  }
-  if (raw === 'spread' || raw === 'rtl_spread' || raw === 'ltr_spread') return 'spread';
-  if (raw === 'webtoon' || raw === 'webtoon_gap') return raw;
-  return 'single';
-}
-
-function resolveInitialDir(settings: Partial<AppSettings>, session: ReaderSession): ImageReaderDir {
-  if (session.format.toLowerCase() === 'pdf') return 'ltr';
-  if (settings.default_reader_dir === 'ltr' || settings.default_reader_dir === 'rtl') {
-    return settings.default_reader_dir;
-  }
-  const raw = String(settings.default_reader_mode || '');
-  if (raw === 'ltr' || raw === 'ltr_spread') return 'ltr';
-  return 'rtl';
-}
-
 function shouldTranscodeByDefault(settings: Partial<AppSettings>): boolean {
   const strategy = (settings.transcode_mode || (settings.webp_transcode === false ? 'off' : 'always')) as TranscodeMode;
   if (strategy === 'off') return false;
@@ -236,18 +283,24 @@ export function MangaReaderModal({
   const [pages, setPages] = useState<PageEntry[]>([]);
   const [pageIdx, setPageIdx] = useState(0);
   const [loading, setLoading] = useState(false);
-  const initialSavedPrefs = useMemo(() => loadUserReaderPrefs(userId), [userId]);
+  const initialCategoryPrefsRef = useRef<Required<ImageCategoryPrefs> | null>(null);
+  if (initialCategoryPrefsRef.current === null) {
+    initialCategoryPrefsRef.current = resolveCategoryPrefs(
+      settings,
+      userId,
+      session ? resolveImageCategory(session) : 'local_manga',
+    );
+  }
+  const initialCategoryPrefs = initialCategoryPrefsRef.current;
 
   // Active reader state
-  const [mode, setMode] = useState<ImageReaderMode>(initialSavedPrefs.mode || 'single');
-  const [readDir, setReadDir] = useState<ImageReaderDir>(initialSavedPrefs.readDir || 'rtl');
-  const [scaleMode, setScaleMode] = useState<ScaleMode>(initialSavedPrefs.scaleMode || 'fit_screen');
-  const [offsetFirstPage, setOffsetFirstPage] = useState(true);
-  const [webtoonPadding, setWebtoonPadding] = useState(
-    typeof initialSavedPrefs.webtoonPadding === 'number' ? initialSavedPrefs.webtoonPadding : 0,
-  );
-  const [webtoonGapPx, setWebtoonGapPx] = useState<number>(() => loadSavedGapPx(settings, userId));
-  const [paperTheme, setPaperTheme] = useState<PaperTheme>(initialSavedPrefs.paperTheme || 'dark');
+  const [mode, setMode] = useState<ImageReaderMode>(initialCategoryPrefs.mode);
+  const [readDir, setReadDir] = useState<ImageReaderDir>(initialCategoryPrefs.readDir);
+  const [scaleMode, setScaleMode] = useState<ScaleMode>(initialCategoryPrefs.scaleMode);
+  const [offsetFirstPage, setOffsetFirstPage] = useState(initialCategoryPrefs.offsetFirstPage);
+  const [webtoonPadding, setWebtoonPadding] = useState(initialCategoryPrefs.webtoonPadding);
+  const [webtoonGapPx, setWebtoonGapPx] = useState<number>(initialCategoryPrefs.webtoonGap);
+  const [paperTheme, setPaperTheme] = useState<PaperTheme>(initialCategoryPrefs.paperTheme);
   const [qualityPreset, setQualityPreset] = useState<ReaderQualityPreset>(() =>
     resolveInitialQualityPreset(settings),
   );
@@ -295,8 +348,14 @@ export function MangaReaderModal({
   const preloadPoolRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const nextChapterPreloadRef = useRef<Map<string, HTMLImageElement>>(new Map());
   const toggleBookmarkRef = useRef<() => Promise<void>>(async () => {});
-  const lastSavedPrefsRef = useRef<string | null>(null);
-  const persistPrefsReadyRef = useRef(false);
+  const settingsRef = useRef(settings);
+  settingsRef.current = settings;
+  const activeCategoryRef = useRef<ImageCategory | null>(
+    session && session.mode === 'image' ? resolveImageCategory(session) : null,
+  );
+  activeCategoryRef.current = session && session.mode === 'image' ? resolveImageCategory(session) : null;
+  const prefSaveTimerRef = useRef<number | null>(null);
+  const pendingPrefSavesRef = useRef<ReaderCategoryPrefsMap>({});
   const webtoonRafRef = useRef<number | null>(null);
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const zoomRef = useRef(zoom);
@@ -379,6 +438,70 @@ export function MangaReaderModal({
     }
   }, []);
 
+  const flushPendingCategoryPrefs = useCallback(() => {
+    if (prefSaveTimerRef.current !== null) {
+      window.clearTimeout(prefSaveTimerRef.current);
+      prefSaveTimerRef.current = null;
+    }
+    const pending = pendingPrefSavesRef.current;
+    pendingPrefSavesRef.current = {};
+    if (Object.keys(pending).length === 0) return;
+    void api.updatePrefs({ reader_category_prefs: pending }).catch(() => {});
+  }, []);
+
+  const currentCategoryPrefs = useCallback(
+    (overrides: Partial<ImageCategoryPrefs>): ImageCategoryPrefs => ({
+      mode,
+      readDir,
+      scaleMode,
+      paperTheme,
+      offsetFirstPage,
+      webtoonPadding,
+      webtoonGap: webtoonGapPx,
+      ...overrides,
+    }),
+    [mode, readDir, scaleMode, paperTheme, offsetFirstPage, webtoonPadding, webtoonGapPx],
+  );
+
+  const persistCategoryPrefs = useCallback(
+    (nextCatPrefs: ImageCategoryPrefs) => {
+      const cat = activeCategoryRef.current;
+      if (!cat) return;
+      saveCategoryLocalMirror(userId, cat, nextCatPrefs);
+      const nextMap: ReaderCategoryPrefsMap = { ...(settingsRef.current.reader_category_prefs || {}) };
+      nextMap[cat] = nextCatPrefs;
+      onSettingsUpdated?.({ reader_category_prefs: nextMap });
+      const pending: ReaderCategoryPrefsMap = { ...pendingPrefSavesRef.current };
+      pending[cat] = nextCatPrefs;
+      pendingPrefSavesRef.current = pending;
+      if (prefSaveTimerRef.current !== null) {
+        window.clearTimeout(prefSaveTimerRef.current);
+      }
+      prefSaveTimerRef.current = window.setTimeout(() => {
+        flushPendingCategoryPrefs();
+      }, 400);
+    },
+    [flushPendingCategoryPrefs, onSettingsUpdated, userId],
+  );
+
+  const handleClose = useCallback(() => {
+    flushPendingCategoryPrefs();
+    onClose();
+  }, [flushPendingCategoryPrefs, onClose]);
+
+  // Flush any debounced per-category pref save when leaving the reader / unmounting.
+  useEffect(() => {
+    if (!active) {
+      flushPendingCategoryPrefs();
+    }
+  }, [active, flushPendingCategoryPrefs]);
+
+  useEffect(() => {
+    return () => {
+      flushPendingCategoryPrefs();
+    };
+  }, [flushPendingCategoryPrefs]);
+
   const chapterCount = useMemo(() => {
     if (!session) return 0;
     return session.sourceType === 'local'
@@ -424,24 +547,18 @@ export function MangaReaderModal({
   useEffect(() => {
     if (!active || !session) return;
     let cancelled = false;
-    const prefs = loadUserReaderPrefs(userId);
-    const preferredMode = prefs.mode || resolveInitialMode(settings, session);
-    const preferredDir = prefs.readDir || resolveInitialDir(settings, session);
-    const preferredTheme = prefs.paperTheme && prefs.paperTheme in THEME_MAP ? prefs.paperTheme : 'dark';
-    const preferredScale = prefs.scaleMode || (session.format.toLowerCase() === 'pdf' ? 'fit_width' : 'fit_screen');
-    const preferredOffset = typeof prefs.offsetFirstPage === 'boolean' ? prefs.offsetFirstPage : true;
-    const preferredPadding =
-      typeof prefs.webtoonPadding === 'number' ? Math.max(0, Math.min(10, Math.round(prefs.webtoonPadding))) : 0;
+    const cat = resolveImageCategory(session);
+    const prefs = resolveCategoryPrefs(settingsRef.current, userId, cat);
     updateChapterIndex(session.chapterIndex || 0);
     updatePageIndex(session.initialPage || 0);
-    setMode(preferredMode);
-    setReadDir(preferredDir);
-    setScaleMode(preferredScale);
-    setOffsetFirstPage(preferredOffset);
-    setWebtoonPadding(preferredPadding);
-    setWebtoonGapPx(prefs.webtoonGap ?? loadSavedGapPx(settings, userId));
-    setPaperTheme(preferredTheme);
-    setQualityPreset(resolveInitialQualityPreset(settings));
+    setMode(prefs.mode);
+    setReadDir(prefs.readDir);
+    setScaleMode(prefs.scaleMode);
+    setOffsetFirstPage(prefs.offsetFirstPage);
+    setWebtoonPadding(prefs.webtoonPadding);
+    setWebtoonGapPx(prefs.webtoonGap);
+    setPaperTheme(prefs.paperTheme);
+    setQualityPreset(resolveInitialQualityPreset(settingsRef.current));
     setZoom(100);
     setRotate(0);
     setFlipX(false);
@@ -463,16 +580,6 @@ export function MangaReaderModal({
     setNextChapterPrefetchToken(n => n + 1);
     pendingLandingRef.current =
       typeof session.initialPage === 'number' && session.initialPage > 0 ? session.initialPage : null;
-    persistPrefsReadyRef.current = false;
-    lastSavedPrefsRef.current = JSON.stringify({
-      paperTheme: preferredTheme,
-      scaleMode: preferredScale,
-      offsetFirstPage: preferredOffset,
-      webtoonPadding: preferredPadding,
-      webtoonGap: prefs.webtoonGap ?? loadSavedGapPx(settings, userId),
-      mode: preferredMode,
-      readDir: preferredDir,
-    });
 
     if (session.sourceType === 'local' && session.bookId) {
       void api
@@ -492,32 +599,6 @@ export function MangaReaderModal({
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [active, session, userId]);
-
-  // Persist reader preferences per user
-  useEffect(() => {
-    if (!active) return;
-    if (lastSavedPrefsRef.current === null) return;
-    if (!persistPrefsReadyRef.current) {
-      persistPrefsReadyRef.current = true;
-      return;
-    }
-    const payload: UserReaderPrefs = {
-      paperTheme,
-      scaleMode,
-      offsetFirstPage,
-      webtoonPadding,
-      webtoonGap: webtoonGapPx,
-      mode,
-      readDir,
-    };
-    const serialized = JSON.stringify(payload);
-    if (lastSavedPrefsRef.current === serialized) return;
-    lastSavedPrefsRef.current = serialized;
-    saveUserReaderPrefs(userId, payload);
-    try {
-      localStorage.setItem(`${GAP_STORAGE_KEY}_u${userId || 0}`, String(webtoonGapPx));
-    } catch {}
-  }, [active, userId, paperTheme, scaleMode, offsetFirstPage, webtoonPadding, webtoonGapPx, mode, readDir]);
 
   // Load chapter pages
   useEffect(() => {
@@ -1029,7 +1110,7 @@ export function MangaReaderModal({
         e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
         else if (optsOpen) setOptsOpen(false);
-        else onClose();
+        else handleClose();
         return;
       }
       if (e.key === ' ') {
@@ -1126,7 +1207,7 @@ export function MangaReaderModal({
     chapterCount,
     drawerTab,
     optsOpen,
-    onClose,
+    handleClose,
     stepForward,
     stepBackward,
     stepZoom,
@@ -1137,6 +1218,7 @@ export function MangaReaderModal({
 
   const handleScaleModeChange = (nextScale: ScaleMode) => {
     setScaleMode(nextScale);
+    persistCategoryPrefs(currentCategoryPrefs({ scaleMode: nextScale }));
     zoomRef.current = 100;
     setZoom(100);
     if (stageRef.current) {
@@ -1148,14 +1230,44 @@ export function MangaReaderModal({
   const handleGapChange = (rawVal: string | number) => {
     const parsed = Math.max(0, Math.min(20, Math.round(Number(rawVal) || 0)));
     setWebtoonGapPx(parsed);
-    try {
-      localStorage.setItem(GAP_STORAGE_KEY, String(parsed));
-      localStorage.setItem(`${GAP_STORAGE_KEY}_u${userId || 0}`, String(parsed));
-    } catch {}
-    void api
-      .updatePrefs({ webtoon_gap_px: parsed })
-      .then(res => onSettingsUpdated?.(res.settings))
-      .catch(() => {});
+    persistCategoryPrefs(currentCategoryPrefs({ webtoonGap: parsed }));
+  };
+
+  const handleModeChange = (nextMode: ImageReaderMode) => {
+    setTurnAnim('');
+    setMode(nextMode);
+    persistCategoryPrefs(currentCategoryPrefs({ mode: nextMode }));
+    if (nextMode === 'webtoon' || nextMode === 'webtoon_gap') {
+      const target = pageIdx;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          scrollWebtoonStageToPage(stageRef.current, target, pages.length);
+        });
+      });
+    } else if (stageRef.current) {
+      stageRef.current.scrollTop = 0;
+    }
+  };
+
+  const handleReadDirChange = (nextDir: ImageReaderDir) => {
+    setReadDir(nextDir);
+    persistCategoryPrefs(currentCategoryPrefs({ readDir: nextDir }));
+  };
+
+  const handlePaperThemeChange = (nextTheme: PaperTheme) => {
+    setPaperTheme(nextTheme);
+    persistCategoryPrefs(currentCategoryPrefs({ paperTheme: nextTheme }));
+  };
+
+  const handleOffsetFirstPageChange = (nextOffset: boolean) => {
+    setOffsetFirstPage(nextOffset);
+    persistCategoryPrefs(currentCategoryPrefs({ offsetFirstPage: nextOffset }));
+  };
+
+  const handlePaddingChange = (rawVal: string | number) => {
+    const parsed = Math.max(0, Math.min(10, Math.round(Number(rawVal) || 0)));
+    setWebtoonPadding(parsed);
+    persistCategoryPrefs(currentCategoryPrefs({ webtoonPadding: parsed }));
   };
 
   const currentPageBookmark = useMemo(
@@ -1732,7 +1844,7 @@ export function MangaReaderModal({
               ⚙ 设置
             </Button>
             <CloseRedButton
-              onClick={onClose}
+              onClick={handleClose}
               className="!px-2 !text-[11.5px] sm:!px-2.5 sm:!text-[12px]"
             />
           </div>
@@ -1808,7 +1920,7 @@ export function MangaReaderModal({
                         setFailedPages(prev => ({ ...prev, [p.index]: Date.now() }));
                       }}
                     >
-                      ↻ 重新加载
+                      ↻ 重试
                     </Button>
                   </div>
                 ) : (
@@ -1864,7 +1976,7 @@ export function MangaReaderModal({
                         setFailedPages(prev => ({ ...prev, [pageIdx]: Date.now() }));
                       }}
                     >
-                      ↻ 重新加载
+                      ↻ 重试
                     </Button>
                   </div>
                 ) : (
@@ -1897,7 +2009,7 @@ export function MangaReaderModal({
                         setFailedPages(prev => ({ ...prev, [spreadSecond.index]: Date.now() }));
                       }}
                     >
-                      ↻ 重新加载
+                      ↻ 重试
                     </Button>
                   </div>
                 ) : (
@@ -2186,20 +2298,7 @@ export function MangaReaderModal({
             <span className="text-[11.5px] font-bold opacity-80">阅读模式</span>
             <OptionGroup<ImageReaderMode>
               value={mode}
-              onChange={v => {
-                setTurnAnim('');
-                setMode(v);
-                if (v === 'webtoon' || v === 'webtoon_gap') {
-                  const target = pageIdx;
-                  requestAnimationFrame(() => {
-                    requestAnimationFrame(() => {
-                      scrollWebtoonStageToPage(stageRef.current, target, pages.length);
-                    });
-                  });
-                } else if (stageRef.current) {
-                  stageRef.current.scrollTop = 0;
-                }
-              }}
+              onChange={handleModeChange}
               options={MODE_LABELS}
             />
           </div>
@@ -2227,7 +2326,7 @@ export function MangaReaderModal({
               <span className="text-[11.5px] font-bold opacity-80">翻页方向</span>
               <OptionGroup<ImageReaderDir>
                 value={readDir}
-                onChange={setReadDir}
+                onChange={handleReadDirChange}
                 options={[
                   { value: 'rtl', label: '从右至左' },
                   { value: 'ltr', label: '从左至右' },
@@ -2259,7 +2358,7 @@ export function MangaReaderModal({
                 <button
                   key={t}
                   type="button"
-                  onClick={() => setPaperTheme(t)}
+                  onClick={() => handlePaperThemeChange(t)}
                   className="ef-pressable py-1.5 text-[11.5px] font-bold border cursor-pointer transition-colors duration-150"
                   style={{
                     background: THEME_MAP[t].bg,
@@ -2280,7 +2379,7 @@ export function MangaReaderModal({
                 <div className="text-[12px] font-bold">双页封面偏移</div>
                 <div className="text-[11px] opacity-65">首页单独展示，避免跨页错位。</div>
               </div>
-              <Switch checked={offsetFirstPage} onCheckedChange={setOffsetFirstPage} />
+              <Switch checked={offsetFirstPage} onCheckedChange={handleOffsetFirstPageChange} />
             </div>
           )}
 
@@ -2325,7 +2424,7 @@ export function MangaReaderModal({
                   size="sm"
                   variant="outline"
                   disabled={webtoonPadding <= 0}
-                  onClick={() => setWebtoonPadding(p => Math.max(0, p - 1))}
+                  onClick={() => handlePaddingChange(Math.max(0, webtoonPadding - 1))}
                 >
                   −
                 </Button>
@@ -2335,14 +2434,14 @@ export function MangaReaderModal({
                   max={10}
                   step={1}
                   value={webtoonPadding}
-                  onChange={e => setWebtoonPadding(Math.max(0, Math.min(10, Math.round(Number(e.target.value) || 0))))}
+                  onChange={e => handlePaddingChange(e.target.value)}
                   className="ef-range flex-1"
                 />
                 <Button
                   size="sm"
                   variant="outline"
                   disabled={webtoonPadding >= 10}
-                  onClick={() => setWebtoonPadding(p => Math.min(10, p + 1))}
+                  onClick={() => handlePaddingChange(Math.min(10, webtoonPadding + 1))}
                 >
                   +
                 </Button>
