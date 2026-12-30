@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { api, type SuwayomiExtension, type SuwayomiRepo } from '../../api/client';
-import { Button, Dropdown, OptionGroup, Panel, SearchBar, useDialog, useToast } from '../endfield';
+import { Button, Dropdown, Field, OptionGroup, Panel, SearchBar, useDialog, useToast } from '../endfield';
 
 export interface SuwayomiExtensionsPanelProps {
   onSourcesChanged: () => void;
@@ -11,7 +11,7 @@ const LANG_PRIORITY = ['zh', 'all', 'en', 'ja'];
 const STATUS_OPTIONS: { value: 'all' | 'installed' | 'updates' | 'available'; label: string }[] = [
   { value: 'all', label: '全部' },
   { value: 'installed', label: '已安装' },
-  { value: 'updates', label: '有更新' },
+  { value: 'updates', label: '可更新' },
   { value: 'available', label: '未安装' },
 ];
 const errText = (err: unknown) => (err instanceof Error ? err.message : String(err));
@@ -34,7 +34,7 @@ function ExtensionIcon({ ext }: { ext: SuwayomiExtension }) {
 export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensionsPanelProps) {
   const { toast } = useToast();
   const { confirm } = useDialog();
-  const apkInputRef = useRef<HTMLInputElement>(null);
+  const apkInputId = useRef(`suwayomi-apk-upload-${Math.random().toString(36).slice(2)}`);
   const [repos, setRepos] = useState<SuwayomiRepo[]>([]);
   const [repoUrl, setRepoUrl] = useState('');
   const [addingRepo, setAddingRepo] = useState(false);
@@ -71,8 +71,8 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
       return idx === -1 ? LANG_PRIORITY.length : idx;
     };
     langs.sort((a, b) => rank(a) - rank(b) || a.localeCompare(b));
-    return [{ value: '', label: '全部语言' }, ...langs.map(lang => ({
-      value: lang, label: lang === 'all' ? 'ALL (多语言)' : lang.toUpperCase(),
+    return [{ value: '', label: '全部语言 (ALL)' }, ...langs.map(lang => ({
+      value: lang, label: lang === 'all' ? 'ALL' : lang.toUpperCase(),
     }))];
   }, [extensions]);
 
@@ -166,35 +166,57 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
     }
   }
 
+  function resetFilters() {
+    setQ('');
+    setStatusFilter('all');
+    setLangFilter('');
+  }
+
   return (
     <div className="flex flex-col gap-4 min-w-0">
       <Panel idx="01" title="REPOS // 扩展仓库源" tag={`${repos.length} REPO`} bodyClassName="p-4 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <input
-            type="text" value={repoUrl} onChange={e => setRepoUrl(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter') void handleAddRepo(); }}
-            placeholder="输入 Tachiyomi / Mihon 扩展仓库 index.min.json 链接..."
-            className="w-full sm:flex-1 sm:min-w-[220px] h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none transition-colors focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] placeholder:text-[var(--text-3)]"
-          />
+        <div className="flex flex-col items-stretch gap-2 sm:flex-row sm:items-center">
+          <div className="flex-1 min-w-0">
+            <Field
+              value={repoUrl}
+              onChange={e => setRepoUrl(e.target.value)}
+              onKeyDown={e => { if (e.key === 'Enter') void handleAddRepo(); }}
+              placeholder="输入 Tachiyomi / Mihon 扩展仓库 INDEX.MIN.JSON 链接..."
+              aria-label="扩展仓库 INDEX.MIN.JSON 链接"
+            />
+          </div>
           <Button variant="accent" disabled={addingRepo || !repoUrl.trim()} onClick={() => void handleAddRepo()}>
-            {addingRepo ? '添加中...' : '添加仓库'}
+            {addingRepo ? '添加中...' : '+ 添加仓库'}
           </Button>
           <Button variant="outline" disabled={refreshingExt} onClick={() => void handleRefreshExtensions()}>
-            {refreshingExt ? '刷新中...' : '刷新扩展'}
+            {refreshingExt ? '刷新中...' : '↻ 刷新扩展'}
           </Button>
-          <Button variant="outline" disabled={uploadingApk} onClick={() => apkInputRef.current?.click()}>
-            {uploadingApk ? '上传中...' : '上传 APK'}
+          <Button
+            variant="outline"
+            disabled={uploadingApk}
+            onClick={() => document.getElementById(apkInputId.current)?.click()}
+          >
+            {uploadingApk ? '上传中...' : '+ 上传 APK'}
           </Button>
-          <input ref={apkInputRef} type="file" accept=".apk" className="hidden" onChange={e => {
-            const file = e.target.files?.[0];
-            if (file) void handleUploadApk(file);
-            e.target.value = '';
-          }} />
+          <div className="hidden">
+            <Field
+              id={apkInputId.current}
+              type="file"
+              accept=".APK,application/vnd.android.package-archive"
+              className="hidden"
+              disabled={uploadingApk}
+              onChange={e => {
+                const file = e.target.files?.[0];
+                if (file) void handleUploadApk(file);
+                e.target.value = '';
+              }}
+            />
+          </div>
         </div>
 
         {repos.length === 0 ? (
           <div className="py-8 px-4 text-center text-[12.5px] leading-relaxed text-[var(--text-2)] border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)]">
-            尚未添加扩展仓库。支持标准 Suwayomi / Mihon / Tachiyomi 仓库 index.min.json，或直接上传本地 .apk 扩展包。
+            尚未添加扩展仓库。支持标准 Suwayomi / Mihon / Tachiyomi 仓库 INDEX.MIN.JSON，或直接上传本地 .APK 扩展包。
           </div>
         ) : (
           <div className="flex flex-col gap-2">
@@ -216,18 +238,25 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
       </Panel>
 
       <Panel idx="02" title="EXTENSIONS // 扩展包列表" tag={`${filtered.length} / ${extensions.length} EXT`} bodyClassName="p-4 flex flex-col gap-3">
-        <div className="flex flex-wrap items-center gap-2">
-          <SearchBar value={q} onChange={setQ} placeholder="搜索扩展名称或包名..." />
-          <OptionGroup<'all' | 'installed' | 'updates' | 'available'> size="md" value={statusFilter} onChange={setStatusFilter} options={STATUS_OPTIONS} />
-          <div className="w-full sm:w-[156px] sm:shrink-0">
-            <Dropdown value={langFilter} active={Boolean(langFilter)} onChange={setLangFilter} options={langOptions} />
+        <div className="bg-[var(--surface-2)] border border-[var(--border-strong)] p-3 flex flex-col gap-2.5">
+          <div className="flex items-center gap-2 min-w-0">
+            <SearchBar value={q} onChange={setQ} placeholder="搜索扩展名称或包名..." />
+          </div>
+          <div className="flex flex-wrap items-center gap-2">
+            <OptionGroup<'all' | 'installed' | 'updates' | 'available'> size="md" value={statusFilter} onChange={setStatusFilter} options={STATUS_OPTIONS} />
+            <div className="w-full sm:w-[156px] sm:shrink-0">
+              <Dropdown value={langFilter} active={Boolean(langFilter)} onChange={setLangFilter} options={langOptions} />
+            </div>
+            <Button size="md" variant="outline" className="sm:ml-auto" onClick={resetFilters}>
+              重置筛选
+            </Button>
           </div>
         </div>
 
         {loadingExt ? (
           <div className="py-10 text-center ef-mono text-[12px] text-[var(--text-3)]">正在加载扩展包列表...</div>
         ) : extensions.length === 0 ? (
-          <div className="py-10 px-4 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] text-[12.5px] text-[var(--text-2)]">尚未获取到扩展包。请添加扩展仓库后点击「刷新扩展」，或直接上传本地 APK 扩展包。</div>
+          <div className="py-10 px-4 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] text-[12.5px] text-[var(--text-2)]">尚未获取到扩展包。请添加扩展仓库后点击「↻ 刷新扩展」，或直接上传本地 APK 扩展包。</div>
         ) : filtered.length === 0 ? (
           <div className="py-10 text-center border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)] ef-mono text-[12px] text-[var(--text-3)]">
             当前筛选条件下未找到扩展包

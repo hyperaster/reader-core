@@ -1,0 +1,679 @@
+import { useEffect, useMemo, useRef, useState, type CSSProperties } from 'react';
+import { createPortal } from 'react-dom';
+import { api, type DictLookupResponse } from '../../api/client';
+import {
+  deinflectJapanese,
+  lemmatizeEnglish,
+  type DictLang,
+  type RectBox,
+} from '../../utils/cjkSegmenter';
+import { useToast } from '../endfield';
+
+export interface EbookDictTheme {
+  bg: string;
+  fg: string;
+  barBg: string;
+  border: string;
+  isDark: boolean;
+}
+
+export interface EbookDictSelection {
+  word: string;
+  lang: DictLang;
+  rect: RectBox;
+  context?: string;
+}
+
+export interface EbookDictPopoverProps {
+  selection: EbookDictSelection | null;
+  theme: EbookDictTheme;
+  onClose: () => void;
+  onNavigateSettings?: () => void;
+}
+
+const LOOKUP_CACHE_LIMIT = 64;
+const POPOVER_WIDTH = 360;
+const VIEWPORT_MARGIN = 12;
+const WORD_GAP = 10;
+const LANG_ORDER: DictLang[] = ['zh', 'en', 'ja'];
+const LANG_LABEL: Record<DictLang, string> = { zh: '中文', en: '英文', ja: '日文' };
+const LANG_SHORT: Record<DictLang, string> = { zh: '中', en: 'EN', ja: '日' };
+const KNOWN_SECTION_LABELS = new Set(['中文释义', '英中释义', '英英释义', '日日释义', '中日释义']);
+
+const lookupCache = new Map<string, DictLookupResponse>();
+
+function lookupCacheKey(lang: DictLang, word: string): string {
+  return `${lang}\u0000${word.trim().toLowerCase()}`;
+}
+
+function readLookupCache(key: string): DictLookupResponse | null {
+  const hit = lookupCache.get(key);
+  if (!hit) return null;
+  lookupCache.delete(key);
+  lookupCache.set(key, hit);
+  return hit;
+}
+
+function writeLookupCache(key: string, response: DictLookupResponse): void {
+  if (!response.installed) return;
+  if (lookupCache.has(key)) lookupCache.delete(key);
+  lookupCache.set(key, response);
+  while (lookupCache.size > LOOKUP_CACHE_LIMIT) {
+    const oldest = lookupCache.keys().next().value;
+    if (oldest === undefined) break;
+    lookupCache.delete(oldest);
+  }
+}
+
+async function copyTextSafely(text: string): Promise<boolean> {
+  if (!text) return false;
+  try {
+    if (navigator.clipboard?.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch {
+    // LAN HTTP contexts can expose the API and still reject it; use the textarea fallback.
+  }
+
+  const previousFocus = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+  const textarea = document.createElement('textarea');
+  textarea.value = text;
+  textarea.setAttribute('readonly', '');
+  textarea.style.position = 'fixed';
+  textarea.style.top = '0';
+  textarea.style.left = '-9999px';
+  textarea.style.width = '1px';
+  textarea.style.height = '1px';
+  textarea.style.opacity = '0';
+  textarea.style.fontSize = '16px';
+  document.body.appendChild(textarea);
+  try {
+    textarea.focus();
+    textarea.select();
+    textarea.setSelectionRange(0, text.length);
+    const ok = typeof document.execCommand === 'function' && document.execCommand('copy');
+    document.body.removeChild(textarea);
+    previousFocus?.focus({ preventScroll: true });
+    return Boolean(ok);
+  } catch {
+    if (textarea.parentNode) textarea.parentNode.removeChild(textarea);
+    previousFocus?.focus({ preventScroll: true });
+    return false;
+  }
+}
+
+function resolveSectionLabel(rawLabel: string, lang: DictLang): string {
+  const label = (rawLabel || '').trim();
+  if (KNOWN_SECTION_LABELS.has(label)) return label;
+  const lower = label.toLowerCase();
+  if (/英英|en\s*[-_/]?\s*en|english\s*[-_/]?\s*english/.test(lower)) return '英英释义';
+  if (/中日|ja\s*[-_/]?\s*zh|jp\s*[-_/]?\s*zh|japanese\s*[-_/]?\s*chinese/.test(lower)) return '中日释义';
+  if (/日日|ja\s*[-_/]?\s*ja|jp\s*[-_/]?\s*jp|japanese/.test(lower)) return '日日释义';
+  if (/英中|en\s*[-_/]?\s*zh|en\s*[-_/]?\s*cn|english\s*[-_/]?\s*chinese/.test(lower)) return '英中释义';
+  if (/中文|zh|cn|chinese/.test(lower)) {
+    if (lang === 'ja') return '中日释义';
+    if (lang === 'en') return '英中释义';
+    return '中文释义';
+  }
+  if (lang === 'ja') return /英|en/.test(lower) ? '中日释义' : '日日释义';
+  if (lang === 'en') return '英中释义';
+  return '中文释义';
+}
+
+function formatReading(reading: string | undefined, lang: DictLang): string {
+  const value = (reading || '').trim();
+  if (!value) return '';
+  if (lang === 'en' && !value.startsWith('/') && !value.startsWith('[')) return `/${value}/`;
+  return value;
+}
+
+function formatPitch(pitch: string | undefined): string {
+  const value = (pitch || '').trim();
+  if (!value) return '';
+  return value.startsWith('[') && value.endsWith(']') ? value : `[${value}]`;
+}
+
+interface PopoverViewport {
+  width: number;
+  height: number;
+}
+
+interface PopoverGeometry {
+  width: number;
+  left: number;
+  top?: number;
+  bottom?: number;
+  maxHeight: string;
+  above: boolean;
+  tickLeft: number;
+}
+
+function computePopoverGeometry(
+  selection: EbookDictSelection,
+  viewportWidth: number,
+  viewportHeight: number,
+): PopoverGeometry {
+  const width = Math.min(POPOVER_WIDTH, Math.max(0, viewportWidth - 24));
+  const wordCenter = selection.rect.left + selection.rect.width / 2;
+  const maxLeft = Math.max(VIEWPORT_MARGIN, viewportWidth - width - VIEWPORT_MARGIN);
+  const left = Math.min(
+    Math.max(VIEWPORT_MARGIN, wordCenter - width / 2),
+    maxLeft,
+  );
+
+  const spaceAbove = selection.rect.top - WORD_GAP;
+  const spaceBelow = viewportHeight - selection.rect.bottom - WORD_GAP;
+  const above = spaceAbove >= 200 || spaceAbove > spaceBelow;
+  const available = Math.max(
+    0,
+    Math.floor((above ? spaceAbove : spaceBelow) - VIEWPORT_MARGIN),
+  );
+  const maxHeight =
+    available > 0 && available < 340
+      ? `min(340px, 46dvh, ${available}px)`
+      : 'min(340px, 46dvh)';
+
+  const tickLeft = Math.min(
+    Math.max(VIEWPORT_MARGIN, wordCenter - left),
+    Math.max(VIEWPORT_MARGIN, width - VIEWPORT_MARGIN),
+  );
+
+  return {
+    width,
+    left,
+    ...(above
+      ? { bottom: viewportHeight - selection.rect.top + WORD_GAP }
+      : { top: selection.rect.bottom + WORD_GAP }),
+    maxHeight,
+    above,
+    tickLeft,
+  };
+}
+
+interface QueryState {
+  key: string;
+  response: DictLookupResponse | null;
+  loading: boolean;
+  error: string | null;
+}
+
+const EMPTY_QUERY_STATE: QueryState = {
+  key: '',
+  response: null,
+  loading: false,
+  error: null,
+};
+
+export function EbookDictPopover({
+  selection,
+  theme,
+  onClose,
+  onNavigateSettings,
+}: EbookDictPopoverProps) {
+  const { toast } = useToast();
+  const rootRef = useRef<HTMLDivElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const [viewport, setViewport] = useState<PopoverViewport>(() =>
+    typeof window === 'undefined'
+      ? { width: 1024, height: 768 }
+      : { width: window.innerWidth, height: window.innerHeight },
+  );
+  const [langOverride, setLangOverride] = useState<{ key: string; lang: DictLang } | null>(null);
+  const [queryState, setQueryState] = useState<QueryState>(EMPTY_QUERY_STATE);
+
+  const hasSelection = Boolean(selection);
+  const lookupWord = selection?.word ?? '';
+  const normalizedWord = lookupWord.trim();
+  const selectionKey = selection ? `${lookupWord}\u0000${selection.lang}` : '';
+  const activeLang: DictLang = selection
+    ? langOverride?.key === selectionKey
+      ? langOverride.lang
+      : selection.lang
+    : 'zh';
+  const currentLookupKey =
+    selection && normalizedWord ? lookupCacheKey(activeLang, lookupWord) : '';
+
+  useEffect(() => {
+    const syncViewport = () => {
+      const width = window.innerWidth;
+      const height = window.innerHeight;
+      setViewport(prev =>
+        prev.width === width && prev.height === height ? prev : { width, height },
+      );
+    };
+    syncViewport();
+    window.addEventListener('resize', syncViewport);
+    window.visualViewport?.addEventListener('resize', syncViewport);
+    return () => {
+      window.removeEventListener('resize', syncViewport);
+      window.visualViewport?.removeEventListener('resize', syncViewport);
+    };
+  }, []);
+
+  useEffect(() => {
+    if (!hasSelection) setLangOverride(null);
+  }, [hasSelection]);
+
+  useEffect(() => {
+    if (!hasSelection || !normalizedWord) {
+      setQueryState(prev =>
+        prev.key === '' &&
+        !prev.loading &&
+        prev.response === null &&
+        prev.error === null
+          ? prev
+          : EMPTY_QUERY_STATE,
+      );
+      return;
+    }
+
+    const word = lookupWord;
+    const key = lookupCacheKey(activeLang, word);
+    const cached = readLookupCache(key);
+    if (cached) {
+      setQueryState({ key, response: cached, loading: false, error: null });
+      return;
+    }
+
+    const controller = new AbortController();
+    const candidates =
+      activeLang === 'ja'
+        ? deinflectJapanese(word)
+        : activeLang === 'en'
+          ? lemmatizeEnglish(word)
+          : [word];
+    let alive = true;
+    setQueryState({ key, response: null, loading: true, error: null });
+
+    void api
+      .lookupDict({ word, lang: activeLang, candidates }, controller.signal)
+      .then(response => {
+        if (!alive || controller.signal.aborted) return;
+        writeLookupCache(key, response);
+        setQueryState({ key, response, loading: false, error: null });
+      })
+      .catch((err: unknown) => {
+        if (!alive || controller.signal.aborted) return;
+        if (err instanceof DOMException && err.name === 'AbortError') return;
+        setQueryState({
+          key,
+          response: null,
+          loading: false,
+          error: err instanceof Error ? err.message : String(err),
+        });
+      });
+
+    return () => {
+      alive = false;
+      controller.abort();
+    };
+  }, [hasSelection, lookupWord, normalizedWord, activeLang]);
+
+  useEffect(() => {
+    if (!hasSelection) return;
+    const handlePointerDown = (event: PointerEvent) => {
+      const root = rootRef.current;
+      const target = event.target;
+      if (root && target instanceof Node && root.contains(target)) return;
+      onCloseRef.current();
+    };
+    const handleKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Escape') return;
+      event.preventDefault();
+      event.stopPropagation();
+      onCloseRef.current();
+    };
+    document.addEventListener('pointerdown', handlePointerDown, true);
+    document.addEventListener('keydown', handleKeyDown, true);
+    return () => {
+      document.removeEventListener('pointerdown', handlePointerDown, true);
+      document.removeEventListener('keydown', handleKeyDown, true);
+    };
+  }, [hasSelection]);
+
+  const stateMatches = currentLookupKey !== '' && queryState.key === currentLookupKey;
+  const response = stateMatches ? queryState.response : null;
+  const loading =
+    hasSelection && Boolean(normalizedWord) && (!stateMatches || queryState.loading);
+  const error = stateMatches ? queryState.error : null;
+  const entries = response?.entries ?? [];
+  const primaryEntry = entries[0];
+  const headword =
+    response?.matched_word?.trim() || primaryEntry?.headword?.trim() || lookupWord;
+  const readingText = formatReading(primaryEntry?.reading, activeLang);
+  const pitchText = formatPitch(primaryEntry?.pitch);
+  const showLemma = Boolean(response?.lemma && response.lemma !== response.query);
+
+  const geometry = useMemo(
+    () =>
+      selection
+        ? computePopoverGeometry(selection, viewport.width, viewport.height)
+        : null,
+    [selection, viewport.width, viewport.height],
+  );
+
+  const copyPayload = useMemo(() => {
+    if (!selection) return '';
+    if (!response || response.entries.length === 0) return selection.word;
+    const lines: string[] = [];
+    const primary =
+      response.matched_word.trim() ||
+      response.entries[0]?.headword?.trim() ||
+      selection.word;
+    const reading = response.entries[0]?.reading?.trim();
+    lines.push(reading ? `${primary} ${formatReading(reading, activeLang)}` : primary);
+    if (response.lemma && response.lemma !== response.query) {
+      lines.push(`原形：${response.lemma}`);
+    }
+    for (const entry of response.entries) {
+      if (entry.headword && entry.headword !== primary) lines.push(entry.headword);
+      for (const section of entry.sections) {
+        const posParts: string[] = [];
+        if (entry.pos) posParts.push(entry.pos);
+        if (section.pos && section.pos !== entry.pos) posParts.push(section.pos);
+        const pos = posParts.length > 0 ? ` ${posParts.join(' / ')}` : '';
+        lines.push(`【${resolveSectionLabel(section.label, activeLang)}】${pos}`);
+        section.items.forEach((item, index) => lines.push(`${index + 1}. ${item}`));
+      }
+    }
+    return lines.join('\n').trim();
+  }, [selection, response, activeLang]);
+
+  if (!selection || !geometry) return null;
+
+  const popupStyle: CSSProperties = {
+    left: geometry.left,
+    ...(geometry.above ? { bottom: geometry.bottom } : { top: geometry.top }),
+    width: 'min(360px, calc(100vw - 24px))',
+    maxHeight: geometry.maxHeight,
+    background: theme.bg,
+    color: theme.fg,
+    border: `1px solid ${theme.border}`,
+  };
+  const chipBg = theme.isDark ? 'rgba(255,255,255,0.10)' : 'rgba(0,0,0,0.06)';
+  const skeletonBg = theme.isDark ? 'rgba(255,255,255,0.12)' : 'rgba(0,0,0,0.08)';
+  const mutedColor = theme.isDark ? 'rgba(255,255,255,0.66)' : 'rgba(0,0,0,0.56)';
+
+  const handleCopy = async () => {
+    const ok = await copyTextSafely(copyPayload || selection.word);
+    if (!ok) {
+      toast('复制失败，请手动复制');
+      return;
+    }
+    toast(entries.length > 0 ? `已复制「${headword}」释义` : `已复制「${headword}」`);
+  };
+
+  const handleSwitchLang = (lang: DictLang) => {
+    if (lang === activeLang) return;
+    setLangOverride({ key: selectionKey, lang });
+  };
+
+  const handleNavigateSettings = () => {
+    onClose();
+    onNavigateSettings?.();
+  };
+
+  return createPortal(
+    <div
+      ref={rootRef}
+      role="dialog"
+      aria-label="词典释义"
+      className="ef-anim-pop fixed z-[340] flex flex-col overflow-visible shadow-[0_14px_36px_rgba(0,0,0,0.34)]"
+      style={{ ...popupStyle, borderRadius: 0 }}
+      onPointerDown={event => event.stopPropagation()}
+      onClick={event => event.stopPropagation()}
+    >
+      <div aria-hidden="true" className="h-[2px] w-full shrink-0 bg-[#f3c704]" />
+      <div
+        aria-hidden="true"
+        className="pointer-events-none absolute z-10 h-[8px] w-[8px] bg-[#f3c704]"
+        style={{
+          left: geometry.tickLeft,
+          transform: 'translateX(-50%) rotate(45deg)',
+          ...(geometry.above ? { bottom: -5 } : { top: -5 }),
+        }}
+      />
+
+      <div
+        className="shrink-0 flex items-start justify-between gap-2 px-3 py-2 border-b"
+        style={{ background: theme.barBg, borderBottomColor: theme.border }}
+      >
+        <div className="min-w-0 flex-1">
+          <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+            <span className="text-[17px] leading-[1.2] font-extrabold break-words">
+              {headword}
+            </span>
+            {readingText && (
+              <span className="ef-mono text-[11px] leading-[1.3] font-bold opacity-70 break-all">
+                {readingText}
+              </span>
+            )}
+            {pitchText && (
+              <span className="ef-mono inline-flex items-center px-1 py-[1px] text-[10px] leading-[1.25] font-extrabold bg-[#f3c704] text-[#181a1f] shrink-0">
+                {pitchText}
+              </span>
+            )}
+          </div>
+          {showLemma && response?.lemma && (
+            <div className="mt-1">
+              <span
+                className="ef-mono inline-block px-1.5 py-0.5 text-[10px] leading-[1.3] font-bold border"
+                style={{ background: chipBg, borderColor: theme.border }}
+              >
+                原形：{response.lemma}
+              </span>
+            </div>
+          )}
+        </div>
+
+        <div className="flex items-center gap-1 shrink-0">
+          {LANG_ORDER.map(lang => {
+            const active = activeLang === lang;
+            return (
+              <button
+                key={lang}
+                type="button"
+                aria-label={`切换为${LANG_LABEL[lang]}词典`}
+                aria-pressed={active}
+                onClick={() => handleSwitchLang(lang)}
+                className={`ef-pressable ef-mono h-[25px] min-w-[26px] px-1 text-[10.5px] font-extrabold border cursor-pointer ${
+                  active
+                    ? 'bg-[#f3c704] text-[#181a1f] border-[#f3c704]'
+                    : 'bg-transparent hover:border-[#f3c704]'
+                }`}
+                style={active ? undefined : { borderColor: theme.border, color: theme.fg }}
+              >
+                {LANG_SHORT[lang]}
+              </button>
+            );
+          })}
+          <button
+            type="button"
+            title="复制词条释义"
+            aria-label="复制词条释义"
+            onClick={() => void handleCopy()}
+            className="ef-pressable h-[25px] px-1.5 border text-[10.5px] font-extrabold cursor-pointer opacity-85 hover:opacity-100 bg-transparent"
+            style={{ borderColor: theme.border, color: theme.fg }}
+          >
+            复制
+          </button>
+          <button
+            type="button"
+            title="关闭词典"
+            aria-label="关闭词典"
+            onClick={onClose}
+            className="ef-pressable w-[26px] h-[25px] p-0 inline-flex items-center justify-center border text-[12px] font-extrabold cursor-pointer opacity-85 hover:opacity-100 bg-transparent"
+            style={{ borderColor: theme.border, color: theme.fg }}
+          >
+            ✕
+          </button>
+        </div>
+      </div>
+
+      <div className="overflow-y-auto overscroll-contain flex-1 min-h-0 px-3 py-3">
+        {loading ? (
+          <div role="status" aria-live="polite" className="flex flex-col gap-2">
+            <div className="ef-mono text-[11px] font-bold" style={{ color: mutedColor }}>
+              正在检索词典...
+            </div>
+            <div className="animate-pulse flex flex-col gap-2" aria-hidden="true">
+              {[100, 84, 68].map((width, index) => (
+                <div
+                  key={index}
+                  className="h-[11px]"
+                  style={{ width: `${width}%`, background: skeletonBg }}
+                />
+              ))}
+            </div>
+          </div>
+        ) : error ? (
+          <div className="flex flex-col gap-1.5">
+            <div className="text-[13px] font-extrabold">词典检索失败</div>
+            <div
+              className="ef-mono text-[11px] leading-relaxed break-words"
+              style={{ color: mutedColor }}
+            >
+              {error}
+            </div>
+          </div>
+        ) : !response ? null : !response.installed ? (
+          <div className="flex flex-col gap-3">
+            <div className="text-[13px] font-extrabold">
+              尚未安装{LANG_LABEL[activeLang]}离线词典库
+            </div>
+            <div className="text-[12px] leading-relaxed" style={{ color: mutedColor }}>
+              安装离线词典库后，即可在阅读时直接查询释义。
+            </div>
+            {onNavigateSettings && (
+              <button
+                type="button"
+                onClick={handleNavigateSettings}
+                className="ef-pressable self-start h-[30px] px-2.5 border text-[11.5px] font-extrabold cursor-pointer bg-[#f3c704] text-[#181a1f] border-[#f3c704]"
+              >
+                前往系统设置安装
+              </button>
+            )}
+          </div>
+        ) : entries.length === 0 ? (
+          <div className="flex flex-col gap-2">
+            <div className="text-[13px] font-extrabold break-words">
+              词典中未收录「{response.query || selection.word}」
+            </div>
+            <div className="text-[12px] leading-relaxed" style={{ color: mutedColor }}>
+              可切换上方 中 / EN / 日 语言标签，按对应文字语种重新查询。
+            </div>
+          </div>
+        ) : (
+          <div className="flex flex-col gap-3.5">
+            {entries.map((entry, entryIndex) => {
+              const entryReading = formatReading(entry.reading, activeLang);
+              const entryPitch = formatPitch(entry.pitch);
+              const showEntryMeta =
+                entries.length > 1 || (Boolean(entry.headword) && entry.headword !== headword);
+              return (
+                <article
+                  key={`${entry.headword}-${entry.source_name || ''}-${entryIndex}`}
+                  className="flex flex-col gap-2 min-w-0"
+                >
+                  {showEntryMeta && (
+                    <div
+                      className="flex items-start justify-between gap-2 pb-1.5 border-b"
+                      style={{ borderBottomColor: theme.border }}
+                    >
+                      <div className="min-w-0 flex flex-wrap items-baseline gap-x-1.5 gap-y-0.5">
+                        {entry.headword && (
+                          <span className="text-[13px] font-extrabold break-words">
+                            {entry.headword}
+                          </span>
+                        )}
+                        {entryReading && (
+                          <span className="ef-mono text-[10.5px] font-bold opacity-70 break-all">
+                            {entryReading}
+                          </span>
+                        )}
+                        {entryPitch && (
+                          <span className="ef-mono inline-flex items-center px-1 py-[1px] text-[10px] leading-[1.25] font-extrabold bg-[#f3c704] text-[#181a1f] shrink-0">
+                            {entryPitch}
+                          </span>
+                        )}
+                      </div>
+                      {entry.source_name && (
+                        <span
+                          className="ef-mono text-[10px] leading-[1.4] shrink-0"
+                          style={{ color: mutedColor }}
+                        >
+                          {entry.source_name}
+                        </span>
+                      )}
+                    </div>
+                  )}
+
+                  {entry.sections.map((section, sectionIndex) => (
+                    <section
+                      key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
+                      className="flex flex-col gap-1.5 min-w-0"
+                    >
+                      <div className="flex flex-wrap items-center gap-1.5 min-w-0">
+                        <span
+                          className="ef-mono inline-flex items-center px-1.5 py-[2px] border text-[10px] leading-[1.3] font-extrabold"
+                          style={{ background: theme.barBg, borderColor: theme.border }}
+                        >
+                          {resolveSectionLabel(section.label, activeLang)}
+                        </span>
+                        {entry.pos && (
+                          <span
+                            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
+                            style={{ borderColor: theme.border, color: mutedColor }}
+                          >
+                            {entry.pos}
+                          </span>
+                        )}
+                        {section.pos && section.pos !== entry.pos && (
+                          <span
+                            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
+                            style={{ borderColor: theme.border, color: mutedColor }}
+                          >
+                            {section.pos}
+                          </span>
+                        )}
+                        {entries.length === 1 && entry.source_name && (
+                          <span
+                            className="ef-mono text-[10px] leading-[1.4]"
+                            style={{ color: mutedColor }}
+                          >
+                            {entry.source_name}
+                          </span>
+                        )}
+                      </div>
+
+                      <ol className="m-0 p-0 list-none flex flex-col gap-1">
+                        {section.items.map((item, itemIndex) => (
+                          <li
+                            key={`${itemIndex}-${item.slice(0, 24)}`}
+                            className="flex items-start gap-1.5 text-[12.5px] leading-[1.55] min-w-0"
+                          >
+                            <span
+                              className="ef-mono shrink-0 mt-[2px] text-[10.5px] font-bold"
+                              style={{ color: mutedColor }}
+                            >
+                              {itemIndex + 1}.
+                            </span>
+                            <span className="min-w-0 break-words">{item}</span>
+                          </li>
+                        ))}
+                      </ol>
+                    </section>
+                  ))}
+                </article>
+              );
+            })}
+          </div>
+        )}
+      </div>
+    </div>,
+    document.body,
+  );
+}

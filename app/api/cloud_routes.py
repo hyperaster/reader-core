@@ -7,6 +7,8 @@ from .. import config, db
 from ..library import scanner
 from ..suwayomi import client as suwayomi_client
 
+_CLOUD_PROGRESS_STATUSES = ("unread", "reading", "completed")
+
 def _as_int(value: Any) -> int:
     try: return int(value or 0)
     except (TypeError, ValueError): return 0
@@ -45,14 +47,47 @@ def handle_cloud_and_download(
     from .router import ApiResponse, bin_resp, err_resp, json_resp
     uid = int(user["id"])
     if method == "GET" and path == "/api/cloud/progress":
-        sql, params = "SELECT * FROM cloud_progress WHERE user_id = ?", [uid]
+        where_sql, params = " FROM cloud_progress WHERE user_id = ?", [uid]
         for key in ("source_id", "remote_id"):
             value = (qs.get(key) or [""])[0].strip()
             if value:
-                sql += f" AND {key} = ?"
+                where_sql += f" AND {key} = ?"
                 params.append(value)
-        rows = db.get_conn().execute(sql + " ORDER BY updated_at DESC LIMIT 200", params).fetchall()
-        return json_resp({"items": [dict(row) for row in rows]})
+        status = (qs.get("status") or [""])[0].strip().lower()
+        if status:
+            if status not in _CLOUD_PROGRESS_STATUSES:
+                return err_resp("status 必须为 unread、reading 或 completed", 400)
+            where_sql += " AND status = ?"
+            params.append(status)
+        limit_raw = (qs.get("limit") or [""])[0].strip()
+        limit = _as_int(limit_raw) if limit_raw else 200
+        limit = max(1, min(500, limit or 200))
+        offset = max(0, _as_int((qs.get("offset") or [""])[0]))
+        conn = db.get_conn()
+        total_row = conn.execute("SELECT COUNT(1) AS c" + where_sql, params).fetchone()
+        total = int(total_row["c"]) if total_row else 0
+        rows = conn.execute(
+            "SELECT *" + where_sql + " ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?",
+            [*params, limit, offset],
+        ).fetchall()
+        items: list[dict[str, Any]] = []
+        for row in rows:
+            item = dict(row)
+            raw_cov = str(item.get("cover_url") or "")
+            if raw_cov.startswith("/api/") and not raw_cov.startswith("/api/suwayomi/image"):
+                item["cover_url"] = suwayomi_client.make_proxy_image_url(raw_cov)
+            items.append(item)
+        counts = {"reading": 0, "completed": 0}
+        count_rows = conn.execute(
+            "SELECT status, COUNT(1) AS c FROM cloud_progress "
+            "WHERE user_id = ? GROUP BY status",
+            (uid,),
+        ).fetchall()
+        for row in count_rows:
+            key = str(row["status"] or "")
+            if key in counts:
+                counts[key] = int(row["c"])
+        return json_resp({"ok": True, "items": items, "total": total, "counts": counts})
     if method == "PUT" and path == "/api/cloud/progress":
         try: data = _parse_json(body)
         except ValueError as exc: return err_resp(str(exc), 400)
@@ -60,26 +95,82 @@ def handle_cloud_and_download(
         remote_id = str(data.get("remote_id") or "").strip()
         if not source_id or not remote_id:
             return err_resp("source_id 和 remote_id 不能为空", 400)
+        status = str(data.get("status") or "").strip().lower()
+        if status not in _CLOUD_PROGRESS_STATUSES:
+            status = "reading"
         values = (
             uid, source_id, remote_id, str(data.get("title") or ""), str(data.get("cover_url") or ""),
             str(data.get("chapter_id") or ""), _as_int(data.get("chapter_index")),
             str(data.get("chapter_title") or ""), _as_int(data.get("page_index")),
-            _as_int(data.get("total_pages")), _as_int(data.get("updated_at")) or int(time.time()),
+            _as_int(data.get("total_pages")), status, _as_int(data.get("updated_at")) or int(time.time()),
         )
         with db.write_tx() as conn:
             conn.execute(
                 "INSERT INTO cloud_progress(user_id, source_id, remote_id, title, cover_url, chapter_id, "
-                "chapter_index, chapter_title, page_index, total_pages, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?) "
+                "chapter_index, chapter_title, page_index, total_pages, status, updated_at) "
+                "VALUES (?,?,?,?,?,?,?,?,?,?,?,?) "
                 "ON CONFLICT(user_id, source_id, remote_id) DO UPDATE SET title=excluded.title, "
                 "cover_url=excluded.cover_url, chapter_id=excluded.chapter_id, chapter_index=excluded.chapter_index, "
                 "chapter_title=excluded.chapter_title, page_index=excluded.page_index, "
-                "total_pages=excluded.total_pages, updated_at=excluded.updated_at", values,
+                "total_pages=excluded.total_pages, status=excluded.status, updated_at=excluded.updated_at", values,
             )
         row = db.get_conn().execute(
             "SELECT * FROM cloud_progress WHERE user_id = ? AND source_id = ? AND remote_id = ?",
             (uid, source_id, remote_id),
         ).fetchone()
         return json_resp({"ok": True, "item": dict(row) if row else {}})
+    if method == "PUT" and path == "/api/cloud/progress/status":
+        try: data = _parse_json(body)
+        except ValueError as exc: return err_resp(str(exc), 400)
+        source_id = str(data.get("source_id") or "").strip()
+        remote_id = str(data.get("remote_id") or "").strip()
+        status = str(data.get("status") or "").strip().lower()
+        if not source_id or not remote_id:
+            return err_resp("source_id 和 remote_id 不能为空", 400)
+        if status not in _CLOUD_PROGRESS_STATUSES:
+            return err_resp("status 必须为 unread、reading 或 completed", 400)
+        title = str(data.get("title") or "").strip()
+        cover_url = str(data.get("cover_url") or "").strip()
+        now = int(time.time())
+        with db.write_tx() as conn:
+            existing = conn.execute(
+                "SELECT * FROM cloud_progress WHERE user_id = ? AND source_id = ? AND remote_id = ?",
+                (uid, source_id, remote_id),
+            ).fetchone()
+            if status == "unread":
+                if existing:
+                    conn.execute(
+                        "UPDATE cloud_progress SET status = 'unread', updated_at = ? "
+                        "WHERE user_id = ? AND source_id = ? AND remote_id = ?",
+                        (now, uid, source_id, remote_id),
+                    )
+            elif existing:
+                updates = ["status = ?", "updated_at = ?"]
+                update_params: list[Any] = [status, now]
+                if title:
+                    updates.append("title = ?")
+                    update_params.append(title)
+                if cover_url:
+                    updates.append("cover_url = ?")
+                    update_params.append(cover_url)
+                update_params.extend([uid, source_id, remote_id])
+                conn.execute(
+                    f"UPDATE cloud_progress SET {', '.join(updates)} "
+                    "WHERE user_id = ? AND source_id = ? AND remote_id = ?",
+                    update_params,
+                )
+            else:
+                conn.execute(
+                    "INSERT INTO cloud_progress (user_id, source_id, remote_id, title, cover_url, "
+                    "chapter_index, page_index, total_pages, status, updated_at) "
+                    "VALUES (?, ?, ?, ?, ?, 0, 0, 0, ?, ?)",
+                    (uid, source_id, remote_id, title, cover_url, status, now),
+                )
+            row = conn.execute(
+                "SELECT * FROM cloud_progress WHERE user_id = ? AND source_id = ? AND remote_id = ?",
+                (uid, source_id, remote_id),
+            ).fetchone()
+        return json_resp({"ok": True, "item": dict(row) if row else None})
     if method == "GET" and path == "/api/sources/search-all":
         query = (qs.get("q") or [""])[0].strip()
         if not query: return json_resp({"query": "", "results": []})

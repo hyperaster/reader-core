@@ -8,7 +8,7 @@ import {
   type ReaderSession,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
-import { Button, Dropdown, Field, useDialog, useToast } from '../endfield';
+import { Button, Dropdown, Field, SearchBar, useDialog, useToast } from '../endfield';
 import { CollectModal } from './CollectModal';
 
 interface BookDetailPageProps {
@@ -763,7 +763,7 @@ export function BookDetailPage({
                             window.location.href = `/api/library/books/${book.id}/download`;
                           }}
                         >
-                          下载
+                          ↓ 下载
                         </Button>
                       )}
                       <Dropdown
@@ -834,8 +834,8 @@ export function BookDetailPage({
               </div>
             </div>
             <Field label="作品标签" optional value={editTags} onChange={e => setEditTags(e.target.value)} hint="多个标签使用逗号分隔。" />
-            <div className="flex flex-col gap-1.5">
-              <label className="text-[12.5px] font-bold text-[var(--text)] flex items-center gap-2 flex-wrap">
+            <div className="flex flex-col gap-1.5 min-w-0">
+              <label className="text-[11px] font-bold text-[var(--text-2)] flex items-center gap-2 flex-wrap">
                 <span>作品简介</span>
                 <span className="px-1.5 py-[2px] ef-mono text-[9.5px] leading-none font-bold bg-[var(--surface-3)] text-[var(--text-3)] border border-[var(--border-strong)]">可选</span>
               </label>
@@ -843,7 +843,7 @@ export function BookDetailPage({
                 value={editDesc}
                 onChange={e => setEditDesc(e.target.value)}
                 rows={4}
-                className="w-full px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
+                className="w-full min-w-0 px-3 py-2 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] leading-relaxed outline-none transition-colors resize-y focus:border-[var(--accent-ui)] focus:bg-[var(--surface)]"
               />
             </div>
             <div className="flex flex-col gap-1.5 pt-2 border-t border-[var(--border)]">
@@ -938,12 +938,11 @@ export function BookDetailPage({
 
             {showTocTools && (
               <div className="flex items-center gap-2 flex-wrap">
-                <input
-                  type="text"
+                <SearchBar
                   value={tocQuery}
-                  onChange={e => setTocQuery(e.target.value)}
+                  onChange={setTocQuery}
+                  onClear={() => setTocQuery('')}
                   placeholder="过滤章节标题或序号..."
-                  className="flex-1 min-w-[160px] h-[32px] px-2.5 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[12px] outline-none focus:border-[var(--accent-ui)]"
                 />
                 <Button
                   size="sm"

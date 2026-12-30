@@ -1,4 +1,4 @@
-/* READER HUB specific tactical utility styles (zero border-radius, strict Endfield v0.3.7 tokens) */
+/* READER HUB specific tactical utility styles (zero border-radius, strict Endfield v0.4.4 tokens) */
 
 .mg-poster-grid {
   display: grid;
@@ -164,6 +164,11 @@
   display: block;
   margin: 12px auto;
   break-inside: avoid;
+}
+
+.ef-ebook-article img,
+.ef-ebook-article svg {
+  cursor: zoom-in;
 }
 
 .ef-ebook-article a,

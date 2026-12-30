@@ -8,7 +8,10 @@ import {
   type ReaderSession,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
+import { detectTextLang, segmentWordAtPoint, type DictLang } from '../../utils/cjkSegmenter';
 import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
+import { EbookDictPopover, type EbookDictSelection } from './EbookDictPopover';
+import { EbookImageLightbox, type EbookLightboxImage } from './EbookImageLightbox';
 
 type PaperTheme = 'ivory' | 'warm' | 'gray' | 'dark';
 type EbookFont = 'syht' | 'syst' | 'lxgw' | 'zqfs' | 'hcqy';
@@ -19,6 +22,7 @@ interface EbookReaderModalProps {
   settings: Partial<AppSettings>;
   userId?: number;
   onSettingsUpdated?: (next: Partial<AppSettings>) => void;
+  onNavigateSettings?: () => void;
   onClose: () => void;
   onProgressSaved?: () => void;
 }
@@ -160,10 +164,131 @@ function summarizeParagraph(raw: string): string {
   return base.length > 14 ? `${base.slice(0, 14)}…` : `${base}…`;
 }
 
+const LOOKUP_SELECTION_MAX_LEN = 40;
+
+function extractLookupContext(contentEl: HTMLElement, range: Range): string {
+  const raw = contentEl.textContent || '';
+  if (!raw) return '';
+  try {
+    const prefix = document.createRange();
+    prefix.selectNodeContents(contentEl);
+    prefix.setEnd(range.startContainer, range.startOffset);
+    const start = Math.min(raw.length, prefix.toString().length);
+    const end = Math.min(raw.length, start + range.toString().length);
+    const context = raw.slice(Math.max(0, start - 60), Math.min(raw.length, end + 60));
+    return context.replace(/\s+/g, ' ').trim();
+  } catch {
+    return raw.slice(0, 160).replace(/\s+/g, ' ').trim();
+  }
+}
+
+function readSelectionDictSelection(
+  contentEl: HTMLElement,
+  langHint?: string,
+): EbookDictSelection | null {
+  const selection = window.getSelection();
+  if (!selection || selection.isCollapsed || selection.rangeCount === 0) return null;
+  const anchorNode = selection.anchorNode;
+  const focusNode = selection.focusNode;
+  if (!anchorNode || !contentEl.contains(anchorNode)) return null;
+  if (focusNode && !contentEl.contains(focusNode)) return null;
+  const rawWord = selection.toString().trim();
+  if (rawWord.length < 1 || rawWord.length > LOOKUP_SELECTION_MAX_LEN) return null;
+  const word = rawWord.replace(/\s+/g, ' ');
+  const range = selection.getRangeAt(0);
+  const rect = range.getBoundingClientRect();
+  if (!rect || (rect.width === 0 && rect.height === 0)) return null;
+  const context = extractLookupContext(contentEl, range);
+  const lang: DictLang = detectTextLang(word, langHint, context);
+  return { word, lang, rect, context };
+}
+
+function setVerticalScrollEdge(el: HTMLElement, edge: 'top' | 'bottom') {
+  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+  const push = maxScroll + 16;
+  if (edge === 'bottom') {
+    // vertical-rl advances toward the minimum scrollLeft bound; clamping lands at chapter end.
+    el.scrollLeft -= push;
+  } else {
+    // Increasing scrollLeft clamps at the leading (chapter start) bound.
+    el.scrollLeft += push;
+  }
+}
+
+function setVerticalScrollPct(el: HTMLElement, pct: number) {
+  const maxScroll = Math.max(0, el.scrollWidth - el.clientWidth);
+  if (maxScroll <= 0) {
+    el.scrollLeft = 0;
+    return;
+  }
+  el.scrollLeft += maxScroll + 16;
+  const leading = el.scrollLeft;
+  el.scrollLeft = leading - (Math.max(0, Math.min(100, pct)) / 100) * maxScroll;
+}
+
+function isLightboxElementVisible(el: Element): boolean {
+  const style = window.getComputedStyle(el);
+  if (style.display === 'none' || style.visibility === 'hidden' || style.opacity === '0') return false;
+  const rect = el.getBoundingClientRect();
+  return rect.width > 0 && rect.height > 0;
+}
+
+function resolveSvgImageSource(svg: SVGSVGElement): string {
+  const imageEl = svg.querySelector('image');
+  if (!imageEl) return '';
+  return (
+    imageEl.getAttribute('href') ||
+    imageEl.getAttributeNS('http://www.w3.org/1999/xlink', 'href') ||
+    imageEl.getAttribute('xlink:href') ||
+    ''
+  ).trim();
+}
+
+function collectEbookLightboxImages(
+  container: HTMLElement,
+  clickedEl: Element,
+): { images: EbookLightboxImage[]; startIdx: number } | null {
+  const candidates = Array.from(container.querySelectorAll<Element>('img, svg'));
+  const seen = new Set<Element>();
+  const images: EbookLightboxImage[] = [];
+  let startIdx = -1;
+
+  for (const el of candidates) {
+    if (seen.has(el)) continue;
+    seen.add(el);
+    if (!isLightboxElementVisible(el)) continue;
+
+    let src = '';
+    let alt: string | undefined;
+    if (el.tagName.toLowerCase() === 'img') {
+      const img = el as HTMLImageElement;
+      src = (img.currentSrc || img.getAttribute('src') || '').trim();
+      alt = (img.getAttribute('alt') || img.getAttribute('title') || undefined) || undefined;
+    } else {
+      const svg = el as SVGSVGElement;
+      if (!svg.querySelector('image')) continue;
+      src = resolveSvgImageSource(svg);
+      if (!src) continue;
+      const titleEl = svg.querySelector('title');
+      alt =
+        (svg.getAttribute('aria-label') || titleEl?.textContent || svg.getAttribute('data-alt') || undefined) ||
+        undefined;
+    }
+    if (!src) continue;
+
+    if (el === clickedEl || el.contains(clickedEl)) startIdx = images.length;
+    images.push(alt ? { src, alt } : { src });
+  }
+
+  if (startIdx < 0 || images.length === 0) return null;
+  return { images, startIdx };
+}
+
 export function EbookReaderModal({
   session,
   settings,
   userId = 0,
+  onNavigateSettings,
   onClose,
   onProgressSaved,
 }: EbookReaderModalProps) {
@@ -187,6 +312,12 @@ export function EbookReaderModal({
   const [chromeVisible, setChromeVisible] = useState(true);
   const [drawerTab, setDrawerTab] = useState<null | 'toc' | 'bookmarks' | 'search'>(null);
   const [styleOpen, setStyleOpen] = useState(false);
+  const [lightboxState, setLightboxState] = useState<{
+    images: EbookLightboxImage[];
+    startIdx: number;
+  } | null>(null);
+  const [dictSelection, setDictSelection] = useState<EbookDictSelection | null>(null);
+  const [edgeHint, setEdgeHint] = useState<{ dir: 'next' | 'prev'; text: string } | null>(null);
   const [topBarH, setTopBarH] = useState(54);
   const [bottomBarH, setBottomBarH] = useState(92);
 
@@ -201,6 +332,14 @@ export function EbookReaderModal({
   const [paraGap, setParaGap] = useState(0.8);
   const [marginPx, setMarginPx] = useState(52);
   const [justify, setJustify] = useState(true);
+  const [tapLookupEnabled, setTapLookupEnabled] = useState<boolean>(() => {
+    if (typeof window === 'undefined') return false;
+    try {
+      return window.localStorage.getItem('rdhub_ebook_tap_lookup_v1') === '1';
+    } catch {
+      return false;
+    }
+  });
 
   // Viewport & Pagination State
   const [winWidth, setWinWidth] = useState<number>(() => (typeof window !== 'undefined' ? window.innerWidth : 1280));
@@ -243,8 +382,17 @@ export function EbookReaderModal({
   const wheelAccumRef = useRef(0);
   const wheelIdleTimerRef = useRef<number | null>(null);
   const pendingJumpRef = useRef<PendingJump | null>(null);
-  const pendingVolLandingRef = useRef<'end' | null>(null);
-  const pendingLandingRef = useRef<'start' | 'end' | null>(null);
+  const pendingVolLandingRef = useRef<'top' | 'bottom' | null>(null);
+  const pendingLandingRef = useRef<'top' | 'bottom' | null>(null);
+  const edgeAccumRef = useRef(0);
+  const edgeDirRef = useRef<'next' | 'prev' | null>(null);
+  const edgeTimerRef = useRef<number | null>(null);
+  const edgeCooldownUntilRef = useRef(0);
+  const bottomSettleRef = useRef<{ key: string; timer: number } | null>(null);
+  const selectionTimerRef = useRef<number | null>(null);
+  const dictSelectionRef = useRef<EbookDictSelection | null>(null);
+  dictSelectionRef.current = dictSelection;
+  const dictTapSuppressRef = useRef(false);
   const scrollThrottleRafRef = useRef<number | null>(null);
   const scrollThrottleTimerRef = useRef<number | null>(null);
   const measureDebounceRef = useRef<number | null>(null);
@@ -341,15 +489,84 @@ export function EbookReaderModal({
     };
   }, [active, fontFamily]);
 
-  const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
-    setStyleOpen(false);
-    setDrawerTab(cur => (cur === tab ? null : tab));
+  useEffect(() => {
+    if (typeof window === 'undefined') return;
+    try {
+      window.localStorage.setItem('rdhub_ebook_tap_lookup_v1', tapLookupEnabled ? '1' : '0');
+    } catch {
+      // ignore quota / privacy-mode errors
+    }
+  }, [tapLookupEnabled]);
+
+  const dismissDictLookup = useCallback(() => {
+    setDictSelection(null);
+    dictSelectionRef.current = null;
+    if (typeof window !== 'undefined') {
+      const selection = window.getSelection();
+      if (selection && !selection.isCollapsed) selection.removeAllRanges();
+    }
   }, []);
 
+  const handleDictPopoverClose = useCallback(() => {
+    dismissDictLookup();
+  }, [dismissDictLookup]);
+
+  const clearBottomSettling = useCallback(() => {
+    const settle = bottomSettleRef.current;
+    if (!settle) return;
+    window.clearTimeout(settle.timer);
+    bottomSettleRef.current = null;
+  }, []);
+
+  const beginBottomSettling = useCallback((key: string) => {
+    const prev = bottomSettleRef.current;
+    if (prev) window.clearTimeout(prev.timer);
+    const timer = window.setTimeout(() => {
+      if (bottomSettleRef.current?.key === key) bottomSettleRef.current = null;
+    }, 1400);
+    bottomSettleRef.current = { key, timer };
+  }, []);
+
+  const clearEdgeFeedback = useCallback(() => {
+    edgeAccumRef.current = 0;
+    edgeDirRef.current = null;
+    if (edgeTimerRef.current !== null) {
+      window.clearTimeout(edgeTimerRef.current);
+      edgeTimerRef.current = null;
+    }
+    setEdgeHint(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (edgeTimerRef.current !== null) {
+        window.clearTimeout(edgeTimerRef.current);
+        edgeTimerRef.current = null;
+      }
+      if (bottomSettleRef.current) {
+        window.clearTimeout(bottomSettleRef.current.timer);
+        bottomSettleRef.current = null;
+      }
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+        selectionTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const toggleDrawer = useCallback((tab: 'toc' | 'bookmarks' | 'search') => {
+    dismissDictLookup();
+    clearEdgeFeedback();
+    setStyleOpen(false);
+    setDrawerTab(cur => (cur === tab ? null : tab));
+  }, [dismissDictLookup, clearEdgeFeedback]);
+
   const toggleStyle = useCallback(() => {
+    dismissDictLookup();
+    clearEdgeFeedback();
     setDrawerTab(null);
     setStyleOpen(v => !v);
-  }, []);
+  }, [dismissDictLookup, clearEdgeFeedback]);
 
   const activeVolIndex = useMemo(() => {
     if (!session?.volumes || !activeVolId) return -1;
@@ -410,6 +627,18 @@ export function EbookReaderModal({
     setTocSubTab('chapters');
     setStyleOpen(false);
     setChromeVisible(true);
+    setLightboxState(null);
+    setDictSelection(null);
+    dictSelectionRef.current = null;
+    dictTapSuppressRef.current = false;
+    setEdgeHint(null);
+    edgeAccumRef.current = 0;
+    edgeDirRef.current = null;
+    edgeCooldownUntilRef.current = 0;
+    if (bottomSettleRef.current) {
+      window.clearTimeout(bottomSettleRef.current.timer);
+      bottomSettleRef.current = null;
+    }
     setSearchHits([]);
     setSearchedQ('');
     setSearchQ('');
@@ -500,10 +729,11 @@ export function EbookReaderModal({
         const nextToc = res.toc || [];
         setToc(nextToc);
         setVolumeTitle(res.title || session.title);
-        if (pendingVolLandingRef.current === 'end' && nextToc.length > 0) {
+        const volLanding = pendingVolLandingRef.current;
+        if (volLanding && nextToc.length > 0) {
           pendingVolLandingRef.current = null;
-          pendingJumpRef.current = { scrollPct: 100 };
-          pendingLandingRef.current = 'end';
+          pendingJumpRef.current = null;
+          pendingLandingRef.current = volLanding;
           setChapterIdx(nextToc.length - 1);
         }
       })
@@ -837,10 +1067,16 @@ export function EbookReaderModal({
             return;
           }
         }
-        if (landing === 'end') {
+        if (landing === 'bottom') {
           const lastSub = Math.max(0, total - 1);
           setSubPage(lastSub);
           scrollPaginatedTo(lastSub, stride, false);
+          requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
+          return;
+        }
+        if (landing === 'top') {
+          setSubPage(0);
+          scrollPaginatedTo(0, stride, false);
           requestAnimationFrame(() => setCurrentVisiblePidx(detectCurrentAnchor().pidx));
           return;
         }
@@ -882,6 +1118,27 @@ export function EbookReaderModal({
       }
     };
   }, []);
+
+  const handleContentLoadCapture = useCallback(() => {
+    if (viewMode === 'paginated' && !verticalMode) {
+      scheduleMeasurePaginated();
+      return;
+    }
+    const settle = bottomSettleRef.current;
+    if (!settle || settle.key !== chapterKeyRef.current) return;
+    requestAnimationFrame(() => {
+      const activeSettle = bottomSettleRef.current;
+      if (!activeSettle || activeSettle.key !== chapterKeyRef.current) return;
+      const el = scrollerRef.current;
+      if (!el) return;
+      if (navStateRef.current.verticalMode) {
+        setVerticalScrollEdge(el, 'bottom');
+      } else {
+        el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+      }
+      setScrollPct(100);
+    });
+  }, [viewMode, verticalMode, scheduleMeasurePaginated]);
 
   const captureReadingAnchor = useCallback(() => {
     const a = detectCurrentAnchor();
@@ -925,6 +1182,21 @@ export function EbookReaderModal({
         const pending = pendingJumpRef.current;
         const landing = pendingLandingRef.current;
         pendingLandingRef.current = null;
+        const applyTop = () => {
+          if (verticalMode) {
+            setVerticalScrollEdge(el, 'top');
+          } else {
+            el.scrollTop = 0;
+            el.scrollLeft = 0;
+          }
+        };
+        const applyBottom = () => {
+          if (verticalMode) {
+            setVerticalScrollEdge(el, 'bottom');
+          } else {
+            el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
+          }
+        };
         if (pending) {
           pendingJumpRef.current = null;
           const targetEl = locateTargetElement(pending);
@@ -933,29 +1205,40 @@ export function EbookReaderModal({
             if (pending.flash) flashElement(targetEl);
           } else if (pending.scrollPct && pending.scrollPct > 0) {
             if (verticalMode) {
-              el.scrollLeft = -((pending.scrollPct / 100) * Math.max(0, el.scrollWidth - el.clientWidth));
+              setVerticalScrollPct(el, pending.scrollPct);
             } else {
               el.scrollTop = (pending.scrollPct / 100) * Math.max(0, el.scrollHeight - el.clientHeight);
             }
             setScrollPct(pending.scrollPct);
-          } else if (landing === 'end') {
-            if (verticalMode) {
-              el.scrollLeft = -Math.max(0, el.scrollWidth - el.clientWidth);
-            } else {
-              el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-            }
+          } else if (landing === 'bottom') {
+            applyBottom();
+            beginBottomSettling(chapterKey);
             setScrollPct(100);
+          } else if (landing === 'top') {
+            applyTop();
+            setScrollPct(0);
           }
-        } else if (landing === 'end') {
-          if (verticalMode) {
-            el.scrollLeft = -Math.max(0, el.scrollWidth - el.clientWidth);
-          } else {
-            el.scrollTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          }
+        } else if (landing === 'bottom') {
+          applyBottom();
+          beginBottomSettling(chapterKey);
           setScrollPct(100);
+          requestAnimationFrame(() => {
+            if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
+            const activeSettle = bottomSettleRef.current;
+            if (!activeSettle || activeSettle.key !== chapterKey) return;
+            applyBottom();
+            requestAnimationFrame(() => {
+              if (loadedChapterKeyRef.current !== chapterKeyRef.current) return;
+              const stillSettling = bottomSettleRef.current;
+              if (!stillSettling || stillSettling.key !== chapterKey) return;
+              applyBottom();
+            });
+          });
+        } else if (landing === 'top') {
+          applyTop();
+          setScrollPct(0);
         } else if (isChapterChanged) {
-          el.scrollTop = 0;
-          el.scrollLeft = 0;
+          applyTop();
         }
         const overflowY = el.scrollHeight - el.clientHeight;
         const overflowX = el.scrollWidth - el.clientWidth;
@@ -966,7 +1249,11 @@ export function EbookReaderModal({
           }
         } else if (overflowY <= 1) {
           landingPct = 100;
-        } else if (pending || landing === 'end') {
+        } else if (landing === 'bottom') {
+          landingPct = 100;
+        } else if (landing === 'top') {
+          landingPct = 0;
+        } else if (pending) {
           landingPct = verticalMode
             ? parseFloat(((Math.abs(el.scrollLeft) / Math.max(1, overflowX)) * 100).toFixed(6))
             : parseFloat(((el.scrollTop / Math.max(1, overflowY)) * 100).toFixed(6));
@@ -1004,6 +1291,7 @@ export function EbookReaderModal({
     scrollToTargetElement,
     flashElement,
     detectCurrentAnchor,
+    beginBottomSettling,
   ]);
 
   // Sync native scrollLeft whenever subPage changes in paginated mode
@@ -1118,7 +1406,10 @@ export function EbookReaderModal({
     persistProgress(scrollPct);
   }, [active, loading, loadedChapterKey, currentChapterKey, scrollPct, persistProgress, toc.length]);
 
-  const goPrev = useCallback(() => {
+  const goPrevTo = useCallback((landing: 'top' | 'bottom') => {
+    dismissDictLookup();
+    clearEdgeFeedback();
+    clearBottomSettling();
     const st = navStateRef.current;
     if (st.viewMode === 'paginated' && !st.verticalMode && st.subPage > 0) {
       const nextPage = st.subPage - 1;
@@ -1127,7 +1418,8 @@ export function EbookReaderModal({
       return;
     }
     if (st.chapterIdx > 0) {
-      pendingJumpRef.current = { scrollPct: 100 };
+      pendingJumpRef.current = null;
+      pendingLandingRef.current = landing;
       const nextChapter = st.chapterIdx - 1;
       st.chapterIdx = nextChapter;
       st.subPage = 0;
@@ -1140,7 +1432,8 @@ export function EbookReaderModal({
     if (st.hasVolumes && st.activeVolIndex > 0 && st.volumes) {
       const prevVol = st.volumes[st.activeVolIndex - 1];
       pendingJumpRef.current = null;
-      pendingVolLandingRef.current = 'end';
+      pendingLandingRef.current = null;
+      pendingVolLandingRef.current = landing;
       st.activeVolIndex -= 1;
       st.chapterIdx = 0;
       st.subPage = 0;
@@ -1152,9 +1445,16 @@ export function EbookReaderModal({
       setChapterIdx(0);
       toast(`已切换至上一卷：${prevVol.title}`);
     }
-  }, [toast]);
+  }, [toast, dismissDictLookup, clearEdgeFeedback, clearBottomSettling]);
+
+  const goPrev = useCallback(() => {
+    goPrevTo('top');
+  }, [goPrevTo]);
 
   const goNext = useCallback(() => {
+    dismissDictLookup();
+    clearEdgeFeedback();
+    clearBottomSettling();
     const st = navStateRef.current;
     if (st.viewMode === 'paginated' && !st.verticalMode && st.subPage + 1 < st.subTotalPages) {
       const nextPage = st.subPage + 1;
@@ -1164,7 +1464,7 @@ export function EbookReaderModal({
     }
     if (st.chapterIdx + 1 < st.tocLen) {
       pendingJumpRef.current = null;
-      pendingLandingRef.current = 'start';
+      pendingLandingRef.current = 'top';
       const nextChapter = st.chapterIdx + 1;
       st.chapterIdx = nextChapter;
       st.subPage = 0;
@@ -1177,7 +1477,8 @@ export function EbookReaderModal({
     if (st.hasNextVolume && st.volumes) {
       const nextVol = st.volumes[st.activeVolIndex + 1];
       pendingJumpRef.current = null;
-      pendingLandingRef.current = 'start';
+      pendingVolLandingRef.current = null;
+      pendingLandingRef.current = 'top';
       st.activeVolIndex += 1;
       st.chapterIdx = 0;
       st.subPage = 0;
@@ -1191,7 +1492,7 @@ export function EbookReaderModal({
       return;
     }
     toast('已读至本书末尾');
-  }, [toast]);
+  }, [toast, dismissDictLookup, clearEdgeFeedback, clearBottomSettling]);
 
   const toggleCurrentBookmarkRef = useRef<() => Promise<void>>(async () => {});
 
@@ -1216,11 +1517,18 @@ export function EbookReaderModal({
   useEffect(() => {
     if (!active) return;
     const onKey = (e: KeyboardEvent) => {
+      if (lightboxState) return;
       const activeEl = document.activeElement as HTMLElement | null;
       const isTextInput =
         activeEl && (activeEl.tagName === 'INPUT' || activeEl.tagName === 'TEXTAREA' || activeEl.isContentEditable);
       if (isTextInput) return;
 
+      if (e.key === 'Escape' && dictSelectionRef.current) {
+        e.preventDefault();
+        e.stopPropagation();
+        dismissDictLookup();
+        return;
+      }
       if (e.key === 'Escape') {
         e.stopPropagation();
         if (drawerTab) setDrawerTab(null);
@@ -1263,6 +1571,7 @@ export function EbookReaderModal({
     return () => window.removeEventListener('keydown', onKey, { capture: true });
   }, [
     active,
+    lightboxState,
     drawerTab,
     styleOpen,
     isRtlLayout,
@@ -1271,12 +1580,13 @@ export function EbookReaderModal({
     goPrev,
     stepFontSize,
     toggleFullscreen,
+    dismissDictLookup,
   ]);
 
   // Mouse wheel in paginated mode (Scheme 8A: adaptive mouse notch / trackpad accumulator)
   useEffect(() => {
     const el = paginatedStageRef.current;
-    if (!active || loading || viewMode !== 'paginated' || verticalMode || !el) return;
+    if (!active || loading || viewMode !== 'paginated' || verticalMode || lightboxState || !el) return;
 
     const resetAccum = () => {
       wheelAccumRef.current = 0;
@@ -1321,22 +1631,215 @@ export function EbookReaderModal({
       el.removeEventListener('wheel', onWheel);
       resetAccum();
     };
-  }, [active, loading, viewMode, verticalMode, goNext, goPrev]);
+  }, [active, loading, viewMode, verticalMode, lightboxState, goNext, goPrev]);
 
-  // Mouse vertical wheel -> horizontal scrolling in vertical-rl mode (#12)
+  // Scroll-mode wheel: boundary overscroll switches chapters (Scheme 2A)
   useEffect(() => {
     const el = scrollerRef.current;
-    if (!active || !verticalMode || !el) return;
+    if (
+      !active ||
+      loading ||
+      viewMode !== 'scroll' ||
+      verticalMode ||
+      lightboxState ||
+      drawerTab ||
+      styleOpen ||
+      !el
+    ) {
+      return;
+    }
+
+    const armResetTimer = () => {
+      if (edgeTimerRef.current !== null) window.clearTimeout(edgeTimerRef.current);
+      edgeTimerRef.current = window.setTimeout(() => {
+        edgeTimerRef.current = null;
+        edgeAccumRef.current = 0;
+        edgeDirRef.current = null;
+        setEdgeHint(null);
+      }, 750);
+    };
+
     const onWheel = (e: WheelEvent) => {
-      if (Math.abs(e.deltaY) < 1 && Math.abs(e.deltaX) < 1) return;
+      if (e.ctrlKey || e.metaKey) return;
+      if (dictSelectionRef.current) dismissDictLookup();
+      const atBottom = el.scrollTop + el.clientHeight >= el.scrollHeight - 2;
+      const atTop = el.scrollTop <= 2;
+      const isBottomEdge = atBottom && e.deltaY > 0;
+      const isTopEdge = atTop && e.deltaY < 0;
+      if (!isBottomEdge && !isTopEdge) {
+        if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
+        return;
+      }
+
+      const dir: 'next' | 'prev' = isBottomEdge ? 'next' : 'prev';
+      const st = navStateRef.current;
+      const canNavigate =
+        dir === 'next'
+          ? st.chapterIdx + 1 < st.tocLen || st.hasNextVolume
+          : st.chapterIdx > 0 || (st.hasVolumes && st.activeVolIndex > 0);
+      if (!canNavigate) {
+        if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
+        return;
+      }
+
+      if (Date.now() < edgeCooldownUntilRef.current) {
+        e.preventDefault();
+        return;
+      }
+
       e.preventDefault();
-      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
-      // In vertical-rl, reading advances from right to left, so wheel-down decrements scrollLeft
-      el.scrollLeft -= delta * 1.15;
+      if (edgeDirRef.current !== dir) {
+        edgeDirRef.current = dir;
+        edgeAccumRef.current = 0;
+      }
+      const raw =
+        e.deltaMode !== 0 || Math.abs(e.deltaY) >= 50
+          ? 65
+          : Math.abs(e.deltaY);
+      edgeAccumRef.current += raw;
+      const nextIsVolume = dir === 'next' && st.chapterIdx + 1 >= st.tocLen && st.hasNextVolume;
+      setEdgeHint({
+        dir,
+        text:
+          dir === 'next'
+            ? nextIsVolume
+              ? '继续向下滚动切换下一卷'
+              : '继续向下滚动切换下一章'
+            : '继续向上滚动切换上一章',
+      });
+      armResetTimer();
+
+      if (edgeAccumRef.current >= 120) {
+        clearEdgeFeedback();
+        edgeCooldownUntilRef.current = Date.now() + 450;
+        if (dir === 'next') {
+          pendingLandingRef.current = 'top';
+          goNext();
+        } else {
+          pendingLandingRef.current = 'bottom';
+          goPrevTo('bottom');
+        }
+      }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
-  }, [active, verticalMode, loading]);
+  }, [
+    active,
+    loading,
+    viewMode,
+    verticalMode,
+    lightboxState,
+    drawerTab,
+    styleOpen,
+    goNext,
+    goPrevTo,
+    dismissDictLookup,
+    clearEdgeFeedback,
+  ]);
+
+  // Mouse vertical wheel -> horizontal scrolling in vertical-rl mode (#12 + Decision 2 edge switch)
+  useEffect(() => {
+    const el = scrollerRef.current;
+    if (
+      !active ||
+      loading ||
+      !verticalMode ||
+      lightboxState ||
+      drawerTab ||
+      styleOpen ||
+      !el
+    ) {
+      return;
+    }
+
+    const armResetTimer = () => {
+      if (edgeTimerRef.current !== null) window.clearTimeout(edgeTimerRef.current);
+      edgeTimerRef.current = window.setTimeout(() => {
+        edgeTimerRef.current = null;
+        edgeAccumRef.current = 0;
+        edgeDirRef.current = null;
+        setEdgeHint(null);
+      }, 750);
+    };
+
+    const onWheel = (e: WheelEvent) => {
+      if (e.ctrlKey || e.metaKey) return;
+      if (Math.abs(e.deltaY) < 1 && Math.abs(e.deltaX) < 1) return;
+      if (dictSelectionRef.current) dismissDictLookup();
+      e.preventDefault();
+      const delta = Math.abs(e.deltaY) >= Math.abs(e.deltaX) ? e.deltaY : e.deltaX;
+      const before = el.scrollLeft;
+      // In vertical-rl, reading advances from right to left, so wheel-down decrements scrollLeft.
+      el.scrollLeft -= delta * 1.15;
+      const after = el.scrollLeft;
+      // Works for both negative and positive vertical-rl scrollLeft conventions.
+      const attempted = Math.abs(delta) * 1.15;
+      const moved = Math.abs(after - before);
+      const blockedAtEdge = moved < 2 && (attempted >= 2 || moved < attempted * 0.25);
+      if (!blockedAtEdge) {
+        if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
+        return;
+      }
+
+      const dir: 'next' | 'prev' = delta > 0 ? 'next' : 'prev';
+      const st = navStateRef.current;
+      const canNavigate =
+        dir === 'next'
+          ? st.chapterIdx + 1 < st.tocLen || st.hasNextVolume
+          : st.chapterIdx > 0 || (st.hasVolumes && st.activeVolIndex > 0);
+      if (!canNavigate) {
+        if (edgeAccumRef.current !== 0 || edgeDirRef.current !== null) clearEdgeFeedback();
+        return;
+      }
+      if (Date.now() < edgeCooldownUntilRef.current) return;
+
+      if (edgeDirRef.current !== dir) {
+        edgeDirRef.current = dir;
+        edgeAccumRef.current = 0;
+      }
+      const raw =
+        e.deltaMode !== 0 || Math.abs(delta) >= 50
+          ? 65
+          : Math.abs(delta);
+      edgeAccumRef.current += raw;
+      const nextIsVolume = dir === 'next' && st.chapterIdx + 1 >= st.tocLen && st.hasNextVolume;
+      setEdgeHint({
+        dir,
+        text:
+          dir === 'next'
+            ? nextIsVolume
+              ? '继续向下滚动切换下一卷'
+              : '继续向下滚动切换下一章'
+            : '继续向上滚动切换上一章',
+      });
+      armResetTimer();
+
+      if (edgeAccumRef.current >= 120) {
+        clearEdgeFeedback();
+        edgeCooldownUntilRef.current = Date.now() + 450;
+        if (dir === 'next') {
+          pendingLandingRef.current = 'top';
+          goNext();
+        } else {
+          pendingLandingRef.current = 'bottom';
+          goPrevTo('bottom');
+        }
+      }
+    };
+    el.addEventListener('wheel', onWheel, { passive: false });
+    return () => el.removeEventListener('wheel', onWheel);
+  }, [
+    active,
+    verticalMode,
+    loading,
+    lightboxState,
+    drawerTab,
+    styleOpen,
+    goNext,
+    goPrevTo,
+    dismissDictLookup,
+    clearEdgeFeedback,
+  ]);
 
   const applyScrollMeasurement = useCallback(() => {
     scrollThrottleRafRef.current = null;
@@ -1374,6 +1877,7 @@ export function EbookReaderModal({
 
   // rAF + 150ms trailing throttle for scroll anchor detection
   const onScroll = useCallback(() => {
+    if (dictSelectionRef.current) dismissDictLookup();
     if (scrollThrottleRafRef.current === null) {
       scrollThrottleRafRef.current = requestAnimationFrame(applyScrollMeasurement);
     }
@@ -1395,7 +1899,7 @@ export function EbookReaderModal({
         run();
       }
     }, 150);
-  }, [applyScrollMeasurement]);
+  }, [applyScrollMeasurement, dismissDictLookup]);
 
   // Check if current visible paragraph / subpage already has a bookmark (#7)
   const activeBookmark = useMemo(() => {
@@ -1459,6 +1963,8 @@ export function EbookReaderModal({
 
   const jumpToTarget = useCallback(
     (targetChIdx: number, jump: PendingJump, targetVolId?: number, highlightQuery?: string) => {
+      dismissDictLookup();
+      clearEdgeFeedback();
       const needVolSwitch = Boolean(targetVolId && targetVolId !== activeVolId);
       const sameChapter = !needVolSwitch && targetChIdx === chapterIdx;
       const targetChapterKey = `${session?.bookId || 0}:${targetVolId || activeVolId || 0}:${targetChIdx}`;
@@ -1492,7 +1998,7 @@ export function EbookReaderModal({
           } else if (typeof jump.scrollPct === 'number' && scrollerRef.current) {
             const sc = scrollerRef.current;
             if (verticalMode) {
-              sc.scrollLeft = -((jump.scrollPct / 100) * Math.max(0, sc.scrollWidth - sc.clientWidth));
+              setVerticalScrollPct(sc, jump.scrollPct);
             } else {
               sc.scrollTop = (jump.scrollPct / 100) * Math.max(0, sc.scrollHeight - sc.clientHeight);
             }
@@ -1517,6 +2023,8 @@ export function EbookReaderModal({
       flashElement,
       applySearchHighlight,
       session?.bookId,
+      dismissDictLookup,
+      clearEdgeFeedback,
     ],
   );
 
@@ -1566,14 +2074,46 @@ export function EbookReaderModal({
     );
   }, [bookmarks, bookmarkFilterQ]);
 
-  // Intercept internal EPUB <a data-epub-chapter> clicks (#15)
+  // EPUB illustration click-to-zoom (#1) + internal chapter links (#15)
   const handleArticleClick = (e: React.MouseEvent<HTMLDivElement>) => {
-    const anchor = (e.target as HTMLElement | null)?.closest('a');
+    if (lightboxState) return;
+    const targetEl = e.target instanceof Element ? e.target : null;
+    const clickedImg = targetEl?.closest('img') ?? null;
+    const clickedSvgCandidate = targetEl?.closest('svg') ?? null;
+    const clickedSvg =
+      clickedSvgCandidate && clickedSvgCandidate.querySelector('image') ? clickedSvgCandidate : null;
+    const clickedMedia = clickedImg || clickedSvg;
+    if (clickedMedia) {
+      const pd = pointerDownRef.current;
+      if (pd.active) {
+        const movedDist = Math.hypot(e.clientX - pd.x, e.clientY - pd.y);
+        if (movedDist > 5) return;
+      }
+      const activeSel = window.getSelection()?.toString().trim() || '';
+      if (activeSel.length > 0) return;
+      const contentEl =
+        viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
+      if (contentEl) {
+        const collection = collectEbookLightboxImages(contentEl, clickedMedia);
+        if (collection) {
+          e.preventDefault();
+          e.stopPropagation();
+          if (pd.active) pd.active = false;
+          dictTapSuppressRef.current = false;
+          dismissDictLookup();
+          setLightboxState(collection);
+          return;
+        }
+      }
+    }
+
+    const anchor = targetEl?.closest('a');
     if (!anchor) return;
     const chAttr = anchor.getAttribute('data-epub-chapter');
     if (chAttr !== null) {
       e.preventDefault();
       e.stopPropagation();
+      dictTapSuppressRef.current = false;
       const targetIdx = Number(chAttr);
       const frag = anchor.getAttribute('data-epub-anchor') || undefined;
       if (Number.isFinite(targetIdx) && targetIdx >= 0) {
@@ -1581,6 +2121,80 @@ export function EbookReaderModal({
       }
     }
   };
+
+  // Dictionary lookup: desktop double-click on a word (#9)
+  const handleContentDoubleClick = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (lightboxState) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest('a, button, img, svg')) return;
+    const contentEl = e.currentTarget;
+    const hit = segmentWordAtPoint(e.clientX, e.clientY, contentEl, session?.lang);
+    if (!hit) return;
+    e.preventDefault();
+    e.stopPropagation();
+    dictTapSuppressRef.current = false;
+    setDictSelection({ word: hit.word, lang: hit.lang, rect: hit.rect, context: hit.context });
+  };
+
+  // Dictionary lookup: desktop drag-selection (#9)
+  const handleContentMouseUp = (e: React.MouseEvent<HTMLDivElement>) => {
+    if (lightboxState || e.button !== 0) return;
+    const target = e.target;
+    if (target instanceof Element && target.closest('a, button, img, svg')) return;
+    const next = readSelectionDictSelection(e.currentTarget, session?.lang);
+    if (!next) return;
+    dictTapSuppressRef.current = false;
+    setDictSelection(next);
+  };
+
+  // Remember when a stage pointerdown is dismissing the dictionary popover so its
+  // following click does not also toggle chrome or turn a page.
+  useEffect(() => {
+    if (!active) return;
+    const onPointerDownCapture = (e: PointerEvent) => {
+      const target = e.target instanceof Node ? e.target : null;
+      const stage = paginatedStageRef.current || scrollerRef.current;
+      dictTapSuppressRef.current = Boolean(
+        dictSelectionRef.current && target && stage && stage.contains(target),
+      );
+    };
+    const onClickBubble = () => {
+      dictTapSuppressRef.current = false;
+    };
+    window.addEventListener('pointerdown', onPointerDownCapture, true);
+    window.addEventListener('click', onClickBubble);
+    return () => {
+      window.removeEventListener('pointerdown', onPointerDownCapture, true);
+      window.removeEventListener('click', onClickBubble);
+    };
+  }, [active]);
+
+  // Dictionary lookup: mobile long-press / drag selection via selectionchange debounce (#9)
+  useEffect(() => {
+    if (!active || lightboxState) return;
+    const onSelectionChange = () => {
+      if (selectionTimerRef.current !== null) window.clearTimeout(selectionTimerRef.current);
+      selectionTimerRef.current = window.setTimeout(() => {
+        selectionTimerRef.current = null;
+        if (lightboxState) return;
+        const contentEl =
+          viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
+        if (!contentEl) return;
+        const next = readSelectionDictSelection(contentEl, session?.lang);
+        if (!next) return;
+        dictTapSuppressRef.current = false;
+        setDictSelection(next);
+      }, 280);
+    };
+    document.addEventListener('selectionchange', onSelectionChange);
+    return () => {
+      document.removeEventListener('selectionchange', onSelectionChange);
+      if (selectionTimerRef.current !== null) {
+        window.clearTimeout(selectionTimerRef.current);
+        selectionTimerRef.current = null;
+      }
+    };
+  }, [active, lightboxState, viewMode, verticalMode, session?.lang]);
 
   // PC text selection guard + tap-zone handler (Decision 2A)
   const handleStagePointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
@@ -1595,9 +2209,19 @@ export function EbookReaderModal({
   };
 
   const handleStageTap = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (suppressTapRef.current) return;
-    const target = e.target as HTMLElement | null;
-    if (target?.closest('a, button, input, textarea, select')) return;
+    if (suppressTapRef.current || lightboxState) return;
+    if (dictTapSuppressRef.current) {
+      dictTapSuppressRef.current = false;
+      const selectionAfterTap = window.getSelection()?.toString().trim() || '';
+      if (!selectionAfterTap && dictSelectionRef.current) dismissDictLookup();
+      return;
+    }
+    if (dictSelectionRef.current) {
+      dismissDictLookup();
+      return;
+    }
+    const target = e.target instanceof Element ? e.target : null;
+    if (target?.closest('a, button, input, textarea, select, img, svg')) return;
 
     // Decision 2A: drag movement > 5px or non-empty text selection never toggles chrome.
     // Only validate pointer distance when a matching pointerdown was recorded (fixes pure-touch taps).
@@ -1610,6 +2234,19 @@ export function EbookReaderModal({
     }
     const activeSel = window.getSelection()?.toString().trim() || '';
     if (activeSel.length > 0 || (hadPointerDown && pd.hadSelection)) return;
+
+    if (tapLookupEnabled) {
+      const contentEl =
+        viewMode === 'paginated' && !verticalMode ? pageContentRef.current : scrollContentRef.current;
+      if (contentEl && target && contentEl.contains(target)) {
+        const hit = segmentWordAtPoint(e.clientX, e.clientY, contentEl, session?.lang);
+        if (hit) {
+          dictTapSuppressRef.current = false;
+          setDictSelection({ word: hit.word, lang: hit.lang, rect: hit.rect, context: hit.context });
+          return;
+        }
+      }
+    }
 
     const clientX = e.clientX;
     const w = window.innerWidth;
@@ -1706,6 +2343,8 @@ export function EbookReaderModal({
   };
 
   const applyProgIndex = (idx: number) => {
+    dismissDictLookup();
+    clearEdgeFeedback();
     if (viewMode === 'paginated' && !verticalMode && subTotalPages > 1) {
       setSubPage(Math.max(0, Math.min(subTotalPages - 1, idx)));
     } else if (toc.length > 0) {
@@ -1945,8 +2584,11 @@ export function EbookReaderModal({
           >
             <div
               ref={pageContentRef}
+              className="ef-ebook-article"
               onClick={handleArticleClick}
-              onLoadCapture={scheduleMeasurePaginated}
+              onDoubleClick={handleContentDoubleClick}
+              onMouseUp={handleContentMouseUp}
+              onLoadCapture={handleContentLoadCapture}
               style={{
                 height: `${vpSize.h}px`,
                 columnWidth: `${colWidth}px`,
@@ -1993,7 +2635,10 @@ export function EbookReaderModal({
           <div
             ref={scrollContentRef}
             onClick={handleArticleClick}
-            className="mx-auto"
+            onDoubleClick={handleContentDoubleClick}
+            onMouseUp={handleContentMouseUp}
+            onLoadCapture={handleContentLoadCapture}
+            className="mx-auto ef-ebook-article"
             style={{
               maxWidth: verticalMode ? 'none' : effectiveMaxWidth,
               height: verticalMode ? '100%' : 'auto',
@@ -2102,6 +2747,26 @@ export function EbookReaderModal({
               </Button>
             </div>
           </div>
+        </div>
+      )}
+
+      {/* Non-invasive boundary overscroll hint pill (Scheme 2A / Decision 2) */}
+      {edgeHint && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="ef-anim-fade pointer-events-none fixed left-1/2 -translate-x-1/2 z-[24] ef-mono text-[11px] font-bold px-3 py-1.5 border shadow-xl whitespace-nowrap"
+          style={{
+            ...(edgeHint.dir === 'next'
+              ? { bottom: `${Math.max(10, bottomBarH + 10)}px` }
+              : { top: `${Math.max(10, topBarH + 10)}px` }),
+            background: `${pal.barBg}f5`,
+            color: pal.fg,
+            borderColor: pal.border,
+            boxShadow: '0 6px 22px rgba(0,0,0,0.35)',
+          }}
+        >
+          {edgeHint.text}
         </div>
       )}
 
@@ -2382,6 +3047,11 @@ export function EbookReaderModal({
               }}
             />
           </div>
+
+          <div className="flex items-center justify-between gap-2">
+            <span className="text-[12px] font-bold">点按查词</span>
+            <Switch checked={tapLookupEnabled} onCheckedChange={setTapLookupEnabled} />
+          </div>
         </div>
       )}
 
@@ -2442,9 +3112,13 @@ export function EbookReaderModal({
                       key={v.id}
                       type="button"
                       onClick={() => {
+                        dismissDictLookup();
+                        clearEdgeFeedback();
                         setActiveVolId(v.id);
                         setChapterIdx(0);
                         pendingJumpRef.current = null;
+                        pendingLandingRef.current = null;
+                        pendingVolLandingRef.current = null;
                         setTocSubTab('chapters');
                       }}
                       className={`ef-pressable shrink-0 min-h-[36px] w-full text-left px-3 py-2 text-[12.5px] font-bold border cursor-pointer truncate ${
@@ -2464,7 +3138,10 @@ export function EbookReaderModal({
                       ref={item.index === chapterIdx ? tocActiveItemRef : undefined}
                       type="button"
                       onClick={() => {
+                        dismissDictLookup();
+                        clearEdgeFeedback();
                         pendingJumpRef.current = null;
+                        pendingLandingRef.current = null;
                         setChapterIdx(item.index);
                         setDrawerTab(null);
                       }}
@@ -2589,6 +3266,21 @@ export function EbookReaderModal({
             </div>
           )}
         </div>
+      )}
+
+      <EbookDictPopover
+        selection={dictSelection}
+        theme={pal}
+        onClose={handleDictPopoverClose}
+        onNavigateSettings={onNavigateSettings}
+      />
+
+      {lightboxState && (
+        <EbookImageLightbox
+          images={lightboxState.images}
+          startIdx={lightboxState.startIdx}
+          onClose={() => setLightboxState(null)}
+        />
       )}
     </div>,
     document.body,

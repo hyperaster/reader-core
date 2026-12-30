@@ -235,14 +235,12 @@ def _handle_browsing_routes(
     method: str,
     path: str,
     qs: dict[str, list[str]],
+    body: bytes,
     uid: int,
     json_resp,
     err_resp,
 ):
-    if method != "GET":
-        return None
-
-    if path == "/api/sources":
+    if method == "GET" and path == "/api/sources":
         settings = db.get_settings()
         if not settings.get("cloud_enabled"):
             return json_resp(
@@ -278,6 +276,61 @@ def _handle_browsing_routes(
                 "items": items,
             }
         )
+
+    m = re.fullmatch(r"/api/sources/([^/]+)/filters", path)
+    if method == "GET" and m:
+        sid = unquote(m.group(1))
+        if not db.get_settings().get("cloud_enabled"):
+            return err_resp("云端书库功能未开启", 503)
+        try:
+            return json_resp(
+                {"ok": True, "filters": suwayomi_client.get_source_filters(sid)}
+            )
+        except suwayomi_client.SuwayomiError as exc:
+            return err_resp(str(exc), exc.status_code)
+        except ValueError as exc:
+            return err_resp(str(exc), 400)
+        except Exception as exc:
+            return err_resp(str(exc), 502)
+
+    m = re.fullmatch(r"/api/sources/([^/]+)/search", path)
+    if method == "POST" and m:
+        sid = unquote(m.group(1))
+        if not db.get_settings().get("cloud_enabled"):
+            return err_resp("云端书库功能未开启", 503)
+        try:
+            data = _parse_json(body)
+            raw_page = data.get("page", 1)
+            if isinstance(raw_page, bool):
+                return err_resp("page 必须为 >= 1 的整数", 400)
+            if isinstance(raw_page, float) and not raw_page.is_integer():
+                return err_resp("page 必须为 >= 1 的整数", 400)
+            page = _int(raw_page, -1)
+            if page < 1:
+                return err_resp("page 必须为 >= 1 的整数", 400)
+            raw_query = data.get("query", "")
+            if not isinstance(raw_query, str):
+                return err_resp("query 必须是字符串", 400)
+            raw_filters = data.get("filters")
+            if raw_filters is None:
+                filters = None
+            elif isinstance(raw_filters, list):
+                filters = raw_filters
+            else:
+                return err_resp("filters 必须是列表", 400)
+            res = suwayomi_client.fetch_source_manga(
+                sid, "SEARCH", page=page, query=raw_query, filters=filters
+            )
+            return json_resp({"ok": True, **res})
+        except suwayomi_client.SuwayomiError as exc:
+            return err_resp(str(exc), exc.status_code)
+        except ValueError as exc:
+            return err_resp(str(exc), 400)
+        except Exception as exc:
+            return err_resp(str(exc), 502)
+
+    if method != "GET":
+        return None
 
     m = re.fullmatch(
         r"/api/sources/([^/]+)/(popular|latest|search|detail|chapters|pages)", path
@@ -352,6 +405,8 @@ def handle_suwayomi_routes(
         )
 
     if path == "/api/sources" or path.startswith("/api/sources/"):
-        return _handle_browsing_routes(method, path, qs, uid, json_resp, err_resp)
+        return _handle_browsing_routes(
+            method, path, qs, body, uid, json_resp, err_resp
+        )
 
     return None

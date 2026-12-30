@@ -116,6 +116,24 @@ def list_sources() -> list[dict[str, Any]]:
 
 _PREF_FIELDS = "__typename ... on CheckBoxPreference { key title summary currentValue default } ... on SwitchPreference { key title summary currentValue default } ... on ListPreference { key title summary currentValue default entries entryValues } ... on MultiSelectListPreference { key title summary currentValue default entries entryValues } ... on EditTextPreference { key title summary currentValue default }"
 
+_FILTER_LEAF_FIELDS = (
+    "__typename "
+    "... on HeaderFilter { name } "
+    "... on SeparatorFilter { name } "
+    "... on CheckBoxFilter { name checkDefault: default } "
+    "... on TriStateFilter { name triDefault: default } "
+    "... on TextFilter { name textDefault: default } "
+    "... on SelectFilter { name selectDefault: default values } "
+    "... on SortFilter { name sortDefault: default { ascending index } values }"
+)
+_FILTER_FIELDS = (
+    f"{_FILTER_LEAF_FIELDS} "
+    f"... on GroupFilter {{ name filters {{ {_FILTER_LEAF_FIELDS} }} }}"
+)
+_FILTERS_QUERY = (
+    f"query($id: LongString!) {{ source(id: $id) {{ filters {{ {_FILTER_FIELDS} }} }} }}"
+)
+
 def _norm_pref(p: dict[str, Any], pos: int) -> dict[str, Any]:
     value = p.get("currentValue") if p.get("currentValue") is not None else p.get("value")
     if value is None: value = p.get("text")
@@ -136,10 +154,131 @@ def update_source_preference(source_id: str, position: int, change: dict[str, An
     p = _dict(graphql(q, {"input": {"source": str(source_id), "change": payload}}).get("updateSourcePreference"))
     return _norm_prefs(p.get("preferences") or _dict(p.get("source")).get("preferences"))
 
-def fetch_source_manga(source_id: str, mode: str, page: int = 1, query: str = "", timeout: float = 30.0) -> dict[str, Any]:
+def _filter_int(value: Any) -> int | None:
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        return int(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+def _norm_filter_default(raw: dict[str, Any], typename: str) -> Any:
+    if typename == "CheckBoxFilter":
+        value = raw.get("checkDefault", raw.get("default"))
+        return value if isinstance(value, bool) or value is None else bool(value)
+    if typename == "TriStateFilter":
+        value = raw.get("triDefault", raw.get("default"))
+        if isinstance(value, str):
+            candidate = value.upper()
+            if candidate in ("IGNORE", "INCLUDE", "EXCLUDE"):
+                return candidate
+        return None
+    if typename == "TextFilter":
+        value = raw.get("textDefault", raw.get("default"))
+        return None if value is None else str(value)
+    if typename == "SelectFilter":
+        return _filter_int(raw.get("selectDefault", raw.get("default")))
+    if typename == "SortFilter":
+        value = raw.get("sortDefault", raw.get("default"))
+        if not isinstance(value, dict):
+            return None
+        index = _filter_int(value.get("index"))
+        return {"ascending": bool(value.get("ascending")), "index": 0 if index is None else index}
+    return None
+
+def _norm_filter(raw: Any, position: int) -> dict[str, Any] | None:
+    if not isinstance(raw, dict):
+        return None
+    typename = str(raw.get("__typename") or raw.get("type") or "")
+    raw_values = raw.get("values")
+    return {
+        "position": position,
+        "type": typename,
+        "name": str(raw.get("name") or ""),
+        "default": _norm_filter_default(raw, typename),
+        "values": list(raw_values) if isinstance(raw_values, (list, tuple)) else [],
+        "filters": _norm_filters(raw.get("filters")) if typename == "GroupFilter" else [],
+    }
+
+def _norm_filters(raw: Any) -> list[dict[str, Any]]:
+    if not isinstance(raw, list):
+        return []
+    out: list[dict[str, Any]] = []
+    for position, item in enumerate(raw):
+        normalized = _norm_filter(item, position)
+        if normalized is not None:
+            out.append(normalized)
+    return out
+
+def get_source_filters(source_id: str) -> list[dict[str, Any]]:
+    source = _dict(graphql(_FILTERS_QUERY, {"id": str(source_id)}).get("source"))
+    return _norm_filters(source.get("filters"))
+
+def _sanitize_filter_change(item: Any, depth: int = 0) -> dict[str, Any] | None:
+    if depth > 2 or not isinstance(item, dict):
+        return None
+    position = item.get("position")
+    if isinstance(position, bool) or not isinstance(position, int) or position < 0:
+        return None
+    out: dict[str, Any] = {"position": position}
+
+    if "checkBoxState" in item:
+        value = item["checkBoxState"]
+        if not isinstance(value, bool):
+            return None
+        out["checkBoxState"] = value
+
+    if "triState" in item:
+        value = item["triState"]
+        if not isinstance(value, str) or value not in ("IGNORE", "INCLUDE", "EXCLUDE"):
+            return None
+        out["triState"] = value
+
+    if "textState" in item:
+        value = item["textState"]
+        if not isinstance(value, str):
+            return None
+        out["textState"] = value
+
+    if "selectState" in item:
+        value = item["selectState"]
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        out["selectState"] = value
+
+    if "sortState" in item:
+        value = item["sortState"]
+        if not isinstance(value, dict):
+            return None
+        index = value.get("index")
+        ascending = value.get("ascending")
+        if isinstance(index, bool) or not isinstance(index, int):
+            return None
+        if not isinstance(ascending, bool):
+            return None
+        out["sortState"] = {"index": index, "ascending": ascending}
+
+    if "groupChange" in item:
+        child = _sanitize_filter_change(item["groupChange"], depth + 1)
+        if child is None:
+            return None
+        out["groupChange"] = child
+
+    return out
+
+def fetch_source_manga(source_id: str, mode: str, page: int = 1, query: str = "", filters: list[dict[str, Any]] | None = None, timeout: float = 30.0) -> dict[str, Any]:
     if mode not in ("POPULAR", "LATEST", "SEARCH"): raise ValueError("mode 必须是 POPULAR、LATEST 或 SEARCH")
     q = "mutation($input: FetchSourceMangaInput!) { fetchSourceManga(input: $input) { hasNextPage mangas { id sourceId title author thumbnailUrl status genre } } }"
-    p = _dict(graphql(q, {"input": {"source": str(source_id), "type": mode, "page": int(page), "query": str(query or "")}}, timeout=timeout).get("fetchSourceManga"))
+    payload: dict[str, Any] = {"source": str(source_id), "type": mode, "page": int(page), "query": str(query or "")}
+    if filters:
+        sanitized_filters = []
+        for item in filters:
+            change = _sanitize_filter_change(item)
+            if change is not None:
+                sanitized_filters.append(change)
+        if sanitized_filters:
+            payload["filters"] = sanitized_filters
+    p = _dict(graphql(q, {"input": payload}, timeout=timeout).get("fetchSourceManga"))
     items = []
     for m in (p.get("mangas") or []) if isinstance(p.get("mangas"), list) else []:
         if not isinstance(m, dict): continue

@@ -1,5 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { api, setOnAuthRequired, type AppSettings, type ReaderSession, type User } from './api/client';
+import {
+  api,
+  setOnAuthRequired,
+  type AppSettings,
+  type CloudDetailTarget,
+  type ReaderSession,
+  type ShelfScope,
+  type User,
+} from './api/client';
 import {
   AccountMenu,
   AppShell,
@@ -9,6 +17,7 @@ import {
 } from './components/endfield';
 import { AuthGate } from './components/manga/AuthGate';
 import { BookDetailPage } from './components/manga/BookDetailPage';
+import { CloudBookDetailPage } from './components/manga/CloudBookDetailPage';
 import { EbookReaderModal } from './components/manga/EbookReaderModal';
 import { ErrorBoundary } from './components/manga/ErrorBoundary';
 import { MangaReaderModal } from './components/manga/MangaReaderModal';
@@ -27,24 +36,102 @@ const ALL_NAV_ITEMS: NavItem[] = [
 ];
 
 const VALID_TABS = new Set(ALL_NAV_ITEMS.map(n => n.id));
-const BOOK_HASH_RE = /^#?\/?book\/(\d+)(?:\/)?$/;
 
-function parseHashTab(hash: string): string | null {
-  const h = hash.replace(/^#\/?/, '').split('/')[0];
-  return VALID_TABS.has(h) ? h : null;
+type SourceViewTab = 'sources' | 'extensions';
+
+interface SourceViewState {
+  viewTab: SourceViewTab;
+  sourceId: string | null;
 }
 
-function parseHashBookId(hash: string): number | null {
-  const m = hash.match(BOOK_HASH_RE);
-  return m ? Number(m[1]) : null;
+interface ParsedHashRoute {
+  activeTab: string;
+  selectedBookId: number | null;
+  sourceViewState: SourceViewState;
+  shelfScope: ShelfScope;
+  cloudBook: CloudDetailTarget | null;
 }
 
-function parseInitialTab(): string {
-  return parseHashTab(window.location.hash) || 'library';
+const SOURCE_VIEW_HOME: SourceViewState = { viewTab: 'sources', sourceId: null };
+const DEFAULT_ROUTE: ParsedHashRoute = {
+  activeTab: 'library',
+  selectedBookId: null,
+  sourceViewState: SOURCE_VIEW_HOME,
+  shelfScope: 'local',
+  cloudBook: null,
+};
+
+function decodeHashSegment(segment: string): string {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
 }
 
-function parseInitialBookId(): number | null {
-  return parseHashBookId(window.location.hash);
+function parseHashRoute(hash: string): ParsedHashRoute | null {
+  const path = hash.replace(/^#\/?/, '').replace(/\/+$/, '');
+  if (!path) return null;
+  const segments = path.split('/');
+  const makeRoute = (overrides: Partial<ParsedHashRoute>): ParsedHashRoute => ({
+    ...DEFAULT_ROUTE,
+    ...overrides,
+  });
+
+  if (segments.length === 1) {
+    const tab = segments[0];
+    if (!VALID_TABS.has(tab)) return null;
+    return makeRoute({
+      activeTab: tab,
+      shelfScope: tab === 'shelf' ? 'local' : DEFAULT_ROUTE.shelfScope,
+    });
+  }
+
+  if (segments.length === 2 && segments[0] === 'book' && /^\d+$/.test(segments[1])) {
+    return makeRoute({
+      activeTab: 'library',
+      selectedBookId: Number(segments[1]),
+    });
+  }
+
+  if (segments.length === 2 && segments[0] === 'shelf' && segments[1] === 'cloud') {
+    return makeRoute({ activeTab: 'shelf', shelfScope: 'cloud' });
+  }
+
+  if (segments[0] !== 'sources') return null;
+
+  if (segments.length === 2 && segments[1] === 'extensions') {
+    return makeRoute({
+      activeTab: 'sources',
+      sourceViewState: { viewTab: 'extensions', sourceId: null },
+    });
+  }
+
+  if (segments.length === 3 && segments[1] === 's') {
+    const sourceId = decodeHashSegment(segments[2]);
+    if (!sourceId) return null;
+    return makeRoute({
+      activeTab: 'sources',
+      sourceViewState: { viewTab: 'sources', sourceId },
+    });
+  }
+
+  if (
+    segments.length === 5 &&
+    segments[1] === 's' &&
+    segments[3] === 'book'
+  ) {
+    const sourceId = decodeHashSegment(segments[2]);
+    const remoteId = decodeHashSegment(segments[4]);
+    if (!sourceId || !remoteId) return null;
+    return makeRoute({
+      activeTab: 'sources',
+      sourceViewState: { viewTab: 'sources', sourceId },
+      cloudBook: { sourceId, remoteId },
+    });
+  }
+
+  return null;
 }
 
 function ReaderHubApp() {
@@ -52,7 +139,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.2.8');
+  const [version, setVersion] = useState('0.2.9');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -74,10 +161,22 @@ function ReaderHubApp() {
     stream_mode: 'NONE',
     cloud_enabled: false,
   });
+  const [settingsLoaded, setSettingsLoaded] = useState(false);
 
-  const [activeTab, setActiveTab] = useState<string>(parseInitialTab);
-  const [selectedBookId, setSelectedBookId] = useState<number | null>(parseInitialBookId);
+  const [initialRoute] = useState<ParsedHashRoute>(
+    () => parseHashRoute(window.location.hash) || DEFAULT_ROUTE,
+  );
+  const [activeTab, setActiveTab] = useState<string>(initialRoute.activeTab);
+  const [selectedBookId, setSelectedBookId] = useState<number | null>(initialRoute.selectedBookId);
   const [selectedBookTitle, setSelectedBookTitle] = useState<string>('');
+  const [sourceViewState, setSourceViewState] = useState<SourceViewState>(
+    initialRoute.sourceViewState,
+  );
+  const [shelfScope, setShelfScope] = useState<ShelfScope>(initialRoute.shelfScope);
+  const [selectedCloudBook, setSelectedCloudBook] = useState<CloudDetailTarget | null>(
+    initialRoute.cloudBook,
+  );
+  const [selectedCloudTitle, setSelectedCloudTitle] = useState<string>('');
   const [readerSession, setReaderSession] = useState<ReaderSession | null>(null);
   const [refreshTick, setRefreshTick] = useState(0);
   const readerDirtyRef = useRef(false);
@@ -96,13 +195,14 @@ function ReaderHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.2.8');
+      setVersion(res.version || '0.2.9');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
         try {
           const sRes = await api.getSettings();
           setSettings(sRes.settings);
+          setSettingsLoaded(true);
         } catch {}
       } else {
         setUser(null);
@@ -121,8 +221,11 @@ function ReaderHubApp() {
   useEffect(() => {
     setOnAuthRequired(() => {
       setUser(null);
+      setSettingsLoaded(false);
       setSelectedBookId(null);
       setSelectedBookTitle('');
+      setSelectedCloudBook(null);
+      setSelectedCloudTitle('');
       setReaderSession(null);
       readerDirtyRef.current = false;
     });
@@ -130,10 +233,13 @@ function ReaderHubApp() {
   }, []);
 
   useEffect(() => {
-    if (!settings.cloud_enabled && activeTab === 'sources') {
+    if (settingsLoaded && !settings.cloud_enabled && activeTab === 'sources') {
       setActiveTab('library');
+      setSourceViewState({ viewTab: 'sources', sourceId: null });
+      setSelectedCloudBook(null);
+      setSelectedCloudTitle('');
     }
-  }, [activeTab, settings.cloud_enabled]);
+  }, [activeTab, settings.cloud_enabled, settingsLoaded]);
 
   // Dynamic browser document.title synced with active tab / open book / reader
   useEffect(() => {
@@ -145,15 +251,30 @@ function ReaderHubApp() {
       document.title = `${selectedBookTitle} · READER HUB`;
       return;
     }
+    if (selectedCloudBook) {
+      document.title = `${selectedCloudTitle || selectedCloudBook.title || '云端作品'} · READER HUB`;
+      return;
+    }
     const nav = navItems.find(n => n.id === activeTab);
     document.title = nav ? `${nav.cn} · READER HUB` : 'READER HUB';
-  }, [activeTab, navItems, selectedBookId, selectedBookTitle, readerSession]);
+  }, [
+    activeTab,
+    navItems,
+    selectedBookId,
+    selectedBookTitle,
+    selectedCloudBook,
+    selectedCloudTitle,
+    readerSession,
+  ]);
 
   const handleLogout = useCallback(async () => {
     await api.logout();
     setUser(null);
+    setSettingsLoaded(false);
     setSelectedBookId(null);
     setSelectedBookTitle('');
+    setSelectedCloudBook(null);
+    setSelectedCloudTitle('');
     setReaderSession(null);
     readerDirtyRef.current = false;
   }, []);
@@ -166,23 +287,32 @@ function ReaderHubApp() {
     setReaderSession(null);
   }, [bumpRefresh]);
 
-  const routeHash = useMemo(
-    () => (selectedBookId !== null ? `#/book/${selectedBookId}` : `#/${activeTab}`),
-    [activeTab, selectedBookId],
-  );
+  const routeHash = useMemo(() => {
+    if (selectedBookId !== null) return `#/book/${selectedBookId}`;
+    if (selectedCloudBook !== null) {
+      return `#/sources/s/${encodeURIComponent(selectedCloudBook.sourceId)}/book/${encodeURIComponent(selectedCloudBook.remoteId)}`;
+    }
+    if (activeTab === 'sources') {
+      if (sourceViewState.viewTab === 'extensions') return '#/sources/extensions';
+      if (sourceViewState.sourceId) {
+        return `#/sources/s/${encodeURIComponent(sourceViewState.sourceId)}`;
+      }
+      return '#/sources';
+    }
+    if (activeTab === 'shelf') return shelfScope === 'cloud' ? '#/shelf/cloud' : '#/shelf';
+    return `#/${activeTab}`;
+  }, [activeTab, selectedBookId, selectedCloudBook, shelfScope, sourceViewState]);
+
   const handleExternalHash = useCallback((hash: string) => {
-    const bookId = parseHashBookId(hash);
-    if (bookId !== null) {
-      setSelectedBookTitle('');
-      setSelectedBookId(bookId);
-      return;
-    }
-    const clean = parseHashTab(hash);
-    if (clean) {
-      setSelectedBookId(null);
-      setSelectedBookTitle('');
-      setActiveTab(clean);
-    }
+    const route = parseHashRoute(hash);
+    if (!route) return;
+    setActiveTab(route.activeTab);
+    setSelectedBookId(route.selectedBookId);
+    setSelectedBookTitle('');
+    setSourceViewState(route.sourceViewState);
+    setShelfScope(route.shelfScope);
+    setSelectedCloudBook(route.cloudBook);
+    setSelectedCloudTitle('');
   }, []);
 
   const readerKey = readerSession
@@ -192,11 +322,26 @@ function ReaderHubApp() {
   useNavHistory(
     [
       {
+        id: 'source-sub',
+        active:
+          activeTab === 'sources' &&
+          (sourceViewState.viewTab === 'extensions' || Boolean(sourceViewState.sourceId)),
+        onBack: () => setSourceViewState({ viewTab: 'sources', sourceId: null }),
+      },
+      {
         id: 'detail',
         active: selectedBookId !== null,
         onBack: () => {
           setSelectedBookId(null);
           setSelectedBookTitle('');
+        },
+      },
+      {
+        id: 'cloud-detail',
+        active: selectedCloudBook !== null,
+        onBack: () => {
+          setSelectedCloudBook(null);
+          setSelectedCloudTitle('');
         },
       },
       { id: 'reader', active: readerSession !== null, onBack: handleReaderClose },
@@ -225,6 +370,7 @@ function ReaderHubApp() {
             .getSettings()
             .then(r => {
               setSettings(r.settings);
+              setSettingsLoaded(true);
               setUser(u);
             })
             .catch(() => setUser(u));
@@ -284,6 +430,13 @@ function ReaderHubApp() {
           <SourcesPage
             userId={user.id}
             isAdmin={user.is_admin}
+            initialViewTab={sourceViewState.viewTab}
+            initialSourceId={sourceViewState.sourceId}
+            onViewStateChange={setSourceViewState}
+            onSelectCloudBook={target => {
+              setSelectedCloudTitle(target.title || '');
+              setSelectedCloudBook(target);
+            }}
             onOpenReader={setReaderSession}
             onShelfChanged={bumpRefresh}
             onNavigateSettings={() => setActiveTab('settings')}
@@ -295,9 +448,15 @@ function ReaderHubApp() {
             settings={settings}
             cloudEnabled={Boolean(settings.cloud_enabled)}
             refreshTick={refreshTick}
+            initialScope={shelfScope}
+            onScopeChange={setShelfScope}
             onSelectLocalBook={id => {
               setSelectedBookTitle('');
               setSelectedBookId(id);
+            }}
+            onSelectCloudBook={target => {
+              setSelectedCloudTitle(target.title || '');
+              setSelectedCloudBook(target);
             }}
             onOpenReader={setReaderSession}
           />
@@ -326,6 +485,19 @@ function ReaderHubApp() {
         onBookLoaded={setSelectedBookTitle}
       />
 
+      <CloudBookDetailPage
+        target={selectedCloudBook}
+        refreshTick={refreshTick}
+        hasOverlayAbove={readerSession !== null}
+        onClose={() => {
+          setSelectedCloudBook(null);
+          setSelectedCloudTitle('');
+        }}
+        onOpenReader={setReaderSession}
+        onChanged={bumpRefresh}
+        onBookLoaded={setSelectedCloudTitle}
+      />
+
       {readerSession?.mode === 'image' && (
         <MangaReaderModal
           key={readerKey}
@@ -347,6 +519,12 @@ function ReaderHubApp() {
           userId={user.id}
           settings={settings}
           onSettingsUpdated={next => setSettings(prev => ({ ...prev, ...next }))}
+          onNavigateSettings={() => {
+            handleReaderClose();
+            setSelectedBookId(null);
+            setSelectedBookTitle('');
+            setActiveTab('settings');
+          }}
           onClose={handleReaderClose}
           onProgressSaved={() => {
             readerDirtyRef.current = true;

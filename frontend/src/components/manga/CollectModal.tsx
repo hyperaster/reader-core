@@ -1,52 +1,100 @@
 import { useCallback, useEffect, useState } from 'react';
-import { api, type BookItem, type ShelfGroup, type ShelfItem } from '../../api/client';
-import { Button, Modal, useToast } from '../endfield';
+import {
+  api,
+  type BookItem,
+  type ShelfGroup,
+  type ShelfItem,
+  type ShelfScope,
+} from '../../api/client';
+import { Button, Field, Modal, useToast } from '../endfield';
+
+export interface CloudCollectTarget {
+  sourceId: string;
+  remoteId: string;
+  title: string;
+  author?: string;
+  coverUrl?: string;
+  latestChapter?: string;
+  knownChapterCount?: number;
+}
 
 interface CollectModalProps {
-  book: BookItem | null;
+  book?: BookItem | null;
+  cloudItem?: CloudCollectTarget | null;
   onClose: () => void;
   onChanged: () => void;
 }
 
-export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
+export function CollectModal({ book, cloudItem, onClose, onChanged }: CollectModalProps) {
   const { toast } = useToast();
   const [shelves, setShelves] = useState<ShelfGroup[]>([]);
   const [items, setItems] = useState<ShelfItem[]>([]);
   const [newName, setNewName] = useState('');
   const [busy, setBusy] = useState(false);
+  const scope: ShelfScope = cloudItem ? 'cloud' : 'local';
+  const isOpen = Boolean(book || cloudItem);
 
   const refresh = useCallback(async () => {
-    if (!book) return;
+    if (!book && !cloudItem) return;
     try {
-      const res = await api.shelves();
+      const res = await api.listShelves();
       setShelves(res.shelves || []);
       setItems(res.items || []);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     }
-  }, [book, toast]);
+  }, [book, cloudItem, toast]);
 
   useEffect(() => {
-    if (book) {
+    if (book || cloudItem) {
       void refresh();
     } else {
       setNewName('');
     }
-  }, [book, refresh]);
+  }, [book, cloudItem, refresh]);
 
-  const currentItem = book
-    ? items.find(it => it.item_type === 'local' && it.book_id === book.id) || null
-    : null;
+  const scopedShelves = shelves.filter(shelf => (shelf.scope || 'local') === scope);
+
+  const currentItem = cloudItem
+    ? items.find(
+        it =>
+          it.item_type === 'cloud' &&
+          it.cloud_source_id === cloudItem.sourceId &&
+          it.cloud_remote_id === cloudItem.remoteId,
+      ) || null
+    : book
+      ? items.find(it => it.item_type === 'local' && it.book_id === book.id) || null
+      : null;
+
+  const addToShelf = (shelfId: number) => {
+    if (cloudItem) {
+      return api.addShelfItem({
+        item_type: 'cloud',
+        shelf_id: shelfId,
+        cloud_source_id: cloudItem.sourceId,
+        cloud_remote_id: cloudItem.remoteId,
+        title: cloudItem.title,
+        author: cloudItem.author || '',
+        cover_url: cloudItem.coverUrl || '',
+        latest_chapter: cloudItem.latestChapter || '',
+        known_chapter_count: cloudItem.knownChapterCount || 0,
+        track_updates: true,
+      });
+    }
+    if (!book) return Promise.reject(new Error('未指定书架作品'));
+    return api.addShelfItem({ item_type: 'local', book_id: book.id, shelf_id: shelfId });
+  };
 
   const toggleShelf = async (shelf: ShelfGroup) => {
-    if (!book || busy) return;
+    if (!book && !cloudItem) return;
+    if (busy) return;
     setBusy(true);
     try {
       if (currentItem && currentItem.shelf_id === shelf.id) {
         await api.removeShelfItem(currentItem.id);
         toast('已移出书架');
       } else {
-        await api.addShelfItem({ item_type: 'local', book_id: book.id, shelf_id: shelf.id });
+        await addToShelf(shelf.id);
         toast(`已加入「${shelf.name}」`);
       }
       await refresh();
@@ -61,13 +109,13 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
   const handleCreateAndAdd = async (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newName.trim();
-    if (!trimmed || !book || busy) return;
+    if (!trimmed || (!book && !cloudItem) || busy) return;
     setBusy(true);
     let createdShelf: ShelfGroup | null = null;
     try {
-      const res = await api.createShelf(trimmed);
+      const res = await api.createShelf(trimmed, scope);
       createdShelf = res.shelf;
-      await api.addShelfItem({ item_type: 'local', book_id: book.id, shelf_id: res.shelf.id });
+      await addToShelf(res.shelf.id);
       setNewName('');
       toast(`已创建并加入「${trimmed}」`);
       await refresh();
@@ -89,22 +137,24 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
 
   return (
     <Modal
-      open={Boolean(book)}
+      open={isOpen}
       onClose={onClose}
       size="sm"
       kicker="BOOKSHELF COLLECTION"
-      title="加入书架"
+      title={cloudItem ? 'SHELF // 加入云端书架' : 'SHELF // 加入书架'}
     >
-      {book && (
-        <div className="text-[13px] font-bold text-[var(--text-2)] break-words">{book.title}</div>
+      {(book || cloudItem) && (
+        <div className="text-[13px] font-bold text-[var(--text-2)] break-words">
+          {book ? book.title : cloudItem?.title}
+        </div>
       )}
       <div className="flex flex-col gap-1.5 max-h-[260px] overflow-y-auto overscroll-contain">
-        {shelves.length === 0 ? (
+        {scopedShelves.length === 0 ? (
           <div className="p-6 text-center text-[var(--text-3)] border border-dashed border-[var(--border-strong)] text-[13px]">
-            暂无书架，可在下方快速新建。
+            暂无{scope === 'cloud' ? '云端' : '本地'}书架，可在下方快速新建。
           </div>
         ) : (
-          shelves.map(shelf => {
+          scopedShelves.map(shelf => {
             const checked = currentItem?.shelf_id === shelf.id;
             return (
               <button
@@ -128,15 +178,16 @@ export function CollectModal({ book, onClose, onChanged }: CollectModalProps) {
         )}
       </div>
       <form onSubmit={handleCreateAndAdd} className="flex gap-2 items-center">
-        <input
-          type="text"
-          value={newName}
-          onChange={e => setNewName(e.target.value)}
-          placeholder="快速新建书架名称..."
-          maxLength={40}
-          required
-          className="flex-1 min-w-0 h-[36px] min-h-[42px] sm:min-h-0 px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none focus:border-[var(--accent-ui)]"
-        />
+        <div className="flex-1 min-w-0">
+          <Field
+            value={newName}
+            onChange={e => setNewName(e.target.value)}
+            placeholder="快速新建书架名称..."
+            maxLength={40}
+            required
+            className="min-h-[42px] sm:min-h-0"
+          />
+        </div>
         <Button type="submit" variant="accent" size="md" disabled={busy} className="min-h-[42px] sm:min-h-0">
           + 创建并加入
         </Button>

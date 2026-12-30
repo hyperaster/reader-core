@@ -256,6 +256,158 @@ def _migrate_chapters_sort_v2(conn: sqlite3.Connection) -> None:
     )
 
 
+def _ensure_default_shelf_on_conn(
+    conn: sqlite3.Connection, user_id: int, scope: str = "local", now: int | None = None
+) -> int:
+    scope = "cloud" if scope == "cloud" else "local"
+    uid = int(user_id)
+    row = conn.execute(
+        "SELECT id FROM shelves WHERE user_id = ? AND scope = ? AND name = ?",
+        (uid, scope, "默认书架"),
+    ).fetchone()
+    if row:
+        return int(row["id"])
+    created_at = int(time.time()) if now is None else int(now)
+    conn.execute(
+        "INSERT OR IGNORE INTO shelves (user_id, name, scope, sort_order, created_at) "
+        "VALUES (?, ?, ?, 0, ?)",
+        (uid, "默认书架", scope, created_at),
+    )
+    row = conn.execute(
+        "SELECT id FROM shelves WHERE user_id = ? AND scope = ? AND name = ?",
+        (uid, scope, "默认书架"),
+    ).fetchone()
+    return int(row["id"]) if row else 0
+
+
+def _migrate_shelves_scope_schema(conn: sqlite3.Connection) -> None:
+    info = conn.execute("PRAGMA table_info(shelves)").fetchall()
+    if not info:
+        return
+    columns = {str(row["name"]) for row in info}
+    has_scope = "scope" in columns
+    has_old_unique = False
+    has_scoped_unique = False
+    if has_scope:
+        for idx in conn.execute("PRAGMA index_list(shelves)").fetchall():
+            if not int(idx["unique"] or 0):
+                continue
+            idx_name = str(idx["name"] or "").replace('"', '""')
+            if not idx_name:
+                continue
+            idx_cols = tuple(
+                str(col["name"])
+                for col in conn.execute(f'PRAGMA index_info("{idx_name}")').fetchall()
+            )
+            if idx_cols == ("user_id", "name"):
+                has_old_unique = True
+            elif idx_cols == ("user_id", "scope", "name"):
+                has_scoped_unique = True
+    if has_scope and has_scoped_unique and not has_old_unique:
+        return
+
+    if conn.in_transaction:
+        conn.commit()
+    conn.execute("PRAGMA foreign_keys=OFF")
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("DROP TABLE IF EXISTS shelves__scope_migration")
+        conn.execute(
+            """
+            CREATE TABLE shelves__scope_migration (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+                name TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'local',
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                UNIQUE(user_id, scope, name)
+            )
+            """
+        )
+        scope_expr = (
+            "CASE WHEN LOWER(TRIM(COALESCE(scope, ''))) = 'cloud' THEN 'cloud' ELSE 'local' END"
+            if has_scope
+            else "'local'"
+        )
+        conn.execute(
+            """
+            INSERT INTO shelves__scope_migration (id, user_id, name, scope, sort_order, created_at)
+            SELECT id, user_id, name, %s, sort_order, created_at FROM shelves
+            """
+            % scope_expr
+        )
+        conn.execute("DROP TABLE shelves")
+        conn.execute("ALTER TABLE shelves__scope_migration RENAME TO shelves")
+        conn.commit()
+    except Exception:
+        if conn.in_transaction:
+            conn.rollback()
+        raise
+    finally:
+        conn.execute("PRAGMA foreign_keys=ON")
+
+
+def _migrate_shelves_scope_v1(conn: sqlite3.Connection) -> None:
+    done = conn.execute("SELECT value FROM meta WHERE key = 'shelves_scope_v1'").fetchone()
+    if done and str(done["value"]) == "1":
+        return
+
+    now = int(time.time())
+    users = conn.execute("SELECT id FROM users ORDER BY id ASC").fetchall()
+    for user_row in users:
+        uid = int(user_row["id"])
+        _ensure_default_shelf_on_conn(conn, uid, "local", now)
+        cloud_sid = _ensure_default_shelf_on_conn(conn, uid, "cloud", now)
+        existing_cloud = {
+            (str(row["cloud_source_id"] or ""), str(row["cloud_remote_id"] or ""))
+            for row in conn.execute(
+                "SELECT si.cloud_source_id, si.cloud_remote_id FROM shelf_items si "
+                "JOIN shelves s ON s.id = si.shelf_id AND s.user_id = si.user_id "
+                "WHERE si.user_id = ? AND si.item_type = 'cloud' AND s.scope = 'cloud'",
+                (uid,),
+            ).fetchall()
+        }
+        rows = conn.execute(
+            """
+            SELECT si.id, si.cloud_source_id, si.cloud_remote_id
+            FROM shelf_items si
+            JOIN shelves s ON s.id = si.shelf_id AND s.user_id = si.user_id
+            WHERE si.user_id = ? AND si.item_type = 'cloud' AND s.scope = 'local'
+            ORDER BY si.added_at ASC, si.id ASC
+            """,
+            (uid,),
+        ).fetchall()
+        for row in rows:
+            key = (str(row["cloud_source_id"] or ""), str(row["cloud_remote_id"] or ""))
+            if key in existing_cloud:
+                conn.execute("DELETE FROM shelf_items WHERE id = ? AND user_id = ?", (int(row["id"]), uid))
+                continue
+            conn.execute(
+                "UPDATE shelf_items SET shelf_id = ? WHERE id = ? AND user_id = ?",
+                (cloud_sid, int(row["id"]), uid),
+            )
+            existing_cloud.add(key)
+
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('shelves_scope_v1', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
+
+
+def _cleanup_legacy_empty_tables(conn: sqlite3.Connection) -> None:
+    for table in ("download_jobs", "source_repos", "user_cloud_progress"):
+        exists = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?",
+            (table,),
+        ).fetchone()
+        if not exists:
+            continue
+        row = conn.execute(f'SELECT COUNT(1) AS c FROM "{table}"').fetchone()
+        if row is not None and int(row["c"]) == 0:
+            conn.execute(f'DROP TABLE IF EXISTS "{table}"')
+
+
 def init_db() -> None:
     config.ensure_dirs()
     with write_tx() as conn:
@@ -376,9 +528,10 @@ def init_db() -> None:
                 id INTEGER PRIMARY KEY AUTOINCREMENT,
                 user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
                 name TEXT NOT NULL,
+                scope TEXT NOT NULL DEFAULT 'local',
                 sort_order INTEGER NOT NULL DEFAULT 0,
                 created_at INTEGER NOT NULL,
-                UNIQUE(user_id, name)
+                UNIQUE(user_id, scope, name)
             );
 
             CREATE TABLE IF NOT EXISTS shelf_items (
@@ -414,11 +567,13 @@ def init_db() -> None:
                 chapter_title TEXT NOT NULL DEFAULT '',
                 page_index INTEGER NOT NULL DEFAULT 0,
                 total_pages INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT 'reading',
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, source_id, remote_id)
             );
             """
         )
+        _migrate_shelves_scope_schema(conn)
 
         # Safe schema migrations for existing v0.1.0 / v0.1.1 databases
         cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(books)").fetchall()}
@@ -461,10 +616,23 @@ def init_db() -> None:
         if "paragraph_index" not in bm_cols:
             conn.execute("ALTER TABLE user_bookmarks ADD COLUMN paragraph_index INTEGER NOT NULL DEFAULT -1")
 
+        # Cloud progress reading status
+        cp_cols = {str(r["name"]) for r in conn.execute("PRAGMA table_info(cloud_progress)").fetchall()}
+        if "status" not in cp_cols:
+            conn.execute(
+                "ALTER TABLE cloud_progress ADD COLUMN status TEXT NOT NULL DEFAULT 'reading'"
+            )
+        conn.execute(
+            "UPDATE cloud_progress SET status = 'reading' "
+            "WHERE status IS NULL OR TRIM(status) = ''"
+        )
+
         # Remove legacy removed sources/prefs tables and dead settings cleanly if present
         conn.execute("DROP TABLE IF EXISTS sources")
         conn.execute("DROP TABLE IF EXISTS user_book_prefs")
         conn.execute("DELETE FROM settings WHERE key = 'show_r18_default'")
+        _cleanup_legacy_empty_tables(conn)
+        _migrate_shelves_scope_v1(conn)
 
         _migrate_chapters_sort_v2(conn)
 
@@ -659,24 +827,14 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
     return cur
 
 
-def ensure_default_shelf(user_id: int) -> int:
+def ensure_default_shelf(user_id: int, scope: str = "local") -> int:
+    scope = "cloud" if scope == "cloud" else "local"
     conn = get_conn()
     row = conn.execute(
-        "SELECT id FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
-        (user_id,),
+        "SELECT id FROM shelves WHERE user_id = ? AND scope = ? AND name = ?",
+        (int(user_id), scope, "默认书架"),
     ).fetchone()
     if row:
         return int(row["id"])
-    now = int(time.time())
     with write_tx() as wconn:
-        cur = wconn.execute(
-            "INSERT OR IGNORE INTO shelves (user_id, name, sort_order, created_at) VALUES (?, ?, 0, ?)",
-            (user_id, "默认书架", now),
-        )
-        if cur.lastrowid:
-            return int(cur.lastrowid)
-        row2 = wconn.execute(
-            "SELECT id FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC LIMIT 1",
-            (user_id,),
-        ).fetchone()
-        return int(row2["id"]) if row2 else 0
+        return _ensure_default_shelf_on_conn(wconn, user_id, scope)

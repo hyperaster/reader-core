@@ -85,8 +85,8 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
       open={!!source}
       onClose={onClose}
       size="md"
-      title={source ? `书源设置 · ${source.display_name || source.name}` : '书源设置'}
-      {...{ width: 560 }}
+      kicker="SOURCE PREFERENCES"
+      title={source ? `SOURCE PREFS // ${source.display_name || source.name}` : 'SOURCE PREFS // 书源设置'}
     >
       {loading ? (
         <div className="px-4 py-8 text-center text-[13px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)] bg-[var(--surface-2)]">正在加载书源配置...</div>
@@ -178,24 +178,30 @@ export function SuwayomiSourcePrefsModal({ source, onClose }: SuwayomiSourcePref
             }
             if (type.includes('EditText')) {
               return (
-                <div key={pref.position} className="flex items-end gap-2">
-                  <div className="flex-1 min-w-0">
-                    <Field
-                      label={pref.title || pref.key || '文本配置'}
-                      hint={pref.summary}
-                      value={textDrafts[pref.position] ?? String(pref.value ?? '')}
+                <div key={pref.position} className="flex flex-col gap-1.5 min-w-0">
+                  <span className="text-[12.5px] font-bold text-[var(--text)] break-words">
+                    {pref.title || pref.key || '文本配置'}
+                  </span>
+                  <div className="flex items-start gap-2">
+                    <div className="flex-1 min-w-0">
+                      <Field
+                        hint={pref.summary}
+                        value={textDrafts[pref.position] ?? String(pref.value ?? '')}
+                        disabled={saving}
+                        aria-label={pref.title || pref.key || '文本配置'}
+                        onChange={e => setTextDrafts(prev => ({ ...prev, [pref.position]: e.target.value }))}
+                      />
+                    </div>
+                    <Button
+                      size="md"
+                      variant="accent"
                       disabled={saving}
-                      onChange={e => setTextDrafts(prev => ({ ...prev, [pref.position]: e.target.value }))}
-                    />
+                      className="shrink-0"
+                      onClick={() => void savePref(pref.position, { editTextState: textDrafts[pref.position] ?? '' })}
+                    >
+                      APPLY // 保存
+                    </Button>
                   </div>
-                  <Button
-                    size="md"
-                    variant="accent"
-                    disabled={saving}
-                    onClick={() => void savePref(pref.position, { editTextState: textDrafts[pref.position] ?? '' })}
-                  >
-                    保存
-                  </Button>
                 </div>
               );
             }

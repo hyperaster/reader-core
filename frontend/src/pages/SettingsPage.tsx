@@ -4,6 +4,8 @@ import {
   formatBytes,
   type AppSettings,
   type CardDensity,
+  type DictLang,
+  type DictPackStatus,
   type EbookViewMode,
   type ImageReaderDir,
   type ImageReaderMode,
@@ -60,6 +62,17 @@ const IMAGE_MODE_OPTIONS = [
 const EBOOK_MODE_OPTIONS = [
   { value: 'paginated', label: '分页翻阅' },
   { value: 'scroll', label: '连续滚动' },
+];
+
+const DICT_ROWS: Array<{
+  lang: DictLang;
+  code: string;
+  label: string;
+  coverage: string;
+}> = [
+  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '中文释义 + 拼音' },
+  { lang: 'en', code: 'EN', label: '英语双解词典', coverage: '英中双解 + 英英 + IPA' },
+  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '日日 + 中日 + 假名声调' },
 ];
 
 const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
@@ -172,6 +185,18 @@ function formatSuwayomiMb(bytes?: number): string {
   return mb.toFixed(mb >= 100 ? 0 : 1);
 }
 
+function formatDictBadge(pack?: DictPackStatus): { text: string; tone: string } {
+  if (!pack) return { text: 'NOT INSTALLED', tone: '' };
+  if (pack.state === 'downloading') {
+    const pct = Math.max(0, Math.min(100, Math.round(Number(pack.progress_pct) || 0)));
+    return { text: `DOWNLOADING ${pct}%`, tone: 'warn' };
+  }
+  if (pack.state === 'building') return { text: 'BUILDING', tone: 'warn' };
+  if (pack.state === 'error') return { text: 'ERROR', tone: 'err' };
+  if (pack.state === 'ready' || pack.installed) return { text: 'READY', tone: 'ok' };
+  return { text: 'NOT INSTALLED', tone: '' };
+}
+
 export function SettingsPage({
   currentUser,
   onSettingsUpdated,
@@ -203,6 +228,9 @@ export function SettingsPage({
   const [resettingScrape, setResettingScrape] = useState(false);
   const [exportingUserData, setExportingUserData] = useState(false);
   const [importingUserData, setImportingUserData] = useState(false);
+  const [dicts, setDicts] = useState<Record<DictLang, DictPackStatus> | null>(null);
+  const [dictAction, setDictAction] = useState<string | null>(null);
+  const [dictRefreshing, setDictRefreshing] = useState(false);
 
   // Admin create / edit user state
   const [newUsername, setNewUsername] = useState('');
@@ -228,6 +256,7 @@ export function SettingsPage({
   const pollingRef = useRef(false);
   const suwayomiPollRef = useRef<number | null>(null);
   const suwayomiPollingRef = useRef(false);
+  const dictPollingRef = useRef(false);
   const prefSeqRef = useRef(0);
   const prefDraftRef = useRef<Partial<AppSettings>>({});
   const importInputRef = useRef<HTMLInputElement>(null);
@@ -290,6 +319,44 @@ export function SettingsPage({
   useEffect(() => {
     void load();
   }, [load]);
+
+  const loadDictStatus = useCallback(
+    async (notifyError = false) => {
+      try {
+        const res = await api.adminDictStatus();
+        setDicts(res.dicts);
+      } catch (e) {
+        if (notifyError) toast(e instanceof Error ? e.message : String(e));
+      }
+    },
+    [toast],
+  );
+
+  useEffect(() => {
+    if (!isAdmin) return;
+    void loadDictStatus(true);
+  }, [isAdmin, loadDictStatus]);
+
+  const anyDictBusy = Boolean(
+    dicts &&
+      Object.values(dicts).some(pack => pack.state === 'downloading' || pack.state === 'building'),
+  );
+
+  useEffect(() => {
+    if (!isAdmin || !anyDictBusy) return;
+    const timer = window.setInterval(async () => {
+      if (dictPollingRef.current) return;
+      dictPollingRef.current = true;
+      try {
+        const res = await api.adminDictStatus();
+        setDicts(res.dicts);
+      } catch {
+      } finally {
+        dictPollingRef.current = false;
+      }
+    }, 2500);
+    return () => window.clearInterval(timer);
+  }, [isAdmin, anyDictBusy]);
 
   const suwayomiLive =
     suwayomiStatus?.state === 'downloading' || suwayomiStatus?.state === 'starting';
@@ -429,7 +496,7 @@ export function SettingsPage({
       const text = await file.text();
       const parsed: unknown = JSON.parse(text);
       if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
-        throw new Error('备份文件内容无效，请选择 readerhub-backup.json。');
+        throw new Error('备份文件内容无效，请选择 READERHUB-BACKUP.JSON。');
       }
       const res = await api.importUserData(parsed as Record<string, unknown>);
       const counts = Object.entries(res.imported || {})
@@ -449,6 +516,54 @@ export function SettingsPage({
     } finally {
       setImportingUserData(false);
       if (importInputRef.current) importInputRef.current.value = '';
+    }
+  };
+
+  const handleDictRefresh = async () => {
+    if (dictRefreshing) return;
+    setDictRefreshing(true);
+    await loadDictStatus(true);
+    setDictRefreshing(false);
+  };
+
+  const handleDictDownload = async (lang: DictLang | 'all') => {
+    if (dictAction !== null) return;
+    setDictAction(lang);
+    try {
+      const res = await api.adminDictDownload(lang);
+      setDicts(res.dicts);
+      toast(
+        lang === 'all'
+          ? '已开始安装三语离线词典'
+          : `${lang.toUpperCase()} 离线词典下载任务已启动`,
+      );
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictAction(null);
+    }
+  };
+
+  const handleDictDelete = async (lang: DictLang) => {
+    if (dictAction !== null) return;
+    const label =
+      DICT_ROWS.find(row => row.lang === lang)?.label || dicts?.[lang]?.label || lang.toUpperCase();
+    const ok = await confirm({
+      title: '卸载离线词典',
+      message: `确认卸载「${label}」？卸载后将删除 /data/dicts/ 中的对应词典文件，可随时重新安装。`,
+      confirmLabel: '确认卸载',
+      danger: true,
+    });
+    if (!ok) return;
+    setDictAction(`delete:${lang}`);
+    try {
+      const res = await api.adminDictDelete(lang);
+      setDicts(res.dicts);
+      toast('离线词典已卸载');
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictAction(null);
     }
   };
 
@@ -1114,7 +1229,7 @@ export function SettingsPage({
                           onChange={e =>
                             patchAdminField('cloud', 'suwayomi_external_url', e.target.value)
                           }
-                          hint="填写外部 Suwayomi 服务根地址，如 http://127.0.0.1:4567。"
+                          hint="填写外部 Suwayomi 服务根地址。"
                         />
                       </div>
                       <Field
@@ -1349,7 +1464,7 @@ export function SettingsPage({
                   disabled={exportingUserData}
                   onClick={() => void handleExportUserData()}
                 >
-                  {exportingUserData ? '导出中...' : '导出书架与进度'}
+                  {exportingUserData ? '导出中...' : '↓ 导出书架与进度'}
                 </Button>
                 <Button
                   size="sm"
@@ -1357,7 +1472,7 @@ export function SettingsPage({
                   disabled={importingUserData}
                   onClick={() => importInputRef.current?.click()}
                 >
-                  {importingUserData ? '导入中...' : '导入恢复'}
+                  {importingUserData ? '导入中...' : '↑ 导入恢复'}
                 </Button>
                 <input
                   ref={importInputRef}
@@ -1375,6 +1490,108 @@ export function SettingsPage({
               导出当前账号书架、书签与阅读进度，或从备份 JSON 恢复。
             </div>
           </div>
+          {isAdmin && (
+            <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-2.5">
+              <div className="flex items-start justify-between gap-2 flex-wrap">
+                <div className="flex flex-col gap-1 min-w-0">
+                  <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
+                    DICT // EPUB 离线词典库
+                  </span>
+                  <span className="text-[11.5px] text-[var(--text-2)]">
+                    中文释义 / 英中+英英双解 / 日日+中日+声调
+                  </span>
+                </div>
+                <div className="flex items-center gap-2 flex-wrap">
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={dictAction !== null || anyDictBusy}
+                    onClick={() => void handleDictDownload('all')}
+                  >
+                    {dictAction === 'all' ? '安装中...' : '↓ 一键安装三语'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={dictRefreshing}
+                    onClick={() => void handleDictRefresh()}
+                  >
+                    {dictRefreshing ? '刷新中...' : '↻ 刷新状态'}
+                  </Button>
+                </div>
+              </div>
+              <div className="text-[11.5px] text-[var(--text-2)] leading-relaxed">
+                离线词典持久化存储于 <span className="ef-mono text-[var(--text)]">/data/dicts/</span>，下载将复用上方的
+                Proxy 与 GitHub Mirror 设置。
+              </div>
+              <div className="flex flex-col bg-[var(--surface-2)] border border-[var(--border)]">
+                {DICT_ROWS.map((row, index) => {
+                  const pack = dicts?.[row.lang];
+                  const badge = formatDictBadge(pack);
+                  const packBusy = pack?.state === 'downloading' || pack?.state === 'building';
+                  const installed = Boolean(pack?.installed || pack?.state === 'ready');
+                  return (
+                    <div
+                      key={row.lang}
+                      className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 min-w-0 ${
+                        index > 0 ? 'border-t border-[var(--border)]' : ''
+                      }`}
+                    >
+                      <div className="flex items-start gap-2.5 min-w-0 flex-1 basis-[240px]">
+                        <span className="ef-mono text-[10.5px] font-bold px-1.5 py-0.5 bg-[var(--surface-3)] border border-[var(--border-strong)] text-[var(--text-2)] shrink-0">
+                          {row.code}
+                        </span>
+                        <div className="flex flex-col gap-1 min-w-0">
+                          <div className="flex items-center gap-2 flex-wrap">
+                            <span className="text-[12.5px] font-bold text-[var(--text)]">{row.label}</span>
+                            <span className={`ef-tag ${badge.tone}`}>{badge.text}</span>
+                          </div>
+                          <span className="text-[11px] text-[var(--text-2)] break-words">{row.coverage}</span>
+                          {badge.text === 'READY' && pack && (
+                            <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
+                              {(Number(pack.entry_count) || 0).toLocaleString('zh-CN')} 条 ·{' '}
+                              {formatBytes(Number(pack.size_bytes) || 0)}
+                            </span>
+                          )}
+                          {pack?.state === 'error' && pack.error && (
+                            <span className="text-[11px] font-bold text-[var(--danger)] break-words">
+                              {pack.error}
+                            </span>
+                          )}
+                        </div>
+                      </div>
+                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={dictAction !== null || packBusy}
+                          onClick={() => void handleDictDownload(row.lang)}
+                        >
+                          {dictAction === row.lang
+                            ? installed
+                              ? '更新中...'
+                              : '安装中...'
+                            : installed
+                              ? '↻ 更新'
+                              : '↓ 安装'}
+                        </Button>
+                        {installed && (
+                          <Button
+                            size="sm"
+                            variant="danger"
+                            disabled={dictAction !== null || packBusy}
+                            onClick={() => void handleDictDelete(row.lang)}
+                          >
+                            {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
+                          </Button>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </Panel>
         );
 
@@ -1436,47 +1653,37 @@ export function SettingsPage({
             </button>
           </div>
 
-          {/* Cache Telemetry + Compact Cache Limit Input directly to the left of 强制全量重扫 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)] min-w-0 max-w-full">
+          {/* Cache Telemetry + Cache Limits + Maintenance Actions */}
+          <div className="flex flex-col gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)] min-w-0 max-w-full">
             <div className="ef-mono text-[11.5px] text-[var(--text-2)] break-words">
               CACHE // 缩略图与转码 {cacheStats.thumb_files} 项 ({formatBytes(cacheStats.thumb_bytes)}) · 解压缓存{' '}
               {cacheStats.extracted_files} 项 ({formatBytes(cacheStats.extracted_bytes)})
             </div>
+            <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+              <Field
+                label="解压缓存上限 (MB)"
+                type="number"
+                min={32}
+                max={131072}
+                step={64}
+                value={String(form.extract_cache_max_mb ?? 1024)}
+                onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
+                hint="解压缓存磁盘容量上限，超出后自动按最久未用淘汰。"
+              />
+              <Field
+                label="图像转码缓存上限 (MB)"
+                type="number"
+                min={32}
+                max={65536}
+                step={64}
+                value={String(form.thumb_cache_max_mb ?? 512)}
+                onChange={e => patchAdminField('library', 'thumb_cache_max_mb', Number(e.target.value) || 512)}
+                hint="图像转码缓存磁盘容量上限，超出后自动按最久未用淘汰。"
+              />
+            </div>
             <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
-              <label
-                title="解压缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
-                className="inline-flex items-center gap-1.5 h-[32px] max-w-full px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
-              >
-                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">解压缓存上限</span>
-                <input
-                  type="number"
-                  min={32}
-                  max={131072}
-                  step={64}
-                  value={String(form.extract_cache_max_mb ?? 1024)}
-                  onChange={e => patchAdminField('library', 'extract_cache_max_mb', Number(e.target.value) || 1024)}
-                  className="w-[64px] bg-transparent border-0 text-right ef-mono text-[12px] font-bold text-[var(--text)] outline-none"
-                />
-                <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">MB</span>
-              </label>
-              <label
-                title="图像转码缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
-                className="inline-flex items-center gap-1.5 h-[32px] max-w-full px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
-              >
-                <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">图像转码缓存上限</span>
-                <input
-                  type="number"
-                  min={32}
-                  max={65536}
-                  step={64}
-                  value={String(form.thumb_cache_max_mb ?? 512)}
-                  onChange={e => patchAdminField('library', 'thumb_cache_max_mb', Number(e.target.value) || 512)}
-                  className="w-[64px] bg-transparent border-0 text-right ef-mono text-[12px] font-bold text-[var(--text)] outline-none"
-                />
-                <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">MB</span>
-              </label>
               <Button size="sm" variant="outline" disabled={anyJobRunning} onClick={() => void triggerScan(true, false)}>
-                强制全量重扫
+                ↻ 强制全量重扫
               </Button>
               <Button size="sm" variant="outline" onClick={() => void clearCaches(true, false)}>
                 清理图像缓存
@@ -1660,7 +1867,7 @@ export function SettingsPage({
                 disabled={anyJobRunning || resettingScrape}
                 onClick={() => void handleResetScrape()}
               >
-                {resettingScrape ? '重置中...' : '重置刮削状态'}
+                {resettingScrape ? '重置中...' : '↻ 重置刮削状态'}
               </Button>
             </div>
             <div className="flex flex-col gap-2">

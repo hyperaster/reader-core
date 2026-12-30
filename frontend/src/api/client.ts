@@ -192,6 +192,42 @@ export interface SuwayomiSourcePref {
   entry_values?: string[];
 }
 
+export type SuwayomiFilterType =
+  | 'HeaderFilter'
+  | 'SeparatorFilter'
+  | 'CheckBoxFilter'
+  | 'TriStateFilter'
+  | 'TextFilter'
+  | 'SelectFilter'
+  | 'SortFilter'
+  | 'GroupFilter';
+
+export type SuwayomiTriState = 'IGNORE' | 'INCLUDE' | 'EXCLUDE';
+
+export interface SuwayomiSortValue {
+  index: number;
+  ascending: boolean;
+}
+
+export interface SuwayomiSourceFilter {
+  position: number;
+  type: SuwayomiFilterType;
+  name: string;
+  default?: boolean | number | string | SuwayomiTriState | SuwayomiSortValue | null;
+  values?: string[];
+  filters?: SuwayomiSourceFilter[];
+}
+
+export interface SuwayomiFilterChange {
+  position: number;
+  checkBoxState?: boolean;
+  triState?: SuwayomiTriState;
+  textState?: string;
+  selectState?: number;
+  sortState?: SuwayomiSortValue;
+  groupChange?: SuwayomiFilterChange;
+}
+
 export interface CloudBookItem {
   source_id: string;
   source_name?: string;
@@ -206,6 +242,68 @@ export interface CloudBookItem {
 
 export type CloudBook = CloudBookItem;
 
+export interface SourceMangaItem extends CloudBookItem {
+  status?: string;
+  genres?: string[];
+}
+
+export type ShelfScope = 'local' | 'cloud';
+
+export type CloudProgressStatus = 'unread' | 'reading' | 'completed';
+
+export interface CloudDetailTarget {
+  sourceId: string;
+  remoteId: string;
+  sourceName?: string;
+  title?: string;
+  coverUrl?: string;
+  author?: string;
+  backLabel?: string;
+  shelfItemId?: number;
+  unreadCount?: number;
+}
+
+export type DictLang = 'zh' | 'en' | 'ja';
+
+export interface DictEntrySection {
+  label: string;
+  pos?: string;
+  items: string[];
+}
+
+export interface DictLookupEntry {
+  headword: string;
+  reading?: string;
+  pitch?: string;
+  pos?: string;
+  source_name?: string;
+  sections: DictEntrySection[];
+}
+
+export interface DictLookupResponse {
+  ok: boolean;
+  query: string;
+  lang: DictLang;
+  installed: boolean;
+  matched_word: string;
+  lemma: string;
+  entries: DictLookupEntry[];
+}
+
+export interface DictPackStatus {
+  lang: DictLang;
+  label: string;
+  state: 'idle' | 'downloading' | 'building' | 'ready' | 'error';
+  installed: boolean;
+  progress_pct: number;
+  stage: string;
+  entry_count: number;
+  size_bytes: number;
+  updated_at: number;
+  error: string;
+  sources: string;
+}
+
 export interface CloudProgressItem {
   id?: number;
   source_id: string;
@@ -218,6 +316,7 @@ export interface CloudProgressItem {
   page_index: number;
   total_pages: number;
   updated_at: number;
+  status?: CloudProgressStatus;
 }
 
 export interface AggregateSourceResult {
@@ -247,6 +346,7 @@ export interface ShelfGroup {
   id: number;
   name: string;
   sort_order: number;
+  scope?: ShelfScope;
 }
 
 export interface ShelfItem {
@@ -273,7 +373,7 @@ export interface ShelfItem {
   prog_chapter_title?: string;
   prog_page_index?: number;
   prog_total_pages?: number;
-  prog_status?: string;
+  prog_status?: CloudProgressStatus;
 }
 
 export interface BookmarkItem {
@@ -416,6 +516,33 @@ async function req<T>(url: string, init?: RequestInit): Promise<T> {
   return data as T;
 }
 
+function isAbortSignal(value: unknown): value is AbortSignal {
+  return typeof value === 'object' && value !== null && typeof (value as AbortSignal).aborted === 'boolean';
+}
+
+export interface ShelvesResponse {
+  ok: boolean;
+  default_shelf_id: number;
+  default_local_shelf_id?: number;
+  default_cloud_shelf_id?: number;
+  shelves: ShelfGroup[];
+  items: ShelfItem[];
+}
+
+function resolveShelvesArgs(
+  signalOrOpts?: AbortSignal | { scope?: ShelfScope; signal?: AbortSignal },
+): { signal?: AbortSignal; query: string } {
+  let scope: ShelfScope | undefined;
+  let signal: AbortSignal | undefined;
+  if (isAbortSignal(signalOrOpts)) {
+    signal = signalOrOpts;
+  } else if (signalOrOpts) {
+    scope = signalOrOpts.scope;
+    signal = signalOrOpts.signal;
+  }
+  return { signal, query: scope ? `?scope=${encodeURIComponent(scope)}` : '' };
+}
+
 export const api = {
   // Auth
   me: () => req<{ authenticated: boolean; setup_required: boolean; version: string; user?: User }>('/api/auth/me'),
@@ -516,13 +643,37 @@ export const api = {
   saveProgress: (payload: Record<string, unknown>) =>
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
+  // EPUB Offline Dictionary
+  lookupDict: (
+    params: { word: string; lang?: 'auto' | DictLang; candidates?: string[] },
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams({ word: params.word });
+    if (params.lang) sp.set('lang', params.lang);
+    if (params.candidates && params.candidates.length > 0) sp.set('candidates', params.candidates.join(','));
+    return req<DictLookupResponse>(`/api/reader/dict/lookup?${sp.toString()}`, { signal });
+  },
+  dictStatus: (signal?: AbortSignal) =>
+    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/reader/dict/status', { signal }),
+
   // Shelves
-  shelves: (signal?: AbortSignal) =>
-    req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves', { signal }),
-  listShelves: (signal?: AbortSignal) =>
-    req<{ ok: boolean; default_shelf_id: number; shelves: ShelfGroup[]; items: ShelfItem[] }>('/api/shelves', { signal }),
-  createShelf: (name: string) =>
-    req<{ ok: boolean; shelf: ShelfGroup }>('/api/shelves', { method: 'POST', body: JSON.stringify({ name }) }),
+  shelves: (signalOrOpts?: AbortSignal | { scope?: ShelfScope; signal?: AbortSignal }) => {
+    const { signal, query } = resolveShelvesArgs(signalOrOpts);
+    return req<ShelvesResponse>(`/api/shelves${query}`, { signal });
+  },
+  getShelves: (signalOrOpts?: AbortSignal | { scope?: ShelfScope; signal?: AbortSignal }) => {
+    const { signal, query } = resolveShelvesArgs(signalOrOpts);
+    return req<ShelvesResponse>(`/api/shelves${query}`, { signal });
+  },
+  listShelves: (signalOrOpts?: AbortSignal | { scope?: ShelfScope; signal?: AbortSignal }) => {
+    const { signal, query } = resolveShelvesArgs(signalOrOpts);
+    return req<ShelvesResponse>(`/api/shelves${query}`, { signal });
+  },
+  createShelf: (name: string, scope: ShelfScope = 'local') =>
+    req<{ ok: boolean; shelf: ShelfGroup }>('/api/shelves', {
+      method: 'POST',
+      body: JSON.stringify({ name, scope }),
+    }),
   renameShelf: (id: number, name: string) =>
     req<{ ok: boolean; shelf: ShelfGroup }>(`/api/shelves/${id}`, { method: 'PUT', body: JSON.stringify({ name }) }),
   deleteShelf: (id: number) => req<{ ok: boolean }>(`/api/shelves/${id}`, { method: 'DELETE' }),
@@ -555,10 +706,49 @@ export const api = {
       { signal },
     );
   },
+  listCloudProgress: (
+    params: {
+      source_id?: string;
+      remote_id?: string;
+      status?: CloudProgressStatus;
+      limit?: number;
+      offset?: number;
+    } = {},
+    signal?: AbortSignal,
+  ) => {
+    const sp = new URLSearchParams();
+    if (params.source_id) sp.set('source_id', params.source_id);
+    if (params.remote_id) sp.set('remote_id', params.remote_id);
+    if (params.status) sp.set('status', params.status);
+    if (params.limit !== undefined && params.limit !== null) sp.set('limit', String(params.limit));
+    if (params.offset !== undefined && params.offset !== null) sp.set('offset', String(params.offset));
+    const qs = sp.toString();
+    return req<{
+      ok?: boolean;
+      items: CloudProgressItem[];
+      total?: number;
+      counts?: { reading: number; completed: number };
+    }>(`/api/cloud/progress${qs ? `?${qs}` : ''}`, { signal });
+  },
   saveCloudProgress: (
-    payload: Partial<CloudProgressItem> & { source_id: string; remote_id: string },
+    payload: Partial<CloudProgressItem> & {
+      source_id: string;
+      remote_id: string;
+      status?: CloudProgressStatus;
+    },
   ) =>
     req<{ ok: boolean; item?: CloudProgressItem }>('/api/cloud/progress', {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+  updateCloudProgressStatus: (payload: {
+    source_id: string;
+    remote_id: string;
+    status: CloudProgressStatus;
+    title?: string;
+    cover_url?: string;
+  }) =>
+    req<{ ok: boolean; item?: CloudProgressItem | null }>('/api/cloud/progress/status', {
       method: 'PUT',
       body: JSON.stringify(payload),
     }),
@@ -602,6 +792,20 @@ export const api = {
     req<{ ok: boolean; detail: CloudBookItem }>(
       `/api/sources/${encodeURIComponent(id)}/detail?remote_id=${encodeURIComponent(remoteId)}`,
       { signal },
+    ),
+  sourceFilters: (id: string, signal?: AbortSignal) =>
+    req<{ ok: boolean; filters: SuwayomiSourceFilter[] }>(
+      `/api/sources/${encodeURIComponent(id)}/filters`,
+      { signal },
+    ),
+  sourceFilterSearch: (
+    id: string,
+    payload: { page?: number; query?: string; filters?: SuwayomiFilterChange[] },
+    signal?: AbortSignal,
+  ) =>
+    req<{ ok: boolean; items: SourceMangaItem[]; has_more: boolean }>(
+      `/api/sources/${encodeURIComponent(id)}/search`,
+      { method: 'POST', body: JSON.stringify(payload), signal },
     ),
   sourceChapters: (id: string, remoteId: string, signal?: AbortSignal) =>
     req<{ ok: boolean; chapters: CloudChapterItem[] }>(
@@ -694,6 +898,19 @@ export const api = {
       `/api/admin/suwayomi/sources/${encodeURIComponent(sourceId)}/preferences`,
       { method: 'PUT', body: JSON.stringify({ position, change }) },
     ),
+
+  // EPUB Offline Dictionary Admin
+  adminDictStatus: (signal?: AbortSignal) =>
+    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/admin/dict/status', { signal }),
+  adminDictDownload: (lang: DictLang | 'all') =>
+    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/admin/dict/download', {
+      method: 'POST',
+      body: JSON.stringify({ lang }),
+    }),
+  adminDictDelete: (lang: DictLang) =>
+    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>(`/api/admin/dict/${lang}`, {
+      method: 'DELETE',
+    }),
 
   // Downloads & Admin Tools
   bookDownloadUrl: (bookId: number, chapterId?: number): string =>

@@ -543,6 +543,17 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
         if res is not None:
             return res
 
+        try:
+            from . import dict_routes
+        except ImportError:
+            dict_routes = None
+        if dict_routes is not None:
+            res = dict_routes.handle_dict_routes(
+                method, path, qs, req_headers, body, user
+            )
+            if res is not None:
+                return res
+
         # 2. Current User Account & Preferences
         if method == "PUT" and path == "/api/auth/username":
             data = _parse_json(body)
@@ -1323,32 +1334,47 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         # 5. Unified Bookshelf Endpoints (Per-User Isolated)
         if method == "GET" and path == "/api/shelves":
-            default_sid = db.ensure_default_shelf(uid)
+            default_local_sid = db.ensure_default_shelf(uid, "local")
+            default_cloud_sid = db.ensure_default_shelf(uid, "cloud")
+            scope_filter = _q1(qs, "scope", "").strip().lower()
+            if scope_filter and scope_filter not in ("local", "cloud"):
+                return err_resp("scope 必须为 local 或 cloud", 400)
             conn = db.get_conn()
+            shelf_sql = "SELECT * FROM shelves WHERE user_id = ?"
+            shelf_params: list[Any] = [uid]
+            if scope_filter:
+                shelf_sql += " AND scope = ?"
+                shelf_params.append(scope_filter)
+            shelf_sql += " ORDER BY sort_order ASC, id ASC"
             shelves = [
                 dict(r)
-                for r in conn.execute(
-                    "SELECT * FROM shelves WHERE user_id = ? ORDER BY sort_order ASC, id ASC", (uid,)
-                ).fetchall()
+                for r in conn.execute(shelf_sql, shelf_params).fetchall()
             ]
-            items_rows = conn.execute(
-                """
+            item_sql = """
                 SELECT si.*,
+                       s.scope AS shelf_scope,
                        b.title AS local_title, b.author AS local_author, b.kind AS local_kind,
                        b.format AS local_format, b.chapter_count AS local_chapters, b.page_count AS local_pages,
                        b.rating_age AS local_rating, b.lang AS local_lang, b.updated_at AS local_updated_at,
-                       p.chapter_title AS prog_chapter_title,
-                       p.page_index AS prog_page_index,
-                       p.total_pages AS prog_total_pages,
-                       p.status AS prog_status
+                       COALESCE(cp.chapter_title, p.chapter_title) AS prog_chapter_title,
+                       COALESCE(cp.page_index, p.page_index) AS prog_page_index,
+                       COALESCE(cp.total_pages, p.total_pages) AS prog_total_pages,
+                       COALESCE(cp.status, p.status) AS prog_status
                 FROM shelf_items si
+                JOIN shelves s ON s.id = si.shelf_id AND s.user_id = si.user_id
                 LEFT JOIN books b ON b.id = si.book_id
                 LEFT JOIN user_progress p ON p.book_id = si.book_id AND p.user_id = si.user_id
+                LEFT JOIN cloud_progress cp ON cp.user_id = si.user_id
+                    AND cp.source_id = si.cloud_source_id
+                    AND cp.remote_id = si.cloud_remote_id
                 WHERE si.user_id = ?
-                ORDER BY si.added_at DESC
-                """,
-                (uid,),
-            ).fetchall()
+            """
+            item_params: list[Any] = [uid]
+            if scope_filter:
+                item_sql += " AND s.scope = ?"
+                item_params.append(scope_filter)
+            item_sql += " ORDER BY si.added_at DESC"
+            items_rows = conn.execute(item_sql, item_params).fetchall()
             items = []
             for r in items_rows:
                 d = dict(r)
@@ -1368,24 +1394,35 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     else:
                         d["cover_url"] = raw_cov
                 items.append(d)
-            return json_resp({"ok": True, "default_shelf_id": default_sid, "shelves": shelves, "items": items})
+            return json_resp(
+                {
+                    "ok": True,
+                    "default_shelf_id": default_local_sid,
+                    "default_local_shelf_id": default_local_sid,
+                    "default_cloud_shelf_id": default_cloud_sid,
+                    "shelves": shelves,
+                    "items": items,
+                }
+            )
 
         if method == "POST" and path == "/api/shelves":
             data = _parse_json(body)
             name = str(data.get("name") or "").strip()
+            scope = "cloud" if str(data.get("scope") or "").strip().lower() == "cloud" else "local"
             if not name or len(name) > 40:
                 return err_resp("书架名称不能为空且不超过 40 字")
             now = int(time.time())
             with db.write_tx() as conn:
                 dup = conn.execute(
-                    "SELECT 1 FROM shelves WHERE user_id = ? AND name = ?",
-                    (uid, name),
+                    "SELECT 1 FROM shelves WHERE user_id = ? AND scope = ? AND name = ?",
+                    (uid, scope, name),
                 ).fetchone()
                 if dup:
                     return err_resp("书架名称已存在", 409)
                 cur = conn.execute(
-                    "INSERT INTO shelves (user_id, name, sort_order, created_at) VALUES (?, ?, 10, ?)",
-                    (uid, name, now),
+                    "INSERT INTO shelves (user_id, name, scope, sort_order, created_at) "
+                    "VALUES (?, ?, ?, 10, ?)",
+                    (uid, name, scope, now),
                 )
                 row = conn.execute("SELECT * FROM shelves WHERE id = ?", (int(cur.lastrowid),)).fetchone()
             return json_resp({"ok": True, "shelf": dict(row)})
@@ -1398,34 +1435,50 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             if not name or len(name) > 40:
                 return err_resp("书架名称不能为空且不超过 40 字")
             with db.write_tx() as conn:
+                existing = conn.execute(
+                    "SELECT scope FROM shelves WHERE id = ? AND user_id = ?",
+                    (sid, uid),
+                ).fetchone()
+                if not existing:
+                    return err_resp("书架分组不存在", 404)
+                scope = str(existing["scope"] or "local")
                 dup = conn.execute(
-                    "SELECT 1 FROM shelves WHERE user_id = ? AND name = ? AND id != ?",
-                    (uid, name, sid),
+                    "SELECT 1 FROM shelves WHERE user_id = ? AND scope = ? AND name = ? AND id != ?",
+                    (uid, scope, name, sid),
                 ).fetchone()
                 if dup:
                     return err_resp("书架名称已存在", 409)
-                cur = conn.execute(
+                conn.execute(
                     "UPDATE shelves SET name = ? WHERE id = ? AND user_id = ?",
                     (name, sid, uid),
                 )
-                if cur.rowcount == 0:
-                    return err_resp("书架分组不存在", 404)
                 row = conn.execute("SELECT * FROM shelves WHERE id = ?", (sid,)).fetchone()
             return json_resp({"ok": True, "shelf": dict(row)})
 
         if m and method == "DELETE":
             sid = int(m.group(1))
-            default_sid = db.ensure_default_shelf(uid)
+            shelf = db.get_conn().execute(
+                "SELECT scope FROM shelves WHERE id = ? AND user_id = ?",
+                (sid, uid),
+            ).fetchone()
+            if not shelf:
+                return err_resp("书架分组不存在", 404)
+            scope = "cloud" if str(shelf["scope"] or "") == "cloud" else "local"
+            default_sid = db.ensure_default_shelf(uid, scope)
             if sid == default_sid:
                 return err_resp("默认书架不可删除", 400)
             keep_items = _q1(qs, "delete_items", "") in ("1", "true", "yes")
             with db.write_tx() as conn:
                 owned = conn.execute(
-                    "SELECT 1 FROM shelves WHERE id = ? AND user_id = ?", (sid, uid)
+                    "SELECT 1 FROM shelves WHERE id = ? AND user_id = ? AND scope = ?",
+                    (sid, uid, scope),
                 ).fetchone()
                 if not owned:
                     return err_resp("书架分组不存在", 404)
-                cnt = conn.execute("SELECT COUNT(1) AS c FROM shelves WHERE user_id = ?", (uid,)).fetchone()["c"]
+                cnt = conn.execute(
+                    "SELECT COUNT(1) AS c FROM shelves WHERE user_id = ? AND scope = ?",
+                    (uid, scope),
+                ).fetchone()["c"]
                 if cnt <= 1:
                     return err_resp("至少保留一个书架分组", 400)
                 if not keep_items:
@@ -1473,11 +1526,17 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "POST" and path == "/api/shelves/items":
             data = _parse_json(body)
-            shelf_id = int(data.get("shelf_id") or 0) or db.ensure_default_shelf(uid)
-            srow = db.get_conn().execute("SELECT id FROM shelves WHERE id = ? AND user_id = ?", (shelf_id, uid)).fetchone()
+            itype = "cloud" if str(data.get("item_type") or "").strip().lower() == "cloud" else "local"
+            target_scope = "cloud" if itype == "cloud" else "local"
+            shelf_id = int(data.get("shelf_id") or 0) or db.ensure_default_shelf(uid, target_scope)
+            srow = db.get_conn().execute(
+                "SELECT id, scope FROM shelves WHERE id = ? AND user_id = ?",
+                (shelf_id, uid),
+            ).fetchone()
             if not srow:
                 return err_resp("目标书架不存在", 404)
-            itype = str(data.get("item_type") or "local")
+            if str(srow["scope"] or "") != target_scope:
+                return err_resp("本地作品与云端作品不可混放书架", 400)
             now = int(time.time())
             with db.write_tx() as conn:
                 if itype == "local":
@@ -1554,10 +1613,14 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             if "shelf_id" in data:
                 target_shelf = int(data.get("shelf_id") or 0)
                 srow = db.get_conn().execute(
-                    "SELECT id FROM shelves WHERE id = ? AND user_id = ?", (target_shelf, uid)
+                    "SELECT id, scope FROM shelves WHERE id = ? AND user_id = ?",
+                    (target_shelf, uid),
                 ).fetchone()
                 if not srow:
                     return err_resp("目标书架不存在", 404)
+                item_scope = "cloud" if str(current["item_type"] or "") == "cloud" else "local"
+                if str(srow["scope"] or "") != item_scope:
+                    return err_resp("本地作品与云端作品不可混放书架", 400)
                 updates.append("shelf_id = ?")
                 params.append(target_shelf)
             if "track_updates" in data:
