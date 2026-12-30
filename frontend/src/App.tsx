@@ -52,7 +52,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.2.6');
+  const [version, setVersion] = useState('0.2.7');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -96,7 +96,7 @@ function ReaderHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.2.6');
+      setVersion(res.version || '0.2.7');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);

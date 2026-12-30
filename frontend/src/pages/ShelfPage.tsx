@@ -623,43 +623,43 @@ export function ShelfPage({
           placeholder="在当前书架中搜索书名或作者..."
           prefix="SHELF >"
         />
-        <OptionGroup<'all' | 'local' | 'cloud' | 'updated'>
-          size="md"
-          value={sourceFilter}
-          onChange={setSourceFilter}
-          options={[
-            { value: 'all', label: '全部' },
-            { value: 'local', label: '本地' },
-            { value: 'cloud', label: '云端' },
-            { value: 'updated', label: '有更新' },
-          ]}
-        />
+        {cloudEnabled && (
+          <OptionGroup<'all' | 'local' | 'cloud' | 'updated'>
+            size="md"
+            value={sourceFilter}
+            onChange={setSourceFilter}
+            options={[
+              { value: 'all', label: '全部' },
+              { value: 'local', label: '本地' },
+              { value: 'cloud', label: '云端' },
+              { value: 'updated', label: '有更新' },
+            ]}
+          />
+        )}
       </div>
 
       <Panel
         idx="SHF"
         title={panelTitle}
         headRight={
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center justify-end gap-1.5">
             {!isProgressTab && cloudEnabled && activeShelfHasCloud && (
               <Button size="sm" variant="topbar" disabled={checking} onClick={() => void checkUpdates()}>
                 {checking ? '检查中...' : '↻ 检查更新'}
               </Button>
             )}
-            {!isProgressTab && (
-              <Button
-                size="sm"
-                variant={batchMode ? 'danger' : 'topbar'}
-                onClick={() => {
-                  setBatchMode(m => {
-                    if (m) setSelectedIds(new Set());
-                    return !m;
-                  });
-                }}
-              >
-                {batchMode ? '取消多选' : '批量移出'}
-              </Button>
-            )}
+            <Button
+              size="sm"
+              variant={batchMode ? 'danger' : 'topbar'}
+              onClick={() => {
+                setBatchMode(m => {
+                  if (m) setSelectedIds(new Set());
+                  return !m;
+                });
+              }}
+            >
+              {batchMode ? '取消多选' : '批量移出'}
+            </Button>
             {activeCustom && (
               <>
                 <Button
@@ -681,12 +681,12 @@ export function ShelfPage({
         }
         bodyClassName="p-0"
       >
-        {batchMode && !isProgressTab && (
+        {batchMode && (
           <div className="ef-anim-page flex items-center justify-between gap-2.5 px-4 py-2.5 bg-[var(--surface-2)] border-b border-[var(--border)] flex-wrap">
             <span className="ef-mono text-[12px] font-extrabold text-[var(--accent-tag-fg)]">
               已选 {selectedIds.size} 项
             </span>
-            <div className="flex gap-1.5 items-center">
+            <div className="flex gap-1.5 items-center flex-wrap">
               <Button
                 variant="outline"
                 size="sm"
@@ -904,9 +904,9 @@ export function ShelfPage({
                       <div className="text-[11.5px] text-[var(--text-2)] truncate">
                         {it.author || (it.item_type === 'cloud' ? it.cloud_source_id : '本地馆藏')}
                       </div>
-                      <div className="mt-auto pt-1.5 border-t border-[var(--border)] flex items-center justify-between gap-1.5">
+                      <div className="mt-auto pt-1.5 border-t border-[var(--border)] flex flex-wrap items-center justify-between gap-1.5">
                         <span className="ef-mono text-[10px] font-bold text-[var(--text-3)]">{statusText}</span>
-                        <div className="flex items-center gap-1.5">
+                        <div className="flex flex-wrap items-center gap-1.5 min-w-0 max-w-full">
                           {shelves.length > 1 && (
                             <Dropdown
                               size="sm"
@@ -919,7 +919,7 @@ export function ShelfPage({
                                 }
                               }}
                               options={shelves.map(g => ({ value: String(g.id), label: g.name }))}
-                              className="!w-auto [&>button]:!h-[28px] [&>button]:!px-2 [&>button]:!text-[10.5px]"
+                              className="!w-auto max-w-full [&>button]:!h-[28px] [&>button]:!px-2 [&>button]:!text-[10.5px]"
                             />
                           )}
                           <button

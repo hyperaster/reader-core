@@ -489,7 +489,10 @@ export function BookDetailPage({
       className="ef-anim-page fixed inset-0 z-[150] w-screen h-[100dvh] bg-[var(--bg)] flex flex-col overflow-hidden"
     >
       {/* Tactical Single-Line Topbar (aligned with VOICE HUB WorkDetailPage) */}
-      <div className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 sm:px-4 sm:py-2.5 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] border-t-[3px] border-t-[#f3c704] flex-nowrap">
+      <div
+        className="shrink-0 flex items-center justify-between gap-2 px-2.5 py-2 sm:px-4 sm:py-2.5 bg-[var(--panel-head-bg)] text-[var(--panel-head-fg)] border-b border-[var(--panel-head-border)] border-t-[3px] border-t-[#f3c704] flex-nowrap"
+        style={{ paddingTop: 'calc(8px + env(safe-area-inset-top))' }}
+      >
         <div className="flex items-center gap-1.5 sm:gap-2 min-w-0 overflow-hidden flex-nowrap">
           <Button
             variant="topbar"
@@ -505,7 +508,7 @@ export function BookDetailPage({
             }}
             className="!px-2.5 sm:!px-3 !py-1 !text-[11.5px] sm:!text-[12px]"
           >
-            ← 返回馆藏
+            ← 返回<span className="hidden sm:inline">馆藏</span>
           </Button>
           <span className="ef-mono text-[11px] sm:text-[12px] font-extrabold px-1.5 sm:px-2 py-0.5 bg-[#f3c704] text-[#181a1f] whitespace-nowrap shrink-0">
             {fmtBadge}
@@ -791,7 +794,7 @@ export function BookDetailPage({
       <div
         ref={scrollRef}
         onScroll={handleBodyScroll}
-        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 pt-3 pb-16 sm:px-[22px] sm:pt-4"
+        className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden overscroll-contain px-3 pt-3 pb-[calc(64px+env(safe-area-inset-bottom))] sm:px-[22px] sm:pt-4"
       >
         {loading && !book ? (
           <div className="py-12 text-center ef-mono text-[12px] text-[var(--text-3)]">
@@ -837,8 +840,17 @@ export function BookDetailPage({
                     setTocQuery('');
                     setTocOrder('asc');
                     window.setTimeout(() => {
+                      const container = scrollRef.current;
                       const el = document.getElementById(`detail-chapter-${lastReadChapterIndex}`);
-                      el?.scrollIntoView({ block: 'center', behavior: 'smooth' });
+                      if (container && el) {
+                        const cRect = container.getBoundingClientRect();
+                        const eRect = el.getBoundingClientRect();
+                        const target =
+                          container.scrollTop +
+                          (eRect.top - cRect.top) -
+                          (container.clientHeight - eRect.height) / 2;
+                        container.scrollTo({ top: Math.max(0, target), behavior: 'smooth' });
+                      }
                     }, 0);
                   }}
                 >
@@ -877,7 +889,7 @@ export function BookDetailPage({
                           startReading(item.index, 0);
                         }
                       }}
-                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 border cursor-pointer min-w-0 transition-colors ${
+                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 min-h-[42px] sm:min-h-0 border cursor-pointer min-w-0 transition-colors ${
                         isLast
                           ? 'border-[var(--accent-ui)] border-l-[3px] bg-[var(--accent-dim)]'
                           : 'bg-[var(--surface)] border-[var(--border)] hover:border-[var(--accent-ui)] hover:bg-[var(--surface-2)]'
@@ -927,7 +939,7 @@ export function BookDetailPage({
                           else startReading(idx, isLast ? book.progress?.page_index || 0 : 0);
                         }
                       }}
-                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 border cursor-pointer min-w-0 transition-colors ${
+                      className={`ef-pressable flex items-center gap-2.5 px-3 py-2 min-h-[42px] sm:min-h-0 border cursor-pointer min-w-0 transition-colors ${
                         isLast
                           ? 'border-[var(--accent-ui)] border-l-[3px] bg-[var(--accent-dim)]'
                           : 'bg-[var(--surface)] border-[var(--border)] hover:border-[var(--accent-ui)] hover:bg-[var(--surface-2)]'

@@ -125,14 +125,6 @@ export interface LibraryStats {
   scrape?: ScrapeStatus;
 }
 
-export interface SourceConfigField {
-  key: string;
-  label: string;
-  type?: 'text' | 'password' | 'select';
-  hint?: string;
-  options?: { value: string; label: string }[];
-}
-
 export interface SourceItem {
   id: string;
   name: string;
@@ -295,16 +287,6 @@ export interface BookmarkItem {
   scroll_pct: number;
   label: string;
   created_at: number;
-}
-
-export interface SourceFilterOption {
-  value: string;
-  label: string;
-}
-
-export interface SourceFiltersMeta {
-  categories: SourceFilterOption[];
-  sorts: SourceFilterOption[];
 }
 
 export type ImageReaderMode = 'single' | 'spread' | 'webtoon' | 'webtoon_gap';
@@ -472,8 +454,6 @@ export const api = {
   },
   bookDetail: (id: number, signal?: AbortSignal) =>
     req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`, { signal }),
-  getBook: (id: number, signal?: AbortSignal) =>
-    req<{ ok: boolean; book: BookItem; chapters: ChapterItem[] }>(`/api/library/books/${id}`, { signal }),
   updateBookStatus: (id: number, status: 'unread' | 'reading' | 'completed') =>
     req<{ ok: boolean; progress: ProgressInfo | null }>(`/api/library/books/${id}/status`, {
       method: 'PUT',
@@ -521,14 +501,6 @@ export const api = {
       { signal },
     ),
   ebookSearch: (bookId: number, q: string, chapterId?: number, signal?: AbortSignal) => {
-    const sp = new URLSearchParams({ q });
-    if (chapterId) sp.set('chapter_id', String(chapterId));
-    return req<{
-      ok: boolean;
-      hits: { chapter_index: number; chapter_title: string; paragraph_index: number; snippet: string }[];
-    }>(`/api/reader/ebook/${bookId}/search?${sp.toString()}`, { signal });
-  },
-  searchEbook: (bookId: number, q: string, chapterId?: number, signal?: AbortSignal) => {
     const sp = new URLSearchParams({ q });
     if (chapterId) sp.set('chapter_id', String(chapterId));
     return req<{
@@ -618,40 +590,6 @@ export const api = {
     });
     return req<{ ok: boolean; items: CloudBookItem[]; has_more?: boolean }>(
       `/api/sources/${encodeURIComponent(id)}/${kind}?${sp.toString()}`,
-      { signal: resolvedSignal },
-    );
-  },
-  sourceSearch: (
-    id: string,
-    q: string,
-    pageOrSignal: number | AbortSignal = 1,
-    extraOrSignal: Record<string, string> | AbortSignal = {},
-    signal?: AbortSignal,
-  ) => {
-    let page = 1;
-    let extra: Record<string, string> = {};
-    let resolvedSignal = signal;
-    if (typeof pageOrSignal === 'number') {
-      page = pageOrSignal;
-    } else {
-      resolvedSignal = pageOrSignal;
-    }
-    if (
-      typeof extraOrSignal === 'object' &&
-      extraOrSignal !== null &&
-      typeof (extraOrSignal as AbortSignal).aborted === 'boolean'
-    ) {
-      resolvedSignal = extraOrSignal as AbortSignal;
-    } else {
-      extra = extraOrSignal as Record<string, string>;
-    }
-    const sp = new URLSearchParams({ page: String(page) });
-    if (q) sp.set('q', q);
-    Object.entries(extra).forEach(([k, v]) => {
-      if (v) sp.set(k, v);
-    });
-    return req<{ ok: boolean; items: CloudBookItem[]; has_more?: boolean }>(
-      `/api/sources/${encodeURIComponent(id)}/search?${sp.toString()}`,
       { signal: resolvedSignal },
     );
   },
@@ -756,7 +694,6 @@ export const api = {
   bookDownloadUrl: (bookId: number, chapterId?: number): string =>
     `/api/library/books/${bookId}/download${chapterId ? `?chapter_id=${chapterId}` : ''}`,
   getDiagnostics: () => req<DiagnosticsInfo>('/api/admin/diagnostics'),
-  backupUrl: (): string => '/api/admin/backup',
   exportUserData: () => req<Record<string, unknown>>('/api/auth/export'),
   importUserData: (payload: Record<string, unknown>) =>
     req<{ ok: boolean; imported?: Record<string, number> }>('/api/auth/import', {

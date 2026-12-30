@@ -259,10 +259,10 @@ export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onN
         <HeroBanner kicker="SYS.MODULE // SUWAYOMI CLOUD KERNEL" title="云端书源"
           desc="由 Suwayomi 内核驱动的云端漫画书库，兼容 Tachiyomi / Mihon 扩展仓库与本地 APK 扩展。"
           actions={isAdmin ? (
-            <>
+            <div className="flex flex-wrap items-center gap-2 max-w-full">
               <OptionGroup<'sources' | 'extensions'> value={viewTab} onChange={setViewTab} options={[{ value: 'sources', label: '已装书源' }, { value: 'extensions', label: '扩展商店' }]} />
               <Button variant="outline" disabled={reloading} onClick={() => void refresh()}>{reloading ? '刷新中...' : '刷新'}</Button>
-            </>
+            </div>
           ) : undefined} />
       )}
       {isBusy && kernel && (
@@ -334,8 +334,8 @@ export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onN
                   onClear={() => { setAggQuery(''); aggSeqRef.current += 1; setAggSearching(false); setAggSubmittedQuery(''); setAggResults([]); }}
                   onEnter={() => void runAggSearch()} placeholder="跨书源聚合搜索漫画标题..." prefix="ALL SRC >" />
                 <Dropdown value={aggLang} active={aggLang !== ''} onChange={v => { setAggLang(v); if (aggSubmittedQuery) void runAggSearch(aggSubmittedQuery, v); }}
-                  options={LANG_OPTIONS} className="w-[142px] shrink-0" />
-                <Button variant="accent" disabled={aggSearching || !aggQuery.trim()} onClick={() => void runAggSearch()}>{aggSearching ? '搜索中...' : '搜索'}</Button>
+                  options={LANG_OPTIONS} className="w-full sm:w-[142px] shrink-0" />
+                <Button variant="accent" className="w-full sm:w-auto" disabled={aggSearching || !aggQuery.trim()} onClick={() => void runAggSearch()}>{aggSearching ? '搜索中...' : '搜索'}</Button>
               </div>
               {aggSearching && aggResults.length === 0 && <div className="py-5 text-center ef-mono text-[12px] text-[var(--text-3)]">正在并发搜索「{aggSubmittedQuery}」...</div>}
               {!aggSearching && aggSubmittedQuery && aggResults.length === 0 && <div className="py-5 text-center text-[12.5px] text-[var(--text-3)] border border-dashed border-[var(--border-strong)]">未找到与「{aggSubmittedQuery}」匹配的作品</div>}
@@ -414,17 +414,17 @@ export function SourcesPage({ userId, isAdmin, onOpenReader, onShelfChanged, onN
                 </div>}
                 {cloudDetail && <div className="flex flex-wrap items-center gap-2">
                   {cloudProgress && <Button variant="accent" disabled={cloudChapters.length === 0} onClick={() => openCloudReader(cloudDetail, cloudChapters, resumeIndex)}>继续阅读</Button>}
-                  {shelfGroups.length > 0 && <Dropdown size="sm" value={selectedShelfId} onChange={setTargetShelfId} options={shelfGroups.map(g => ({ value: String(g.id), label: g.name }))} className="w-auto min-w-[132px]" />}
+                  {shelfGroups.length > 0 && <Dropdown size="sm" value={selectedShelfId} onChange={setTargetShelfId} options={shelfGroups.map(g => ({ value: String(g.id), label: g.name }))} className="!w-full sm:!w-auto sm:min-w-[132px] max-w-full" />}
                   <Button variant="outline" disabled={addingToShelf || shelfGroups.length === 0} onClick={() => void addCloudToShelf()}>{addingToShelf ? '添加中...' : '加入书架'}</Button>
                 </div>}
               </div>
             </div>
             <div className="flex flex-col gap-2">
-              <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center justify-between gap-2 flex-wrap">
                 <span className="ef-mono text-[11px] font-bold text-[var(--text-2)]">CHAPTERS // 章节列表 ({cloudChapters.length})</span>
                 <Button size="sm" variant="outline" onClick={() => setChapterAsc(v => !v)}>{chapterAsc ? '章节：正序' : '章节：倒序'}</Button>
               </div>
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[300px] overflow-y-auto">
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-1.5 max-h-[min(300px,45dvh)] overflow-y-auto overscroll-contain">
                 {displayChapters.map(({ ch, idx }) => {
                   const isLastRead = Boolean(cloudProgress) && (cloudProgress?.chapter_index === idx || cloudProgress?.chapter_id === ch.remote_chapter_id);
                   return <button key={`${ch.remote_chapter_id}-${idx}`} type="button" onClick={() => { if (cloudDetail) openCloudReader(cloudDetail, cloudChapters, idx); }}

@@ -493,6 +493,25 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         # All remaining /api/* require valid session
         user = _current_user(req_headers)
+        is_opds_asset = method == "GET" and (
+            re.fullmatch(r"/api/library/books/\d+/download", path) is not None
+            or re.fullmatch(r"/api/library/cover/\d+", path) is not None
+        )
+        if not user and is_opds_asset:
+            from . import opds_routes
+
+            user = opds_routes._user_from_headers(req_headers)
+            if not user and str(req_headers.get("authorization", "")).lower().startswith("basic "):
+                resp = err_resp(
+                    "未登录或会话已过期",
+                    401,
+                    {"setup_required": not auth.has_any_user()},
+                )
+                resp.headers = {
+                    **(resp.headers or {}),
+                    "WWW-Authenticate": 'Basic realm="READER HUB OPDS"',
+                }
+                return resp
         if not user:
             return err_resp("未登录或会话已过期", 401, {"setup_required": not auth.has_any_user()})
 

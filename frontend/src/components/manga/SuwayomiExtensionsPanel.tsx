@@ -174,7 +174,7 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
             type="text" value={repoUrl} onChange={e => setRepoUrl(e.target.value)}
             onKeyDown={e => { if (e.key === 'Enter') void handleAddRepo(); }}
             placeholder="输入 Tachiyomi / Mihon 扩展仓库 index.min.json 链接..."
-            className="flex-1 min-w-[220px] h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none transition-colors focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] placeholder:text-[var(--text-3)]"
+            className="w-full sm:flex-1 sm:min-w-[220px] h-[36px] px-3 border border-[var(--border-strong)] bg-[var(--surface-2)] text-[var(--text)] text-[13px] outline-none transition-colors focus:border-[var(--accent-ui)] focus:bg-[var(--surface)] placeholder:text-[var(--text-3)]"
           />
           <Button variant="accent" disabled={addingRepo || !repoUrl.trim()} onClick={() => void handleAddRepo()}>
             {addingRepo ? '添加中...' : '添加仓库'}
@@ -219,7 +219,7 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
         <div className="flex flex-wrap items-center gap-2">
           <SearchBar value={q} onChange={setQ} placeholder="搜索扩展名称或包名..." />
           <OptionGroup<'all' | 'installed' | 'updates' | 'available'> size="md" value={statusFilter} onChange={setStatusFilter} options={STATUS_OPTIONS} />
-          <div className="w-[156px] shrink-0">
+          <div className="w-full sm:w-[156px] sm:shrink-0">
             <Dropdown value={langFilter} active={Boolean(langFilter)} onChange={setLangFilter} options={langOptions} />
           </div>
         </div>
@@ -252,7 +252,7 @@ export function SuwayomiExtensionsPanel({ onSourcesChanged }: SuwayomiExtensions
                         <div className="ef-mono text-[11px] text-[var(--text-3)] truncate mt-0.5" title={ext.pkg_name}>{ext.pkg_name}</div>
                       </div>
                     </div>
-                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end pl-[48px] sm:pl-0">
+                    <div className="flex items-center gap-1.5 shrink-0 flex-wrap justify-end pl-0">
                       {!ext.is_installed ? (
                         <Button size="sm" variant="accent" disabled={busy} onClick={() => void runExtensionAction(ext, 'install')}>安装</Button>
                       ) : (

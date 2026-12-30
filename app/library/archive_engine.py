@@ -42,6 +42,27 @@ def natural_sort_key(text: str) -> list[Any]:
     return out
 
 
+def filename_natural_sort_key(name: str) -> tuple[Any, ...]:
+    """Natural sort key for a file path that ignores the extension when ordering stems.
+
+    Separating the stem from its extension keeps a stem-first volume (e.g. ``Title.epub``)
+    before numbered siblings (``Title 2.epub``, ``Title2.epub``, ``Title-2.epub``) instead of
+    sorting by the raw filename where the extension's leading ``.`` compares after punctuation.
+    """
+    normalized = (name or "").replace("\\", "/")
+    parts = [seg for seg in normalized.split("/") if seg]
+    if not parts:
+        return ([], natural_sort_key(""), "")
+    dir_segs = parts[:-1]
+    base = parts[-1]
+    stem, ext = os.path.splitext(base)
+    return (
+        [natural_sort_key(seg) for seg in dir_segs],
+        natural_sort_key(stem.strip()),
+        ext.lower(),
+    )
+
+
 def extract_chapter_number(title: str, fallback: float = 0.0) -> float:
     text = title or ""
     # Prefer explicit chapter/volume markers; search each in textual order so "Vol. 2 第3卷" uses Vol. 2.
@@ -295,7 +316,7 @@ def _list_dir_images(root: Path, recursive: bool = False) -> list[str]:
         for entry in root.iterdir():
             if entry.is_file() and is_image_name(entry.name):
                 out.append(entry.name)
-    out.sort(key=natural_sort_key)
+    out.sort(key=filename_natural_sort_key)
     return out
 
 
@@ -319,7 +340,7 @@ def _list_7z_entries(path: Path) -> list[str]:
                     p = line[7:].strip().replace("\\", "/")
                     if p != str(path) and is_image_name(p):
                         entries.append(p)
-            entries.sort(key=natural_sort_key)
+            entries.sort(key=filename_natural_sort_key)
             return entries
     bsdtar = _find_bsdtar_bin()
     if bsdtar:
@@ -339,7 +360,7 @@ def _list_7z_entries(path: Path) -> list[str]:
                 for ln in proc.stdout.decode("utf-8", errors="ignore").splitlines()
                 if is_image_name(ln.strip())
             ]
-            entries.sort(key=natural_sort_key)
+            entries.sort(key=filename_natural_sort_key)
             return entries
     return []
 
@@ -361,7 +382,7 @@ def list_pages(path: Path, fmt: str) -> list[str]:
         try:
             with zipfile.ZipFile(path, "r") as zf:
                 pages = [n for n in zf.namelist() if not n.endswith("/") and is_image_name(n)]
-                pages.sort(key=natural_sort_key)
+                pages.sort(key=filename_natural_sort_key)
         except (zipfile.BadZipFile, OSError, RuntimeError):
             pages = []
     elif fmt in ("cb7", "7z", "cbr", "rar"):
@@ -375,7 +396,7 @@ def list_pages(path: Path, fmt: str) -> list[str]:
 
                 with rarfile.RarFile(str(path)) as rf:
                     pages = [n for n in rf.namelist() if not n.endswith("/") and is_image_name(n)]
-                    pages.sort(key=natural_sort_key)
+                    pages.sort(key=filename_natural_sort_key)
             except Exception:
                 pages = []
 

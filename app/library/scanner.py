@@ -885,7 +885,7 @@ def _scan_multi_volume_ebook_dir(
 ) -> str | None:
     rp = str(series_dir.resolve())
     seen_paths.add(rp)
-    ebook_files = sorted(ebook_files, key=lambda p: archive_engine.natural_sort_key(p.name))
+    ebook_files = sorted(ebook_files, key=lambda p: archive_engine.filename_natural_sort_key(p.name))
     mtimes = [series_dir.stat().st_mtime] + [f.stat().st_mtime for f in ebook_files]
     comp_mtime = max(mtimes)
     total_size = sum(f.stat().st_size for f in ebook_files)
@@ -1212,7 +1212,14 @@ def _parse_manga_multi_volume_group(
     collection: str = "",
 ) -> tuple[list[str], dict[str, Any] | None]:
     """Parse sibling volume directories (e.g. 第01巻..第05巻) into 1 multi-volume manga book."""
-    vol_items = sorted(vol_items, key=lambda x: archive_engine.natural_sort_key(x[2] or x[1]["title"]))
+    def _vol_sort_key(item: tuple[Path, dict[str, Any], str]) -> tuple[Any, ...]:
+        title_key = archive_engine.filename_natural_sort_key(item[1]["title"])
+        vlabel = item[2] or ""
+        if not vlabel:
+            return (0, title_key)
+        return (1, archive_engine.natural_sort_key(vlabel), title_key)
+
+    vol_items = sorted(vol_items, key=_vol_sort_key)
     first_parsed = vol_items[0][1]
     series_key = f"{first_parsed['lang']}|{first_parsed['author']}|{first_parsed['category']}|{base_title}"
     rp = f"{parent_dir.resolve()}::series::{series_key}"
@@ -1378,7 +1385,7 @@ def _scan_candidates(
 ) -> None:
     """Concurrently parse candidates under one verified root, then write in stable order in batches."""
     try:
-        entries = sorted(root.iterdir(), key=lambda p: archive_engine.natural_sort_key(p.name))
+        entries = sorted(root.iterdir(), key=lambda p: archive_engine.filename_natural_sort_key(p.name))
     except OSError as exc:
         stats["errors"].append(f"{root}: {exc}")
         return
@@ -1545,7 +1552,7 @@ def _walk_library(
         return
 
     try:
-        entries = sorted(root.iterdir(), key=lambda p: archive_engine.natural_sort_key(p.name))
+        entries = sorted(root.iterdir(), key=lambda p: archive_engine.filename_natural_sort_key(p.name))
     except OSError as exc:
         stats["errors"].append(f"{root}: {exc}")
         return

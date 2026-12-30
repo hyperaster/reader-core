@@ -1021,7 +1021,7 @@ export function SettingsPage({
                       </div>
                     </div>
 
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                       <Button
                         size="sm"
                         variant="outline"
@@ -1151,7 +1151,7 @@ export function SettingsPage({
                         hint="单位小时，填 0 停用自动追更。"
                       />
                     </div>
-                    <div className="flex flex-wrap items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
                       <Button
                         size="sm"
                         variant="outline"
@@ -1437,15 +1437,15 @@ export function SettingsPage({
           </div>
 
           {/* Cache Telemetry + Compact Cache Limit Input directly to the left of 强制全量重扫 */}
-          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)]">
-            <div className="ef-mono text-[11.5px] text-[var(--text-2)]">
+          <div className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)] min-w-0 max-w-full">
+            <div className="ef-mono text-[11.5px] text-[var(--text-2)] break-words">
               CACHE // 缩略图与转码 {cacheStats.thumb_files} 项 ({formatBytes(cacheStats.thumb_bytes)}) · 解压缓存{' '}
               {cacheStats.extracted_files} 项 ({formatBytes(cacheStats.extracted_bytes)})
             </div>
-            <div className="flex items-center gap-2 flex-wrap">
+            <div className="flex items-center gap-2 flex-wrap min-w-0 max-w-full">
               <label
                 title="解压缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
-                className="inline-flex items-center gap-1.5 h-[32px] px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
+                className="inline-flex items-center gap-1.5 h-[32px] max-w-full px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
               >
                 <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">解压缓存上限</span>
                 <input
@@ -1461,7 +1461,7 @@ export function SettingsPage({
               </label>
               <label
                 title="图像转码缓存磁盘容量上限（MB），超出后自动按最久未用淘汰"
-                className="inline-flex items-center gap-1.5 h-[32px] px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
+                className="inline-flex items-center gap-1.5 h-[32px] max-w-full px-2.5 bg-[var(--surface)] border border-[var(--border-strong)] focus-within:border-[var(--accent-ui)]"
               >
                 <span className="text-[12px] font-bold text-[var(--text-2)] whitespace-nowrap">图像转码缓存上限</span>
                 <input
@@ -1486,15 +1486,6 @@ export function SettingsPage({
               </Button>
               <Button size="sm" variant="outline" disabled={diagLoading} onClick={() => void handleDiagnostics()}>
                 {diagLoading ? '诊断中...' : '系统诊断'}
-              </Button>
-              <Button
-                size="sm"
-                variant="outline"
-                onClick={() => {
-                  window.location.href = api.backupUrl();
-                }}
-              >
-                下载数据库备份
               </Button>
             </div>
           </div>
@@ -1880,14 +1871,14 @@ export function SettingsPage({
               return (
                 <div
                   key={u.id}
-                  className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)]"
+                  className="flex flex-wrap items-center justify-between gap-2.5 px-3.5 py-2.5 bg-[var(--surface-2)] border border-[var(--border)] min-w-0 max-w-full"
                 >
-                  <div className="flex items-center gap-2 flex-wrap">
-                    <span className="font-extrabold text-[13.5px] text-[var(--text)]">{u.username}</span>
+                  <div className="flex items-center gap-2 flex-wrap min-w-0">
+                    <span className="font-extrabold text-[13.5px] text-[var(--text)] break-all">{u.username}</span>
                     <span className={`ef-tag ${u.is_admin ? 'accent' : ''}`}>{u.is_admin ? 'ADMIN' : 'USER'}</span>
                     {isMe && <span className="ef-tag">当前登录</span>}
                   </div>
-                  <div className="flex items-center gap-2 flex-wrap">
+                  <div className="flex items-center gap-2.5 flex-wrap max-w-full">
                     <Switch
                       checked={u.is_admin}
                       title="切换管理员权限"

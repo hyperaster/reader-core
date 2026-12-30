@@ -7,7 +7,6 @@ import os
 import re
 import shutil
 import sqlite3
-import tempfile
 import time
 from pathlib import Path
 from typing import Any
@@ -395,23 +394,6 @@ def _diagnostics() -> dict[str, Any]:
     return {"tools": tools, "disk": disk, "roots": roots, "counts": counts, "cache": cache}
 
 
-def _backup_bytes() -> bytes:
-    fd, tmp_path = tempfile.mkstemp(prefix="readerhub-backup-", suffix=".db", dir="/tmp")
-    os.close(fd)
-    try:
-        dst = sqlite3.connect(tmp_path)
-        try:
-            db.get_conn().backup(dst)
-        finally:
-            dst.close()
-        return Path(tmp_path).read_bytes()
-    finally:
-        try:
-            os.unlink(tmp_path)
-        except OSError:
-            pass
-
-
 def handle_ops_routes(
     method: str,
     path: str,
@@ -420,7 +402,7 @@ def handle_ops_routes(
     body: bytes,
     user: dict,
 ) -> ApiResponse | None:
-    from .router import ApiResponse, bin_resp, err_resp, json_resp
+    from .router import ApiResponse, err_resp, json_resp
 
     del qs, req_headers
     route = path.rstrip("/") or "/"
@@ -441,7 +423,6 @@ def handle_ops_routes(
 
     admin_route = route in (
         "/api/admin/diagnostics",
-        "/api/admin/backup",
         "/api/admin/scrape/reset",
     )
     cover_match = re.fullmatch(r"/api/admin/books/(\d+)/cover", route)
@@ -452,15 +433,6 @@ def handle_ops_routes(
 
     if method == "GET" and route == "/api/admin/diagnostics":
         return json_resp(_diagnostics())
-
-    if method == "GET" and route == "/api/admin/backup":
-        raw = _backup_bytes()
-        return bin_resp(
-            raw,
-            "application/octet-stream",
-            cache_max_age=0,
-            headers={"Content-Disposition": 'attachment; filename="readerhub-backup.db"'},
-        )
 
     if method == "POST" and route == "/api/admin/scrape/reset":
         try:

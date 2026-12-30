@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   api,
@@ -220,7 +220,6 @@ export function MangaReaderModal({
   );
   const [webtoonGapPx, setWebtoonGapPx] = useState<number>(() => loadSavedGapPx(settings, userId));
   const [paperTheme, setPaperTheme] = useState<PaperTheme>(initialSavedPrefs.paperTheme || 'dark');
-  const [transcodeOn, setTranscodeOn] = useState(true);
   const [qualityPreset, setQualityPreset] = useState<ReaderQualityPreset>('90');
   const [zoom, setZoom] = useState(100);
   const [rotate, setRotate] = useState(0);
@@ -245,8 +244,10 @@ export function MangaReaderModal({
   const [failedPages, setFailedPages] = useState<Record<number, number>>({});
   const [scrubPage, setScrubPage] = useState<number | null>(null);
   const [nextChapterPrefetchToken, setNextChapterPrefetchToken] = useState(0);
+  const [topBarH, setTopBarH] = useState(56);
 
   const rootRef = useRef<HTMLDivElement>(null);
+  const topBarRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const progBarRef = useRef<HTMLDivElement>(null);
   const tocListRef = useRef<HTMLDivElement>(null);
@@ -264,7 +265,12 @@ export function MangaReaderModal({
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
-  const wheelLockUntilRef = useRef<number>(0);
+  const pageIdxRef = useRef(pageIdx);
+  pageIdxRef.current = pageIdx;
+  const chapterIdxRef = useRef(chapterIdx);
+  chapterIdxRef.current = chapterIdx;
+  const wheelAccumRef = useRef(0);
+  const wheelAccumTimerRef = useRef<number | null>(null);
   const mousePanRef = useRef({
     active: false,
     moved: false,
@@ -295,6 +301,7 @@ export function MangaReaderModal({
   const rawTcQ = String(settings.transcode_quality || 'standard');
   const tcQuality: TranscodeQuality = rawTcQ === 'high' || rawTcQ === 'lossless' ? rawTcQ : 'standard';
   const isPdf = Boolean(session && session.format.toLowerCase() === 'pdf');
+  const transcodeOn = session?.sourceType === 'local' && qualityPreset !== 'original';
   const effectiveQuality: TranscodeQuality =
     qualityPreset === '80'
       ? 'standard'
@@ -339,6 +346,21 @@ export function MangaReaderModal({
     setOptsOpen(v => !v);
   }, []);
 
+  // Measure the floating top bar so overlays stay aligned on desktop/mobile and across chrome toggles
+  useLayoutEffect(() => {
+    const el = topBarRef.current;
+    if (!el) return;
+    const syncTopBarHeight = () => {
+      const next = Math.ceil(el.getBoundingClientRect().height);
+      setTopBarH(prev => (prev === next ? prev : next));
+    };
+    syncTopBarHeight();
+    if (typeof ResizeObserver === 'undefined') return;
+    const observer = new ResizeObserver(syncTopBarHeight);
+    observer.observe(el);
+    return () => observer.disconnect();
+  }, [active, chromeVisible]);
+
   // Initialize session & load bookmarks
   useEffect(() => {
     if (!active || !session) return;
@@ -360,14 +382,17 @@ export function MangaReaderModal({
     setWebtoonPadding(preferredPadding);
     setWebtoonGapPx(prefs.webtoonGap ?? loadSavedGapPx(settings, userId));
     setPaperTheme(preferredTheme);
-    setTranscodeOn(shouldTranscodeByDefault(settings));
-    setQualityPreset(
-      settings.transcode_quality === 'high'
-        ? '90'
-        : settings.transcode_quality === 'lossless'
-          ? '100'
-          : '80',
-    );
+    if (!shouldTranscodeByDefault(settings)) {
+      setQualityPreset('original');
+    } else {
+      setQualityPreset(
+        settings.transcode_quality === 'high'
+          ? '90'
+          : settings.transcode_quality === 'lossless'
+            ? '100'
+            : '80',
+      );
+    }
     setZoom(100);
     setRotate(0);
     setFlipX(false);
@@ -587,7 +612,7 @@ export function MangaReaderModal({
     pool.forEach((_, key) => {
       if (!wanted.has(key)) pool.delete(key);
     });
-  }, [active, pages, pageIdx, isSpread]);
+  }, [active, pages, pageIdx, isSpread, pageUrl]);
 
   // Silent prefetch next chapter pages when near chapter end
   useEffect(() => {
@@ -717,59 +742,82 @@ export function MangaReaderModal({
   const stepForward = useCallback(
     (visualDir?: 'next' | 'prev') => {
       if (pages.length === 0) return;
-      const step = hasSpreadPartner(pageIdx) ? 2 : 1;
-      if (pageIdx + step < pages.length) {
+      const curPageIdx = pageIdxRef.current;
+      const curChapterIdx = chapterIdxRef.current;
+      const step = hasSpreadPartner(curPageIdx) ? 2 : 1;
+      const nextPageIdx = curPageIdx + step;
+      if (nextPageIdx < pages.length) {
+        pageIdxRef.current = nextPageIdx;
         setTurnAnim(visualDir || (isRtl ? 'prev' : 'next'));
-        setPageIdx(pageIdx + step);
+        setPageIdx(nextPageIdx);
         if (stageRef.current) stageRef.current.scrollTop = 0;
-      } else if (chapterIdx + 1 < chapterCount) {
+      } else if (curChapterIdx + 1 < chapterCount) {
+        const nextChapterIdx = curChapterIdx + 1;
+        chapterIdxRef.current = nextChapterIdx;
+        pageIdxRef.current = 0;
         setTurnAnim(visualDir || (isRtl ? 'prev' : 'next'));
         pendingLandingRef.current = 0;
-        setChapterIdx(c => c + 1);
+        setChapterIdx(nextChapterIdx);
         setPageIdx(0);
         if (stageRef.current) stageRef.current.scrollTop = 0;
       } else {
         toast('已读至最后一页');
       }
     },
-    [pages.length, hasSpreadPartner, pageIdx, chapterIdx, chapterCount, isRtl, toast],
+    [pages.length, hasSpreadPartner, chapterCount, isRtl, toast],
   );
 
   const stepBackward = useCallback(
     (visualDir?: 'next' | 'prev') => {
       if (pages.length === 0) return;
+      const curPageIdx = pageIdxRef.current;
+      const curChapterIdx = chapterIdxRef.current;
       let step = 1;
-      if (isSpread && pageIdx >= 2) {
-        const prevPairStart = pageIdx - 2;
+      if (isSpread && curPageIdx >= 2) {
+        const prevPairStart = curPageIdx - 2;
         if (!(offsetFirstPage && prevPairStart === 0) && !widePages[prevPairStart] && !widePages[prevPairStart + 1]) {
           step = 2;
         }
       }
-      if (pageIdx - step >= 0) {
+      const nextPageIdx = curPageIdx - step;
+      if (nextPageIdx >= 0) {
+        pageIdxRef.current = nextPageIdx;
         setTurnAnim(visualDir || (isRtl ? 'next' : 'prev'));
-        setPageIdx(pageIdx - step);
+        setPageIdx(nextPageIdx);
         if (stageRef.current) stageRef.current.scrollTop = 0;
-      } else if (chapterIdx > 0) {
+      } else if (curChapterIdx > 0) {
+        chapterIdxRef.current = curChapterIdx - 1;
         setTurnAnim(visualDir || (isRtl ? 'next' : 'prev'));
         pendingLandingRef.current = 'last';
-        setChapterIdx(c => c - 1);
+        setChapterIdx(curChapterIdx - 1);
         if (stageRef.current) stageRef.current.scrollTop = 0;
       }
     },
-    [pages.length, isSpread, offsetFirstPage, widePages, pageIdx, chapterIdx, isRtl],
+    [pages.length, isSpread, offsetFirstPage, widePages, isRtl],
   );
 
-  // Non-passive wheel listener: Ctrl+Wheel zoom (25% linear steps) + mouse wheel paging in single/spread modes
+  // Non-passive wheel listener: Ctrl+Wheel zoom (25% linear steps) + adaptive mouse/trackpad paging
   useEffect(() => {
+    const clearWheelAccum = () => {
+      wheelAccumRef.current = 0;
+      if (wheelAccumTimerRef.current !== null) {
+        window.clearTimeout(wheelAccumTimerRef.current);
+        wheelAccumTimerRef.current = null;
+      }
+    };
     const el = stageRef.current;
-    if (!active || !el) return;
+    if (!active || !el) {
+      clearWheelAccum();
+      return;
+    }
     const onWheel = (e: WheelEvent) => {
       if (e.ctrlKey || e.metaKey) {
         e.preventDefault();
+        clearWheelAccum();
         stepZoom(e.deltaY < 0 ? 1 : -1);
         return;
       }
-      if (isWebtoon || Math.abs(e.deltaY) < 4) return;
+      if (isWebtoon || e.deltaY === 0) return;
       const canScrollVert = el.scrollHeight > el.clientHeight + 8;
       if (canScrollVert) {
         const atTop = el.scrollTop <= 2;
@@ -779,15 +827,39 @@ export function MangaReaderModal({
         }
       }
       e.preventDefault();
-      const now = Date.now();
-      if (now < wheelLockUntilRef.current) return;
-      wheelLockUntilRef.current = now + 210;
-      if (e.deltaY > 0) stepForward();
-      else stepBackward();
+      if (e.deltaMode !== 0 || Math.abs(e.deltaY) >= 50) {
+        clearWheelAccum();
+        if (e.deltaY > 0) stepForward();
+        else stepBackward();
+        return;
+      }
+      wheelAccumRef.current += e.deltaY;
+      if (wheelAccumTimerRef.current !== null) {
+        window.clearTimeout(wheelAccumTimerRef.current);
+      }
+      wheelAccumTimerRef.current = window.setTimeout(() => {
+        wheelAccumRef.current = 0;
+        wheelAccumTimerRef.current = null;
+      }, 200);
+      while (Math.abs(wheelAccumRef.current) >= 100) {
+        const direction = Math.sign(wheelAccumRef.current);
+        wheelAccumRef.current -= direction * 100;
+        if (direction > 0) stepForward();
+        else stepBackward();
+      }
     };
     el.addEventListener('wheel', onWheel, { passive: false });
     return () => el.removeEventListener('wheel', onWheel);
   }, [active, isWebtoon, stepForward, stepBackward, stepZoom]);
+
+  useEffect(() => {
+    return () => {
+      if (wheelAccumTimerRef.current !== null) {
+        window.clearTimeout(wheelAccumTimerRef.current);
+        wheelAccumTimerRef.current = null;
+      }
+    };
+  }, []);
 
   // Mouse drag-to-pan when zoomed or content overflows viewport (#23)
   useEffect(() => {
@@ -1280,16 +1352,27 @@ export function MangaReaderModal({
     });
   };
 
-  // Auto-scroll current chapter button into the middle of the TOC list when drawer opens
+  // Prevent native pinch/scroll gestures from fighting custom pinch zoom and zoomed drag-to-pan
   useEffect(() => {
+    if (!active) return;
+    const el = stageRef.current;
+    if (!el) return;
+    const onNativeTouchMove = (e: TouchEvent) => {
+      if (e.touches.length === 2 || (!isWebtoonRef.current && zoomRef.current > 100 && e.touches.length === 1)) {
+        e.preventDefault();
+      }
+    };
+    el.addEventListener('touchmove', onNativeTouchMove, { passive: false });
+    return () => el.removeEventListener('touchmove', onNativeTouchMove);
+  }, [active]);
+
+  // Auto-center current chapter button in the TOC before paint when the drawer opens
+  useLayoutEffect(() => {
     if (drawerTab !== 'toc' || tocSubTab !== 'chapters') return;
     const btn = currentChapterBtnRef.current;
     const list = tocListRef.current;
     if (!btn || !list) return;
-    const listRect = list.getBoundingClientRect();
-    const btnRect = btn.getBoundingClientRect();
-    const delta = btnRect.top + btnRect.height / 2 - (listRect.top + listRect.height / 2);
-    list.scrollTop = Math.max(0, list.scrollTop + delta);
+    list.scrollTop = Math.max(0, btn.offsetTop - (list.clientHeight - btn.offsetHeight) / 2);
   }, [drawerTab, tocSubTab, chapterIdx]);
 
   useEffect(() => {
@@ -1342,20 +1425,19 @@ export function MangaReaderModal({
     // fit_screen
     if (zoom !== 100) {
       const vh = 90 * zFactor;
-      const vw = (spreadSecond ? 47 : 95) * zFactor;
       return {
         ...base,
-        maxHeight: `${vh}vh`,
-        maxWidth: `${vw}vw`,
         width: 'auto',
         height: `${vh}vh`,
+        maxWidth: 'none',
+        maxHeight: 'none',
         objectFit: 'contain',
       };
     }
     return {
       ...base,
-      maxHeight: chromeVisible ? 'calc(100vh - 126px)' : '100dvh',
-      maxWidth: spreadSecond ? '47vw' : chromeVisible ? '95vw' : '100vw',
+      maxHeight: '100dvh',
+      maxWidth: spreadSecond ? '49vw' : '100vw',
       width: 'auto',
       height: 'auto',
       objectFit: 'contain',
@@ -1429,10 +1511,15 @@ export function MangaReaderModal({
       {/* Top Floating Tactical Bar */}
       {chromeVisible && (
         <div
-          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b border-t-[3px] border-t-[#f3c704] px-3 sm:px-5 py-2.5 flex items-center justify-between gap-2 sm:gap-3 transition-colors duration-200"
-          style={{ background: pal.barBg, borderBottomColor: pal.border }}
+          ref={topBarRef}
+          className="ef-anim-bar-top absolute top-0 left-0 right-0 z-20 backdrop-blur-md border-b border-t-[3px] border-t-[#f3c704] px-2.5 sm:px-5 pb-2 sm:py-2.5 flex items-center justify-between gap-2 sm:gap-3 transition-colors duration-200"
+          style={{
+            background: pal.barBg,
+            borderBottomColor: pal.border,
+            paddingTop: 'calc(8px + env(safe-area-inset-top))',
+          }}
         >
-          <div className="min-w-0 flex items-center gap-2">
+          <div className="min-w-0 flex-1 flex items-center gap-2">
             <span className="ef-mono text-[10.5px] font-extrabold px-1.5 py-0.5 bg-[#f3c704] text-[#181a1f] shrink-0">
               {session.format === 'dir' ? 'IMG' : session.format.toUpperCase()}
             </span>
@@ -1444,7 +1531,7 @@ export function MangaReaderModal({
             </div>
           </div>
           {/* Unified top-right controls: Bookmark Icon -> 书签 -> 目录 -> ⚙ 设置 -> × */}
-          <div className="flex items-center gap-1.5 shrink-0">
+          <div className="flex items-center gap-1 sm:gap-1.5 shrink-0">
             <button
               type="button"
               title={currentPageBookmark ? '取消当前页书签' : '添加当前页书签'}
@@ -1472,6 +1559,7 @@ export function MangaReaderModal({
               size="sm"
               variant={drawerTab === 'bookmarks' ? 'accent' : 'outline'}
               onClick={() => toggleDrawer('bookmarks')}
+              className="!px-2 !text-[11.5px] sm:!px-2.5 sm:!text-[12px]"
             >
               书签
             </Button>
@@ -1479,13 +1567,22 @@ export function MangaReaderModal({
               size="sm"
               variant={drawerTab === 'toc' ? 'accent' : 'outline'}
               onClick={() => toggleDrawer('toc')}
+              className="!px-2 !text-[11.5px] sm:!px-2.5 sm:!text-[12px]"
             >
               目录
             </Button>
-            <Button size="sm" variant={optsOpen ? 'accent' : 'outline'} onClick={toggleOpts}>
+            <Button
+              size="sm"
+              variant={optsOpen ? 'accent' : 'outline'}
+              onClick={toggleOpts}
+              className="!px-2 !text-[11.5px] sm:!px-2.5 sm:!text-[12px]"
+            >
               ⚙ 设置
             </Button>
-            <CloseRedButton onClick={onClose} />
+            <CloseRedButton
+              onClick={onClose}
+              className="!px-2 !text-[11.5px] sm:!px-2.5 sm:!text-[12px]"
+            />
           </div>
         </div>
       )}
@@ -1518,7 +1615,11 @@ export function MangaReaderModal({
         onTouchEnd={onTouchEnd}
         onClick={e => handleTapZone(e.clientX)}
         className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto ${
-          zoom > 100 || scaleMode === 'original' ? 'touch-auto' : 'touch-pan-y'
+          !isWebtoon && zoom > 100
+            ? 'touch-none'
+            : isWebtoon || (zoom <= 100 && scaleMode === 'fit_screen')
+              ? 'touch-pan-y'
+              : 'touch-auto'
         } ${
           mouseDragging ? 'cursor-grabbing' : zoom > 100 || scaleMode !== 'fit_screen' ? 'cursor-grab' : ''
         }`}
@@ -1573,11 +1674,7 @@ export function MangaReaderModal({
             ))}
           </div>
         ) : (
-          <div
-            className={`relative min-h-full min-w-full flex p-2 sm:p-4 ${
-              chromeVisible ? 'pt-14 pb-20' : 'pt-0 pb-0'
-            }`}
-          >
+          <div className="relative min-h-full min-w-full flex p-0 sm:p-2">
             {pageLoading && (
               <div className="pointer-events-none absolute inset-0 z-10 grid place-items-center">
                 <div
@@ -1672,7 +1769,11 @@ export function MangaReaderModal({
         <div
           onClick={e => e.stopPropagation()}
           className="ef-anim-bar-bottom absolute bottom-0 left-0 right-0 z-20 backdrop-blur-md border-t px-3 sm:px-5 py-2.5 flex flex-col gap-2 transition-colors duration-200"
-          style={{ background: pal.barBg, borderTopColor: pal.border }}
+          style={{
+            background: pal.barBg,
+            borderTopColor: pal.border,
+            paddingBottom: 'calc(10px + env(safe-area-inset-bottom))',
+          }}
         >
           {pages.length > 1 && (
             <div className="flex items-center gap-3">
@@ -1754,13 +1855,13 @@ export function MangaReaderModal({
             </div>
           )}
 
-          <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center justify-start sm:justify-between gap-1.5 sm:gap-2 flex-nowrap overflow-x-auto sm:flex-wrap sm:overflow-visible ef-hide-sb">
             {/* VoiceHub Lightbox parity: Rotate & View groups */}
-            <div className="flex flex-wrap items-center gap-1.5 sm:gap-2">
+            <div className="flex shrink-0 flex-nowrap items-center gap-1.5 sm:gap-2">
               {!isWebtoon && (
                 <>
                   <div
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                    className="inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 border"
                     style={{ borderColor: pal.border }}
                   >
                     <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
@@ -1793,7 +1894,7 @@ export function MangaReaderModal({
                   </div>
 
                   <div
-                    className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                    className="inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 border"
                     style={{ borderColor: pal.border }}
                   >
                     <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
@@ -1828,9 +1929,9 @@ export function MangaReaderModal({
               )}
             </div>
 
-            <div className="flex flex-wrap items-center justify-end gap-1.5">
+            <div className="flex shrink-0 flex-nowrap items-center justify-end gap-1.5">
               <div
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 border"
+                className="inline-flex shrink-0 items-center gap-1 px-1.5 py-0.5 border"
                 style={{ borderColor: pal.border }}
               >
                 <span className="hidden sm:inline ef-mono text-[10px] font-bold opacity-60 pr-1.5 border-r mr-0.5" style={{ borderColor: pal.border }}>
@@ -1854,21 +1955,13 @@ export function MangaReaderModal({
                   +
                 </button>
               </div>
-              {session.sourceType === 'local' && (
-                <Button
-                  size="sm"
-                  variant={transcodeOn ? 'accent' : 'outline'}
-                  onClick={() => setTranscodeOn(v => !v)}
-                >
-                  {transcodeOn ? tcFormat.toUpperCase() : '原图'}
-                </Button>
-              )}
               {chapterCount > 1 && (
                 <>
                   <Button
                     size="sm"
                     variant="outline"
                     disabled={chapterIdx <= 0}
+                    className="shrink-0"
                     onClick={() => {
                       pendingLandingRef.current = 'last';
                       setChapterIdx(c => Math.max(0, c - 1));
@@ -1880,6 +1973,7 @@ export function MangaReaderModal({
                     size="sm"
                     variant="outline"
                     disabled={chapterIdx >= chapterCount - 1}
+                    className="shrink-0"
                     onClick={() => {
                       pendingLandingRef.current = 0;
                       setChapterIdx(c => Math.min(chapterCount - 1, c + 1));
@@ -1895,12 +1989,26 @@ export function MangaReaderModal({
         </div>
       )}
 
+      {/* Backdrop for drawer / settings popover: dismiss on tap without paging or blocking top bar */}
+      {(drawerTab || optsOpen) && (
+        <div
+          aria-hidden="true"
+          style={{ top: topBarH }}
+          className="fixed inset-x-0 bottom-0 z-[25] bg-black/25 sm:bg-transparent"
+          onClick={e => {
+            e.stopPropagation();
+            setDrawerTab(null);
+            setOptsOpen(false);
+          }}
+        />
+      )}
+
       {/* Top-Right Settings Popover (Decision 3A: All controls stacked under sub-headings) */}
       {optsOpen && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-pop absolute top-[56px] right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5 transition-colors duration-200"
-          style={{ background: pal.barBg, color: pal.fg }}
+          className="ef-anim-pop absolute right-3 sm:right-5 z-30 w-[340px] max-w-[calc(100vw-24px)] max-h-[calc(100dvh-130px)] overflow-y-auto border border-[#f3c704] shadow-2xl p-4 flex flex-col gap-3.5 transition-colors duration-200"
+          style={{ top: topBarH + 6, background: pal.barBg, color: pal.fg }}
         >
           <div className="flex items-center justify-between border-b pb-2" style={{ borderColor: pal.border }}>
             <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">SETTINGS // 阅读参数</span>
@@ -1936,21 +2044,21 @@ export function MangaReaderModal({
             />
           </div>
 
-          <div className="flex flex-col gap-1.5">
-            <span className="text-[11.5px] font-bold opacity-80">画质快捷切换</span>
-            <OptionGroup<ReaderQualityPreset>
-              value={qualityPreset}
-              onChange={v => {
-                setQualityPreset(v);
-                if (v === 'original') {
-                  setTranscodeOn(false);
-                } else {
-                  setTranscodeOn(true);
-                }
-              }}
-              options={QUALITY_PRESETS}
-            />
-          </div>
+          {session.sourceType === 'local' && (
+            <div className="flex flex-col gap-1.5">
+              <span className="text-[11.5px] font-bold opacity-80">画质快捷切换</span>
+              <OptionGroup<ReaderQualityPreset>
+                value={qualityPreset}
+                onChange={v => {
+                  if (v === qualityPreset) return;
+                  setQualityPreset(v);
+                  preloadPoolRef.current.clear();
+                  setFailedPages({});
+                }}
+                options={QUALITY_PRESETS}
+              />
+            </div>
+          )}
 
           {!isWebtoon && (
             <div className="flex flex-col gap-1.5">
@@ -2090,8 +2198,8 @@ export function MangaReaderModal({
       {drawerTab && (
         <div
           onClick={e => e.stopPropagation()}
-          className="ef-anim-drawer absolute top-[54px] bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl transition-colors duration-200"
-          style={{ background: pal.barBg, borderColor: pal.border, color: pal.fg }}
+          className="ef-anim-drawer absolute bottom-0 right-0 z-30 w-[310px] max-w-[86vw] border-l flex flex-col shadow-2xl transition-colors duration-200 will-change-transform"
+          style={{ top: topBarH, background: pal.barBg, borderColor: pal.border, color: pal.fg }}
         >
           <div className="px-4 py-2.5 border-b flex items-center justify-between gap-2" style={{ borderColor: pal.border }}>
             <span className="ef-mono text-[11px] font-extrabold text-[#f3c704]">
@@ -2128,7 +2236,7 @@ export function MangaReaderModal({
               <div
                 key={`toc-${tocSubTab}`}
                 ref={tocListRef}
-                className="ef-anim-fade flex-1 overflow-y-auto p-2 flex flex-col gap-1"
+                className="relative flex-1 overflow-y-auto p-2 flex flex-col gap-1"
               >
                 {tocSubTab === 'chapters' ? (
                   (session.sourceType === 'local' ? session.chapters || [] : session.cloudChapters || []).map((ch, idx) => (
@@ -2180,7 +2288,7 @@ export function MangaReaderModal({
           )}
 
           {drawerTab === 'bookmarks' && (
-            <div key="bookmarks" className="ef-anim-fade flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
+            <div key="bookmarks" className="flex-1 overflow-y-auto p-2.5 flex flex-col gap-2">
               <div className="flex shrink-0 w-full">
                 <SearchBar
                   value={bookmarkFilterQ}

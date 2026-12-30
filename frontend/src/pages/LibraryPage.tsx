@@ -386,6 +386,14 @@ export function LibraryPage({
     });
   }, []);
 
+  const toggleSelectAllVisible = useCallback(() => {
+    const visibleIds = books.map(b => b.id);
+    setSelectedIds(prev => {
+      const allSelected = visibleIds.length > 0 && visibleIds.every(id => prev.has(id));
+      return allSelected ? new Set() : new Set(visibleIds);
+    });
+  }, [books]);
+
   const handleBatchShelf = useCallback(async () => {
     if (batchBusy) return;
     const ids = Array.from(selectedIds);
@@ -540,6 +548,7 @@ export function LibraryPage({
           {(facets.categories.length > 0 || filters.category) && (
             <Dropdown
               size="sm"
+              className="max-w-full"
               value={filters.category}
               onChange={v => updateFilter('category', v)}
               active={Boolean(filters.category)}
@@ -557,6 +566,7 @@ export function LibraryPage({
           {(facets.authors.length > 0 || filters.author) && (
             <Dropdown
               size="sm"
+              className="max-w-full"
               value={filters.author}
               onChange={v => updateFilter('author', v)}
               active={Boolean(filters.author)}
@@ -574,6 +584,7 @@ export function LibraryPage({
           {(facets.langs.length > 0 || filters.lang) && (
             <Dropdown
               size="sm"
+              className="max-w-full"
               value={filters.lang}
               onChange={v => updateFilter('lang', v)}
               active={Boolean(filters.lang)}
@@ -594,6 +605,7 @@ export function LibraryPage({
           {(facets.formats.length > 0 || filters.fmt) && (
             <Dropdown
               size="sm"
+              className="max-w-full"
               value={filters.fmt}
               onChange={v => updateFilter('fmt', v)}
               active={Boolean(filters.fmt)}
@@ -614,6 +626,7 @@ export function LibraryPage({
           {(facets.ratings.length > 0 || filters.rating) && (
             <Dropdown
               size="sm"
+              className="max-w-full"
               value={filters.rating}
               onChange={v => updateFilter('rating', v)}
               active={Boolean(filters.rating)}
@@ -633,6 +646,7 @@ export function LibraryPage({
 
           <Dropdown
             size="sm"
+            className="max-w-full"
             value={filters.readStatus}
             onChange={v => updateFilter('readStatus', v)}
             active={Boolean(filters.readStatus)}
@@ -655,6 +669,7 @@ export function LibraryPage({
             value={filters.sort}
             onChange={v => updateFilter('sort', v)}
             options={SORT_OPTIONS}
+            className="max-w-full"
           />
 
           {filters.sort === 'random' && (
@@ -663,7 +678,7 @@ export function LibraryPage({
             </Button>
           )}
 
-          <div className="ml-auto shrink-0 flex items-center gap-1.5">
+          <div className="ml-auto shrink-0 max-w-full flex flex-wrap items-center justify-end gap-1.5">
             <Button
               size="sm"
               variant={batchMode ? 'accent' : 'outline'}
@@ -684,6 +699,9 @@ export function LibraryPage({
             已选 {selectedIds.size} 部
           </span>
           <div className="flex flex-wrap items-center gap-1.5">
+            <Button size="sm" variant="outline" onClick={toggleSelectAllVisible}>
+              全选
+            </Button>
             <Button
               size="sm"
               variant="outline"
@@ -785,7 +803,7 @@ export function LibraryPage({
                   : `已加载全部馆藏 · 共 ${total} 部`}
             </div>
           ) : (
-            <div className="flex items-center justify-center gap-2 pt-2 flex-wrap">
+            <div className="flex items-center justify-center gap-1.5 sm:gap-2 pt-2 flex-wrap">
               {totalPages > 1 ? (
                 <>
                   <Button
@@ -799,9 +817,10 @@ export function LibraryPage({
                   >
                     ← 上一页
                   </Button>
-                  <div className="w-[152px]">
+                  <div className="w-[124px] max-w-full sm:w-[152px]">
                     <Dropdown
                       size="sm"
+                      className="!w-full"
                       value={String(page)}
                       onChange={v => {
                         void loadBooks(Number(v), false);

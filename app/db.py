@@ -3,6 +3,7 @@ import sqlite3
 import threading
 import time
 from contextlib import contextmanager
+from pathlib import Path
 from typing import Any, Iterator
 
 from . import config
@@ -163,6 +164,96 @@ def check_health() -> bool:
         return bool(row and row["ok"] == 1)
     except Exception:
         return False
+
+
+def _migrate_chapters_sort_v2(conn: sqlite3.Connection) -> None:
+    """One-time in-place re-sort of multi-volume chapters preserving chapter IDs and progress."""
+    done = conn.execute("SELECT value FROM meta WHERE key = 'chapters_sort_v2'").fetchone()
+    if done and str(done["value"]) == "1":
+        return
+
+    # Lazy import avoids circular imports: archive_engine/scanner import db at module load.
+    from .library import archive_engine, scanner
+
+    def _chapter_vlabel(row: sqlite3.Row) -> str:
+        raw_names: list[str] = []
+        file_path = str(row["file_path"] or "")
+        if file_path:
+            raw_names.append(Path(file_path).name)
+        title = str(row["title"] or "")
+        if title:
+            raw_names.append(title)
+        for raw in raw_names:
+            if not raw:
+                continue
+            parsed_title = str(scanner.parse_manga_work_name(raw).get("title") or raw)
+            _, vlabel = scanner._extract_manga_series_base(parsed_title)
+            if vlabel:
+                return vlabel
+        return ""
+
+    books = conn.execute(
+        "SELECT b.id, b.kind, b.format FROM books b "
+        "WHERE b.is_multi_volume = 1 "
+        "OR (SELECT COUNT(DISTINCT c.file_path) FROM chapters c WHERE c.book_id = b.id) > 1"
+    ).fetchall()
+    for book in books:
+        book_id = int(book["id"])
+        chapters = conn.execute(
+            "SELECT id, title, file_path, format FROM chapters "
+            "WHERE book_id = ? ORDER BY sort_order ASC, id ASC",
+            (book_id,),
+        ).fetchall()
+        if len(chapters) < 2:
+            continue
+
+        is_manga_dir = str(book["kind"] or "") == "manga" and any(
+            str(ch["format"] or "") == "dir" for ch in chapters
+        )
+        ordered: list[sqlite3.Row] = chapters
+        if is_manga_dir:
+            vlabels = [_chapter_vlabel(ch) for ch in chapters]
+            has_vlabels = any(bool(v) for v in vlabels)
+            has_unnumbered = any(not v for v in vlabels)
+            if has_vlabels and has_unnumbered:
+                keyed: list[tuple[tuple[Any, ...], sqlite3.Row]] = []
+                for ch, vlabel in zip(chapters, vlabels):
+                    file_key = archive_engine.filename_natural_sort_key(
+                        Path(str(ch["file_path"] or "")).name
+                    )
+                    if not vlabel:
+                        key: tuple[Any, ...] = (0, file_key)
+                    else:
+                        key = (1, archive_engine.natural_sort_key(vlabel), file_key)
+                    keyed.append((key, ch))
+                keyed.sort(key=lambda item: item[0])
+                ordered = [ch for _, ch in keyed]
+            else:
+                ordered = sorted(
+                    chapters,
+                    key=lambda ch: archive_engine.filename_natural_sort_key(
+                        Path(str(ch["file_path"] or "")).name
+                    ),
+                )
+        else:
+            ordered = sorted(
+                chapters,
+                key=lambda ch: archive_engine.filename_natural_sort_key(
+                    Path(str(ch["file_path"] or "")).name
+                ),
+            )
+
+        # Update sort_order in place by chapter id so IDs referenced by progress/bookmarks stay valid.
+        for new_idx, ch in enumerate(ordered):
+            conn.execute(
+                "UPDATE chapters SET sort_order = ? WHERE id = ?",
+                (new_idx, int(ch["id"])),
+            )
+
+    conn.execute(
+        "INSERT INTO meta (key, value) VALUES ('chapters_sort_v2', '1') "
+        "ON CONFLICT(key) DO UPDATE SET value = excluded.value"
+    )
 
 
 def init_db() -> None:
@@ -326,26 +417,6 @@ def init_db() -> None:
                 updated_at INTEGER NOT NULL DEFAULT 0,
                 UNIQUE(user_id, source_id, remote_id)
             );
-
-            CREATE TABLE IF NOT EXISTS sources (
-                id TEXT PRIMARY KEY,
-                name TEXT NOT NULL,
-                adapter_type TEXT NOT NULL DEFAULT 'plugin',
-                enabled INTEGER NOT NULL DEFAULT 1,
-                base_url TEXT NOT NULL DEFAULT '',
-                lang TEXT NOT NULL DEFAULT 'zh',
-                nsfw INTEGER NOT NULL DEFAULT 0,
-                config_json TEXT NOT NULL DEFAULT '{}',
-                use_proxy INTEGER NOT NULL DEFAULT 0,
-                repo_url TEXT NOT NULL DEFAULT '',
-                version TEXT NOT NULL DEFAULT '1.0.0',
-                last_status TEXT NOT NULL DEFAULT 'unknown',
-                last_error TEXT NOT NULL DEFAULT '',
-                last_latency_ms INTEGER NOT NULL DEFAULT 0,
-                last_checked_at INTEGER NOT NULL DEFAULT 0,
-                created_at INTEGER NOT NULL,
-                updated_at INTEGER NOT NULL
-            );
             """
         )
 
@@ -390,10 +461,12 @@ def init_db() -> None:
         if "paragraph_index" not in bm_cols:
             conn.execute("ALTER TABLE user_bookmarks ADD COLUMN paragraph_index INTEGER NOT NULL DEFAULT -1")
 
-        # Remove legacy removed YAML/bridge sources and dead per-book prefs/settings cleanly if present
-        conn.execute("DELETE FROM sources WHERE adapter_type IN ('yaml', 'suwayomi', 'opds')")
+        # Remove legacy removed sources/prefs tables and dead settings cleanly if present
+        conn.execute("DROP TABLE IF EXISTS sources")
         conn.execute("DROP TABLE IF EXISTS user_book_prefs")
         conn.execute("DELETE FROM settings WHERE key = 'show_r18_default'")
+
+        _migrate_chapters_sort_v2(conn)
 
         # Migrate legacy ntfy_url -> ntfy_host if present and ntfy_host not set
         legacy_ntfy = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_url'").fetchone()

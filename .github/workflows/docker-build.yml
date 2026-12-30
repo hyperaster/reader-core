@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional release tag (e.g. v0.2.6)
+        description: Optional release tag (e.g. v0.2.7)
         required: false
-        default: v0.2.6
+        default: v0.2.7
 
 concurrency:
   group: reader-core-docker-build
@@ -130,7 +130,7 @@ jobs:
           # 2. Health & setup
           st, raw = req('GET', '/api/health')
           h = json.loads(raw)
-          assert st == 200 and h['ok'] is True and h['version'] == '0.2.6'
+          assert st == 200 and h['ok'] is True and h['version'] == '0.2.7'
           st, raw = req('GET', '/api/library/books')
           assert st == 401 and json.loads(raw)['setup_required'] is True
           st, raw = req('POST', '/api/auth/setup', {'username': 'admin', 'password': 'strongpassword123'})
@@ -179,6 +179,8 @@ jobs:
           assert st == 404
           st, _ = req('GET', '/api/downloads')
           assert st == 404
+          st, _ = req('GET', '/api/admin/backup')
+          assert st == 404
           print('[OK] Reader Core container smoke test passed!')
           PY
           docker stop rd-smoke
@@ -199,6 +201,6 @@ jobs:
           push: true
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.2.6' }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.2.7' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

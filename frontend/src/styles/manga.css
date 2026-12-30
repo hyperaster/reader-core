@@ -203,6 +203,8 @@
 .ef-ebook-vertical {
   writing-mode: vertical-rl;
   text-orientation: mixed;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-x: contain;
 }
 
 .ef-ebook-vertical .ef-ebook-article p {
@@ -211,7 +213,7 @@
 }
 
 .ef-ebook-vertical .ef-ebook-article img {
-  max-height: 82vh;
+  max-height: 100%;
   max-width: 72vw;
   margin: 0 14px;
 }
@@ -331,4 +333,25 @@ input[type="range"].ef-range::-moz-range-thumb {
   background: #f3c704;
   border: 1px solid #181a1f;
   border-radius: 0;
+}
+
+/* Touch comfort: larger square slider hit area and thumb on coarse pointers */
+@media (pointer: coarse) {
+  input[type="range"].ef-range {
+    height: 14px;
+  }
+  input[type="range"].ef-range::-webkit-slider-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 0;
+  }
+  input[type="range"].ef-range::-moz-range-track {
+    height: 14px;
+    border-radius: 0;
+  }
+  input[type="range"].ef-range::-moz-range-thumb {
+    width: 18px;
+    height: 18px;
+    border-radius: 0;
+  }
 }
