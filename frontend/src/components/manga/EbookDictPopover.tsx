@@ -48,7 +48,35 @@ const WORD_GAP = 10;
 const LANG_ORDER: DictLang[] = ['zh', 'en', 'ja'];
 const LANG_LABEL: Record<DictLang, string> = { zh: '中文', en: '英文', ja: '日文' };
 const LANG_SHORT: Record<DictLang, string> = { zh: '中', en: 'EN', ja: '日' };
-const KNOWN_SECTION_LABELS = new Set(['中文释义', '英中释义', '英英释义', '日日释义', '中日释义']);
+const KNOWN_SECTION_LABELS = new Set([
+  '现代释义',
+  '成语释义',
+  '古义考据',
+  '中文释义',
+  '中日释义',
+  '日日释义',
+  '日英释义',
+  '英中释义',
+  '英英释义',
+]);
+const SECTION_ORDER: Record<DictLang, string[]> = {
+  ja: ['中日释义', '日日释义', '日英释义'],
+  en: ['英中释义', '英英释义'],
+  zh: ['现代释义', '成语释义', '中文释义', '古义考据'],
+};
+const ECDICT_POS_LABELS: Record<string, string> = {
+  n: 'NOUN',
+  v: 'VERB',
+  j: 'ADJ',
+  a: 'ADJ',
+  r: 'ADV',
+  i: 'PREP',
+  c: 'CONJ',
+  p: 'PRON',
+  u: 'INTJ',
+  m: 'NUM',
+  d: 'DET',
+};
 
 const lookupCache = new Map<string, DictLookupResponse>();
 
@@ -125,9 +153,20 @@ async function copyTextSafely(text: string): Promise<boolean> {
 
 function resolveSectionLabel(rawLabel: string, lang: DictLang): string {
   const label = (rawLabel || '').trim();
-  if (KNOWN_SECTION_LABELS.has(label)) return label;
+  if (KNOWN_SECTION_LABELS.has(label)) {
+    if (lang === 'ja' && label === '英英释义') return '日英释义';
+    return label;
+  }
   const lower = label.toLowerCase();
-  if (/英英|en\s*[-_/]?\s*en|english\s*[-_/]?\s*english/.test(lower)) return '英英释义';
+  if (/日英|ja\s*[-_/]?\s*en|jp\s*[-_/]?\s*en|japanese\s*[-_/]?\s*english/.test(lower)) {
+    return '日英释义';
+  }
+  if (/古义|说文/.test(lower)) return '古义考据';
+  if (/现代/.test(lower)) return '现代释义';
+  if (/成语/.test(lower)) return '成语释义';
+  if (/英英|en\s*[-_/]?\s*en|english\s*[-_/]?\s*english/.test(lower)) {
+    return lang === 'ja' ? '日英释义' : '英英释义';
+  }
   if (/中日|ja\s*[-_/]?\s*zh|jp\s*[-_/]?\s*zh|japanese\s*[-_/]?\s*chinese/.test(lower)) return '中日释义';
   if (/日日|ja\s*[-_/]?\s*ja|jp\s*[-_/]?\s*jp|japanese/.test(lower)) return '日日释义';
   if (/英中|en\s*[-_/]?\s*zh|en\s*[-_/]?\s*cn|english\s*[-_/]?\s*chinese/.test(lower)) return '英中释义';
@@ -136,9 +175,61 @@ function resolveSectionLabel(rawLabel: string, lang: DictLang): string {
     if (lang === 'en') return '英中释义';
     return '中文释义';
   }
-  if (lang === 'ja') return /英|en/.test(lower) ? '中日释义' : '日日释义';
+  if (lang === 'ja') return /英|en/.test(lower) ? '日英释义' : '日日释义';
   if (lang === 'en') return '英中释义';
   return '中文释义';
+}
+
+function sectionOrderRank(resolvedLabel: string, lang: DictLang): number {
+  const index = SECTION_ORDER[lang].indexOf(resolvedLabel);
+  return index === -1 ? SECTION_ORDER[lang].length : index;
+}
+
+function sortEntrySections(sections: DictEntrySection[], lang: DictLang): DictEntrySection[] {
+  return sections
+    .map((section, index) => ({
+      section,
+      index,
+      resolvedLabel: resolveSectionLabel(section.label, lang),
+    }))
+    .sort((a, b) => {
+      const rankDiff =
+        sectionOrderRank(a.resolvedLabel, lang) - sectionOrderRank(b.resolvedLabel, lang);
+      return rankDiff !== 0 ? rankDiff : a.index - b.index;
+    })
+    .map(item => item.section);
+}
+
+function normalizeDisplayPos(rawPos: string | undefined, headword: string): string {
+  const value = (rawPos || '').trim();
+  if (!value) return '';
+  const lower = value.toLowerCase();
+  if (lower === 'unknown') return '';
+  if (
+    headword.trim().length > 1 &&
+    (lower === 'character' || lower === 'char')
+  ) {
+    return '';
+  }
+  if (/^[a-z]:\d+(?:\/[a-z]:\d+)*$/i.test(value)) {
+    const parts = value
+      .split('/')
+      .map(part => {
+        const [codeRaw, ratioRaw] = part.split(':');
+        const mapped = ECDICT_POS_LABELS[(codeRaw || '').toLowerCase()];
+        const ratio = Number.parseInt(ratioRaw || '0', 10);
+        return mapped && Number.isFinite(ratio) ? { label: mapped, ratio } : null;
+      })
+      .filter((part): part is { label: string; ratio: number } => part !== null)
+      .sort((a, b) => b.ratio - a.ratio);
+    const labels: string[] = [];
+    for (const part of parts) {
+      if (!labels.includes(part.label)) labels.push(part.label);
+      if (labels.length === 2) break;
+    }
+    return labels.join(' · ');
+  }
+  return value.replace(/\s+/g, ' ').toUpperCase();
 }
 
 function formatReading(reading: string | undefined, lang: DictLang): string {
@@ -154,12 +245,21 @@ function formatPitch(pitch: string | undefined): string {
   return value.startsWith('[') && value.endsWith(']') ? value : `[${value}]`;
 }
 
-function normalizeSenseItem(item: DictEntrySection['items'][number]) {
-  if (typeof item === 'string') return { gloss: item, examples: [] };
-  return {
-    gloss: item.gloss,
-    examples: item.examples ?? [],
-  };
+function normalizeSenseItem(item: DictEntrySection['items'][number]): {
+  gloss: string;
+  domain: string;
+  examples: DictExampleItem[];
+} {
+  if (typeof item === 'string') {
+    return { gloss: item, domain: '', examples: [] };
+  }
+  const rawDomain = (item as { domain?: unknown }).domain;
+  const domain = typeof rawDomain === 'string' ? rawDomain.trim() : '';
+  const examples = (item.examples ?? []).filter(example => {
+    const text = (example?.text ?? '').trim();
+    return text !== '' && text !== '无' && text !== '暂无';
+  });
+  return { gloss: item.gloss, domain, examples };
 }
 
 interface SenseExampleListProps {
@@ -220,8 +320,6 @@ interface DictSectionBlockProps {
   section: DictEntrySection;
   sectionIndex: number;
   entryIndex: number;
-  entryCount: number;
-  showEntryMeta: boolean;
   activeLang: DictLang;
   theme: EbookDictTheme;
   mutedColor: string;
@@ -235,8 +333,6 @@ function DictSectionBlock({
   section,
   sectionIndex,
   entryIndex,
-  entryCount,
-  showEntryMeta,
   activeLang,
   theme,
   mutedColor,
@@ -244,6 +340,9 @@ function DictSectionBlock({
   expandedExampleKeys,
   onToggleExamples,
 }: DictSectionBlockProps) {
+  const displayPos =
+    normalizeDisplayPos(section.pos, entry.headword) ||
+    normalizeDisplayPos(entry.pos, entry.headword);
   return (
     <section
       key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
@@ -256,28 +355,12 @@ function DictSectionBlock({
         >
           {resolveSectionLabel(section.label, activeLang)}
         </span>
-        {entry.pos && (
+        {displayPos && (
           <span
             className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
             style={{ borderColor: theme.border, color: mutedColor }}
           >
-            {entry.pos}
-          </span>
-        )}
-        {section.pos && section.pos !== entry.pos && (
-          <span
-            className="ef-mono inline-flex items-center px-1 py-[1px] border text-[9.5px] leading-[1.3] font-bold uppercase"
-            style={{ borderColor: theme.border, color: mutedColor }}
-          >
-            {section.pos}
-          </span>
-        )}
-        {!showEntryMeta && entryCount === 1 && entry.source_name && (
-          <span
-            className="ef-mono text-[10px] leading-[1.4]"
-            style={{ color: mutedColor }}
-          >
-            {entry.source_name}
+            {displayPos}
           </span>
         )}
       </div>
@@ -299,7 +382,17 @@ function DictSectionBlock({
                 {itemIndex + 1}.
               </span>
               <div className="min-w-0 flex-1">
-                <div className="break-words">{sense.gloss}</div>
+                <div className="break-words">
+                  {sense.domain && (
+                    <span
+                      className="ef-mono inline-flex items-center px-1 py-[0.5px] mr-1.5 border text-[9.5px] leading-[1.25] font-bold align-baseline"
+                      style={{ borderColor: theme.border, color: mutedColor }}
+                    >
+                      {sense.domain}
+                    </span>
+                  )}
+                  {sense.gloss}
+                </div>
                 {sense.examples.length > 0 && (
                   <SenseExampleList
                     examples={sense.examples}
@@ -327,6 +420,8 @@ interface DictEntryListProps {
   keyPrefix: string;
   expandedExampleKeys: Set<string>;
   onToggleExamples: (key: string) => void;
+  expandedClassicalKeys: Set<string>;
+  onToggleClassical: (key: string) => void;
 }
 
 function DictEntryList({
@@ -338,6 +433,8 @@ function DictEntryList({
   keyPrefix,
   expandedExampleKeys,
   onToggleExamples,
+  expandedClassicalKeys,
+  onToggleClassical,
 }: DictEntryListProps) {
   return (
     <>
@@ -347,9 +444,43 @@ function DictEntryList({
         const showEntryMeta =
           entryList.length > 1 ||
           (Boolean(entry.headword) && entry.headword !== primaryHeadword);
+        const orderedSections = sortEntrySections(entry.sections, activeLang).map(
+          (section, index) => ({
+            section,
+            index,
+            resolvedLabel: resolveSectionLabel(section.label, activeLang),
+          }),
+        );
+        const primarySections = orderedSections.filter(
+          item => item.resolvedLabel !== '古义考据',
+        );
+        const classicalSections = orderedSections.filter(
+          item => item.resolvedLabel === '古义考据',
+        );
+        const collapseClassical =
+          activeLang === 'zh' &&
+          primarySections.length > 0 &&
+          classicalSections.length > 0;
+        const classicalKey = `${keyPrefix}|classical|${entryIndex}`;
+        const classicalExpanded = expandedClassicalKeys.has(classicalKey);
+        const renderSection = (item: { section: DictEntrySection; index: number }) => (
+          <DictSectionBlock
+            key={`${item.section.label}-${item.section.pos || ''}-${item.index}`}
+            entry={entry}
+            section={item.section}
+            sectionIndex={item.index}
+            entryIndex={entryIndex}
+            activeLang={activeLang}
+            theme={theme}
+            mutedColor={mutedColor}
+            keyPrefix={keyPrefix}
+            expandedExampleKeys={expandedExampleKeys}
+            onToggleExamples={onToggleExamples}
+          />
+        );
         return (
           <article
-            key={`${keyPrefix}-${entry.headword}-${entry.source_name || ''}-${entryIndex}`}
+            key={`${keyPrefix}-${entry.headword}-${entryIndex}`}
             className="flex flex-col gap-2 min-w-0"
           >
             {showEntryMeta && (
@@ -374,34 +505,26 @@ function DictEntryList({
                     </span>
                   )}
                 </div>
-                {entry.source_name && (
-                  <span
-                    className="ef-mono text-[10px] leading-[1.4] shrink-0"
-                    style={{ color: mutedColor }}
-                  >
-                    {entry.source_name}
-                  </span>
-                )}
               </div>
             )}
 
-            {entry.sections.map((section, sectionIndex) => (
-              <DictSectionBlock
-                key={`${section.label}-${section.pos || ''}-${sectionIndex}`}
-                entry={entry}
-                section={section}
-                sectionIndex={sectionIndex}
-                entryIndex={entryIndex}
-                entryCount={entryList.length}
-                showEntryMeta={showEntryMeta}
-                activeLang={activeLang}
-                theme={theme}
-                mutedColor={mutedColor}
-                keyPrefix={keyPrefix}
-                expandedExampleKeys={expandedExampleKeys}
-                onToggleExamples={onToggleExamples}
-              />
-            ))}
+            {!collapseClassical && orderedSections.map(renderSection)}
+            {collapseClassical && (
+              <>
+                {primarySections.map(renderSection)}
+                <div className="flex flex-col gap-1.5 min-w-0">
+                  <button
+                    type="button"
+                    aria-expanded={classicalExpanded}
+                    onClick={() => onToggleClassical(classicalKey)}
+                    className="ef-pressable self-start p-0 border-0 bg-transparent ef-mono text-[11px] leading-[1.45] font-bold text-[#f3c704] cursor-pointer hover:opacity-80"
+                  >
+                    {classicalExpanded ? '收起古义考据 ▴' : '展开古义考据 ▾'}
+                  </button>
+                  {classicalExpanded && classicalSections.map(renderSection)}
+                </div>
+              </>
+            )}
           </article>
         );
       })}
@@ -503,6 +626,9 @@ export function EbookDictPopover({
   const [expandedExampleKeys, setExpandedExampleKeys] = useState<Set<string>>(
     () => new Set(),
   );
+  const [expandedClassicalKeys, setExpandedClassicalKeys] = useState<Set<string>>(
+    () => new Set(),
+  );
   const [fallbackExpanded, setFallbackExpanded] = useState(false);
 
   const hasSelection = Boolean(selection);
@@ -555,6 +681,7 @@ export function EbookDictPopover({
 
   useEffect(() => {
     setExpandedExampleKeys(prev => (prev.size === 0 ? prev : new Set()));
+    setExpandedClassicalKeys(prev => (prev.size === 0 ? prev : new Set()));
     setFallbackExpanded(false);
   }, [currentLookupKey]);
 
@@ -704,15 +831,16 @@ export function EbookDictPopover({
     }
     for (const entry of response.entries) {
       if (entry.headword && entry.headword !== primary) lines.push(entry.headword);
-      for (const section of entry.sections) {
-        const posParts: string[] = [];
-        if (entry.pos) posParts.push(entry.pos);
-        if (section.pos && section.pos !== entry.pos) posParts.push(section.pos);
-        const pos = posParts.length > 0 ? ` ${posParts.join(' / ')}` : '';
+      for (const section of sortEntrySections(entry.sections, activeLang)) {
+        const displayPos =
+          normalizeDisplayPos(section.pos, entry.headword) ||
+          normalizeDisplayPos(entry.pos, entry.headword);
+        const pos = displayPos ? ` ${displayPos}` : '';
         lines.push(`【${resolveSectionLabel(section.label, activeLang)}】${pos}`);
         section.items.forEach((item, index) => {
           const sense = normalizeSenseItem(item);
-          lines.push(`${index + 1}. ${sense.gloss}`);
+          const domainPrefix = sense.domain ? `[${sense.domain}] ` : '';
+          lines.push(`${index + 1}. ${domainPrefix}${sense.gloss}`);
           const firstExample = sense.examples[0];
           if (firstExample) {
             lines.push(`   例：${firstExample.text}`);
@@ -756,6 +884,15 @@ export function EbookDictPopover({
 
   const handleToggleExamples = (key: string) => {
     setExpandedExampleKeys(prev => {
+      const next = new Set(prev);
+      if (next.has(key)) next.delete(key);
+      else next.add(key);
+      return next;
+    });
+  };
+
+  const handleToggleClassical = (key: string) => {
+    setExpandedClassicalKeys(prev => {
       const next = new Set(prev);
       if (next.has(key)) next.delete(key);
       else next.add(key);
@@ -1004,6 +1141,8 @@ export function EbookDictPopover({
               keyPrefix="main"
               expandedExampleKeys={expandedExampleKeys}
               onToggleExamples={handleToggleExamples}
+              expandedClassicalKeys={expandedClassicalKeys}
+              onToggleClassical={handleToggleClassical}
             />
             {matchedPhrase && fallbackEntries.length > 0 && (
               <div
@@ -1030,6 +1169,8 @@ export function EbookDictPopover({
                       keyPrefix="fallback"
                       expandedExampleKeys={expandedExampleKeys}
                       onToggleExamples={handleToggleExamples}
+                      expandedClassicalKeys={expandedClassicalKeys}
+                      onToggleClassical={handleToggleClassical}
                     />
                   </div>
                 )}

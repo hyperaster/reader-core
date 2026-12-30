@@ -1,0 +1,163 @@
+name: Build and Publish Offline Dictionaries
+
+on:
+  workflow_dispatch:
+    inputs:
+      langs:
+        description: Dictionary languages to build
+        required: true
+        default: all
+        type: choice
+        options:
+          - all
+          - zh
+          - ja
+          - en
+  schedule:
+    - cron: '0 3 1 * *'
+
+permissions:
+  contents: write
+
+concurrency:
+  group: reader-core-build-dicts
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    outputs:
+      langs: ${{ steps.matrix.outputs.langs }}
+    steps:
+      - id: matrix
+        name: Resolve language matrix
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            requested="${{ inputs.langs }}"
+          else
+            requested="all"
+          fi
+          case "$requested" in
+            all)
+              langs='["zh","ja","en"]'
+              ;;
+            zh|ja|en)
+              langs="[\"$requested\"]"
+              ;;
+            *)
+              echo "Unsupported language selection: $requested" >&2
+              exit 1
+              ;;
+          esac
+          echo "langs=$langs" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: plan
+    strategy:
+      fail-fast: false
+      matrix:
+        lang: ${{ fromJson(needs.plan.outputs.langs) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Build dictionary (${{ matrix.lang }})
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          python3 -m scripts.dict_builder.cli build \
+            --lang "${{ matrix.lang }}" \
+            --out-dir dist \
+            --work-dir work
+
+      - name: Upload dictionary artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: dict-${{ matrix.lang }}
+          path: |
+            dist/dict_${{ matrix.lang }}.db.gz
+            dist/pack_${{ matrix.lang }}.json
+          retention-days: 3
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Download built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Download existing manifest
+        run: gh release download dicts-latest -p manifest.json -O existing_manifest.json || true
+
+      - name: Merge dictionary manifest
+        run: |
+          python3 -m scripts.dict_builder.cli merge-manifest \
+            --pack-dir dist \
+            --output dist/manifest.json \
+            --existing existing_manifest.json \
+            --release-tag dicts-latest
+
+      - name: Create or update release and upload assets
+        run: |
+          if ! gh release view dicts-latest >/dev/null 2>&1; then
+            gh release create dicts-latest \
+              --title "Offline Dictionaries (Schema v3)" \
+              --notes "Offline dictionary packs built with Schema v3."
+          fi
+          gh release upload dicts-latest dist/dict_*.db.gz dist/manifest.json --clobber
+
+          python3 - <<'PY' > release-notes.md
+          import datetime as dt
+          import json
+          from pathlib import Path
+
+          manifest = json.loads(Path("dist/manifest.json").read_text(encoding="utf-8"))
+          built_at = int(manifest.get("built_at", 0))
+          built_text = dt.datetime.fromtimestamp(
+              built_at, tz=dt.timezone.utc
+          ).strftime("%Y-%m-%d %H:%M UTC")
+          lines = [
+              "Offline dictionary packs built with Schema v3.",
+              "",
+              f"Manifest updated: {built_text} (`{built_at}`)",
+              "",
+          ]
+          packs = manifest.get("packs") or {}
+          for lang in ("zh", "ja", "en"):
+              pack = packs.get(lang)
+              if not pack:
+                  continue
+              gz_mib = float(pack.get("gz_size_bytes", 0)) / (1024 * 1024)
+              db_mib = float(pack.get("db_size_bytes", 0)) / (1024 * 1024)
+              lines.append(
+                  f"- **{lang}**: {int(pack.get('entry_count', 0)):,} entries, "
+                  f"{int(pack.get('phrase_count', 0)):,} phrases, "
+                  f"{int(pack.get('example_entries', 0)):,} entries with examples; "
+                  f"{gz_mib:.1f} MiB gzip / {db_mib:.1f} MiB SQLite"
+              )
+          print("\n".join(lines))
+          PY
+
+          gh release edit dicts-latest --notes-file release-notes.md

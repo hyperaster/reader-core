@@ -43,9 +43,9 @@ const DICT_ROWS: Array<{
   label: string;
   coverage: string;
 }> = [
-  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '现代汉语释义、拼音与成语例句' },
+  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '现代释义、拼音、成语、古义考据与双语例句' },
   { lang: 'en', code: 'EN', label: '英语词典', coverage: '英中双解、英英释义、音标、例句与固定短语' },
-  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '日日释义、中日释义、假名声调、例句与惯用句' },
+  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '中日双解、日日释义、日英对照、声调、例句与惯用句' },
 ];
 
 const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
@@ -57,7 +57,7 @@ const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = 
 ];
 
 const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
-  net: ['proxy_enabled', 'proxy_url'],
+  net: ['proxy_enabled', 'proxy_url', 'suwayomi_github_mirror'],
   cloud: [
     'cloud_enabled',
     'suwayomi_auto_download',
@@ -65,7 +65,6 @@ const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
     'suwayomi_external_url',
     'suwayomi_auth_user',
     'suwayomi_auth_pass',
-    'suwayomi_github_mirror',
     'cloud_poll_hours',
   ],
   library: [
@@ -856,7 +855,7 @@ export function SettingsPage({
                 title="启用网络代理"
                 desc={
                   <>
-                    <div>开启：外网刮削与勾选代理的云端扩展通过下方代理出口访问。</div>
+                    <div>开启：外网刮削、云端书源与离线词典下载通过下方代理出口访问。</div>
                     <div>关闭：全部外网请求走容器直连网络。</div>
                   </>
                 }
@@ -875,6 +874,13 @@ export function SettingsPage({
                   onChange={e => patchAdminField('net', 'proxy_url', e.target.value)}
                   hint="支持 HTTP、HTTPS、SOCKS5 或 SOCKS5H 地址。"
                 />
+                <Field
+                  label="GITHUB 镜像加速前缀"
+                  optional
+                  value={form.suwayomi_github_mirror || ''}
+                  onChange={e => patchAdminField('net', 'suwayomi_github_mirror', e.target.value)}
+                  hint="用于加速云端内核与离线词典的 GITHUB 资源拉取，留空走直连或上方代理。"
+                />
               </div>
               <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
                 {dirtyPanel.net ? (
@@ -885,7 +891,7 @@ export function SettingsPage({
                 <Button
                   variant="accent"
                   disabled={savingPanel === 'net' || !dirtyPanel.net}
-                  onClick={() => void saveAdminPanel('net', ['proxy_enabled', 'proxy_url'])}
+                  onClick={() => void saveAdminPanel('net', ADMIN_PANEL_KEYS.net)}
                 >
                   {savingPanel === 'net' ? '保存中...' : 'APPLY // 保存'}
                 </Button>
@@ -1035,17 +1041,6 @@ export function SettingsPage({
                         }
                         hint="单位小时，填 0 停用自动追更。"
                       />
-                      <div className="md:col-span-2">
-                        <Field
-                          label="镜像加速前缀"
-                          optional
-                          value={form.suwayomi_github_mirror || ''}
-                          onChange={e =>
-                            patchAdminField('cloud', 'suwayomi_github_mirror', e.target.value)
-                          }
-                          hint="可选加速前缀，留空走直连或网络代理设置。"
-                        />
-                      </div>
                     </div>
 
                     <div className="flex flex-wrap items-center gap-2 min-w-0 max-w-full">
@@ -1287,7 +1282,7 @@ export function SettingsPage({
                     DICT // EPUB 离线词典库
                   </span>
                   <span className="text-[11.5px] text-[var(--text-2)]">
-                    词典数据保存在服务端数据目录，下载时自动沿用网络代理与镜像加速设置。支持释义、例句与英日短语离线检索。
+                    预构建词典包托管于 GITHUB 发行版，下载时自动沿用网络代理与镜像加速设置，无需本地建库。
                   </span>
                 </div>
                 <div className="flex items-center gap-2 flex-wrap ml-auto">
@@ -1328,6 +1323,8 @@ export function SettingsPage({
                   const packQueued = Boolean(pack?.stage?.includes('排队'));
                   const installed = Boolean(pack?.installed || pack?.state === 'ready');
                   const pctText = Math.round(Number(pack?.progress_pct) || 0);
+                  const dlBytes = Number(pack?.downloaded_bytes) || 0;
+                  const totBytes = Number(pack?.total_bytes) || 0;
                   const progressPct = packQueued
                     ? 0
                     : Math.max(4, Math.min(100, Number(pack?.progress_pct) || 0));
@@ -1355,7 +1352,13 @@ export function SettingsPage({
                                   {pack.stage || (pack.state === 'building' ? '构建中' : '下载中')}
                                 </span>
                                 <span className="tabular-nums shrink-0">
-                                  {packQueued ? '排队中' : `${pctText}%`}
+                                  {packQueued
+                                    ? '排队中'
+                                    : pack.state === 'downloading' && totBytes > 0
+                                      ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} / ${formatSuwayomiMb(totBytes)} MB`
+                                      : pack.state === 'downloading' && dlBytes > 0
+                                        ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} MB`
+                                        : `${pctText}%`}
                                 </span>
                               </div>
                               <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">

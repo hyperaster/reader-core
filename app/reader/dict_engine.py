@@ -1,26 +1,23 @@
 """Managed offline SQLite dictionary engine for ZH, EN, and JA lookups."""
 from __future__ import annotations
 
-import csv
 import gzip
-import io
+import hashlib
 import json
 import logging
 import os
 import re
-import shutil
 import sqlite3
 import threading
-import time
 import unicodedata
-import zipfile
+import zlib
 from collections import deque
 from contextlib import closing
-from pathlib import Path, PurePosixPath
-from typing import Any, Callable, Iterable, Iterator
+from pathlib import Path
+from typing import Any, Iterable
 
 from .. import config, db
-from ..core.stream_download import apply_github_mirror, download_file
+from ..core import stream_download
 
 logger = logging.getLogger(__name__)
 
@@ -28,96 +25,30 @@ _UA = "ReaderHub-Dict/1.0"
 _LANGS = ("zh", "en", "ja")
 _LABELS = {"zh": "中文词典", "en": "英语双解词典", "ja": "日语词典"}
 _SOURCES = {
-    "zh": "chinese-xinhua (word/ci/idiom) + Kaikki zhwiktionary 汉语",
-    "en": "ECDICT + Kaikki zhwiktionary 英语 + Kaikki English Wiktionary",
-    "ja": "Kaikki jawiktionary 日本語 + zhwiktionary 日语 + English Wiktionary (Japanese) + Kanjium accents",
+    "zh": "chinese-xinhua (word/ci/idiom) + Kaikki zhwiktionary 汉语 · GitHub Releases dicts-latest",
+    "en": "ECDICT + Kaikki zhwiktionary 英语 + Kaikki English Wiktionary · GitHub Releases dicts-latest",
+    "ja": "Kaikki jawiktionary 日本語 + zhwiktionary 日语 + English Wiktionary (Japanese) + Kanjium accents · GitHub Releases dicts-latest",
 }
-_ZH_URLS = {
-    "word": "https://github.com/pwxcoo/chinese-xinhua/raw/master/data/word.json",
-    "ci": "https://github.com/pwxcoo/chinese-xinhua/raw/master/data/ci.json",
-    "idiom": "https://github.com/pwxcoo/chinese-xinhua/raw/master/data/idiom.json",
-}
-_ZH_WIKI_URL = (
-    "https://kaikki.org/zhwiktionary/%E6%B1%89%E8%AF%AD/"
-    "kaikki.org-dictionary-%E6%B1%89%E8%AF%AD.jsonl.gz"
-)
-_EN_URLS = (
-    ("ecdict.csv",
-     "https://github.com/skywind3000/ECDICT/raw/master/ecdict.csv"),
-    ("ecdict-sqlite-28.zip",
-     "https://github.com/skywind3000/ECDICT/releases/download/1.0.28/ecdict-sqlite-28.zip"),
-    ("ecdict.mini.csv",
-     "https://github.com/skywind3000/ECDICT/raw/master/ecdict.mini.csv"),
-)
-_EN_ZH_WIKI_URL = (
-    "https://kaikki.org/zhwiktionary/%E8%8B%B1%E8%AF%AD/"
-    "kaikki.org-dictionary-%E8%8B%B1%E8%AF%AD.jsonl.gz"
-)
-_EN_DICT_URL = (
-    "https://kaikki.org/dictionary/English/"
-    "kaikki.org-dictionary-English.jsonl.gz"
-)
-_JA_JP_URL = (
-    "https://kaikki.org/jawiktionary/%E6%97%A5%E6%9C%AC%E8%AA%9E/"
-    "kaikki.org-dictionary-%E6%97%A5%E6%9C%AC%E8%AA%9E.jsonl.gz"
-)
-_JA_ZH_URL = (
-    "https://kaikki.org/zhwiktionary/%E6%97%A5%E8%AF%AD/"
-    "kaikki.org-dictionary-%E6%97%A5%E8%AF%AD.jsonl.gz"
-)
-_JA_EN_DICT_URL = (
-    "https://kaikki.org/dictionary/Japanese/"
-    "kaikki.org-dictionary-Japanese.jsonl.gz"
-)
-_JA_ACCENTS_URL = (
-    "https://github.com/mifunetoshiro/kanjium/raw/master/"
-    "data/source_files/raw/accents.txt"
+_DEFAULT_RELEASE_BASE = (
+    "https://github.com/hyperaster/reader-core/releases/download/dicts-latest"
 )
 _CHUNK = 64 * 1024
 _MAX_ENTRIES = 6
 _MAX_EXAMPLES = 3
 _MAX_EXAMPLE_CHARS = 220
-_MAX_PHRASE_WORDS = 7
 _ACTIVE_STATES = ("downloading", "building")
 
-_TABLES_SQL = """
-CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
-CREATE TABLE entries (
-  id INTEGER PRIMARY KEY AUTOINCREMENT,
-  headword TEXT NOT NULL,
-  normalized TEXT NOT NULL,
-  reading TEXT DEFAULT '',
-  pitch TEXT DEFAULT '',
-  pos TEXT DEFAULT '',
-  source_name TEXT DEFAULT '',
-  sections_json TEXT NOT NULL,
-  freq INTEGER DEFAULT 0,
-  is_phrase INTEGER DEFAULT 0
-);
-CREATE TABLE forms (
-  form TEXT NOT NULL,
-  lemma TEXT NOT NULL
-);
-CREATE TABLE phrases (
-  phrase TEXT NOT NULL,
-  normalized TEXT NOT NULL,
-  first_token TEXT NOT NULL,
-  word_count INTEGER NOT NULL DEFAULT 1,
-  headword TEXT NOT NULL
-);
-"""
-_INDEXES_SQL = """
-CREATE INDEX IF NOT EXISTS idx_entries_headword ON entries(headword);
-CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized);
-CREATE INDEX IF NOT EXISTS idx_entries_reading ON entries(reading);
-CREATE INDEX IF NOT EXISTS idx_forms_form ON forms(form);
-CREATE INDEX IF NOT EXISTS idx_phrases_first ON phrases(first_token);
-CREATE INDEX IF NOT EXISTS idx_phrases_norm ON phrases(normalized);
-"""
 
 _lang_locks = {lang: threading.RLock() for lang in _LANGS}
 _lang_state: dict[str, dict[str, Any]] = {
-    lang: {"state": "idle", "progress_pct": 0, "stage": "", "error": ""}
+    lang: {
+        "state": "idle",
+        "progress_pct": 0,
+        "stage": "",
+        "downloaded_bytes": 0,
+        "total_bytes": 0,
+        "error": "",
+    }
     for lang in _LANGS
 }
 _queue_lock = threading.RLock()
@@ -134,6 +65,12 @@ def _dicts_dir() -> Path:
 
 def _dict_path(lang: str) -> Path:
     return _dicts_dir() / f"dict_{lang}.db"
+
+
+def _release_base() -> str:
+    return (
+        os.environ.get("READER_HUB_DICT_RELEASE_BASE") or _DEFAULT_RELEASE_BASE
+    ).strip().rstrip("/")
 
 
 def _check_lang(lang: str, *, allow_all: bool = False) -> str:
@@ -156,59 +93,7 @@ def _short_error(exc: BaseException, proxy_url: str = "") -> str:
     return detail
 
 
-def _download_source(
-    url: str,
-    name: str,
-    dst: Path,
-    proxy_url: str,
-    mirror: str,
-    on_progress: Callable[[int, int], None] | None = None,
-    *,
-    max_retries: int = 5,
-    expected_kind: str = "",
-) -> None:
-    try:
-        download_file(
-            url,
-            dst,
-            proxy_url=proxy_url,
-            mirror=mirror,
-            user_agent=_UA,
-            on_progress=on_progress,
-            max_retries=max_retries,
-            expected_kind=expected_kind,
-        )
-    except Exception as exc:
-        detail = _short_error(exc, proxy_url)
-        raise RuntimeError(f"下载 {name} 失败: {detail}") from exc
-
-
-def _extract_sqlite_member(archive: Path, dst: Path) -> None:
-    if not zipfile.is_zipfile(archive):
-        raise RuntimeError("ECDICT 下载文件不是有效的 ZIP 归档")
-    with zipfile.ZipFile(archive) as zf:
-        candidate = None
-        for info in zf.infolist():
-            if not info.filename.lower().endswith((".db", ".sqlite", ".sqlite3")):
-                continue
-            if "\\" in info.filename or "\x00" in info.filename:
-                raise RuntimeError("ECDICT ZIP 存在不安全路径")
-            name = PurePosixPath(info.filename)
-            if name.is_absolute() or ".." in name.parts:
-                raise RuntimeError("ECDICT ZIP 存在不安全路径")
-            if ((info.external_attr >> 16) & 0xF000) == 0xA000:
-                raise RuntimeError("ECDICT ZIP 存在符号链接")
-            if Path(info.filename).name == "stardict.db" or candidate is None:
-                candidate = info
-        if candidate is None:
-            raise RuntimeError("ECDICT ZIP 中未找到 SQLite 数据库")
-        dst.unlink(missing_ok=True)
-        with zf.open(candidate) as src, dst.open("wb") as out:
-            shutil.copyfileobj(src, out, _CHUNK)
-
-
 _KANA_RE = re.compile(r"[\u3040-\u30ff\u31f0-\u31ff\uff66-\uff9f]")
-_CJK_RE = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff]")
 _ASCII_ALPHA_RE = re.compile(r"[A-Za-z]")
 
 
@@ -244,40 +129,10 @@ def _detect_lang(word: str) -> str:
     return "zh"
 
 
-def _is_kana(value: str) -> bool:
-    return bool(_KANA_RE.search(unicodedata.normalize("NFKC", str(value or ""))))
-
-
 def _clean_text(value: Any) -> str:
     text = str(value or "").replace("\x00", "")
     text = text.replace("\r\n", "\n").replace("\r", "\n")
     return text.strip()
-
-
-def _dedupe_strings(values: Iterable[Any]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for value in values:
-        item = _clean_text(value)
-        if item and item not in seen:
-            seen.add(item)
-            out.append(item)
-    return out
-
-
-def _split_items(value: Any) -> list[str]:
-    text = _clean_text(value)
-    if not text:
-        return []
-    return _dedupe_strings(line.strip() for line in text.splitlines() if line.strip())
-
-
-def _make_section(label: str, pos: str, items: Iterable[Any]) -> dict[str, Any]:
-    return {
-        "label": label,
-        "pos": str(pos or ""),
-        "items": _dedupe_strings(items),
-    }
 
 
 def _clean_examples(
@@ -302,7 +157,7 @@ def _clean_examples(
             )
         else:
             continue
-        if not text:
+        if not text or text.strip(" \t\r\n。．.！!？?；;") in {"无", "暂无"}:
             continue
         if len(text) > max_chars:
             text = text[: max_chars - 1].rstrip() + "…"
@@ -324,108 +179,6 @@ def _clean_examples(
         if len(out) >= limit:
             break
     return out
-
-
-def _dedupe_senses(
-    senses: Iterable[dict[str, Any]],
-    *,
-    limit: int = _MAX_EXAMPLES,
-) -> list[dict[str, Any]]:
-    merged: list[dict[str, Any]] = []
-    by_key: dict[str, int] = {}
-    for sense in senses:
-        if not isinstance(sense, dict):
-            continue
-        gloss = _clean_text(sense.get("gloss"))
-        examples = list(sense.get("examples") or [])
-        if not gloss and not examples:
-            continue
-        key = " ".join(gloss.casefold().split())
-        if key and key in by_key:
-            existing = merged[by_key[key]]
-            combined = _clean_examples(
-                [*existing.get("examples", []), *examples], limit=limit
-            )
-            existing["examples"] = combined
-            continue
-        item: dict[str, Any] = {
-            "gloss": gloss,
-            "examples": _clean_examples(examples, limit=limit),
-        }
-        if key:
-            by_key[key] = len(merged)
-        merged.append(item)
-    return merged
-
-
-def _make_rich_section(
-    label: str,
-    pos: str,
-    senses: Iterable[Any],
-) -> dict[str, Any] | None:
-    cleaned: list[dict[str, Any]] = []
-    for raw in senses:
-        if isinstance(raw, dict):
-            cleaned.append(raw)
-        elif isinstance(raw, str):
-            cleaned.append({"gloss": raw, "examples": []})
-    merged = _dedupe_senses(cleaned)
-    if not merged:
-        return None
-    return {
-        "label": label,
-        "pos": str(pos or ""),
-        "items": merged,
-    }
-
-
-def _sections_json(sections: Iterable[dict[str, Any] | None]) -> str:
-    cleaned = [sec for sec in sections if sec and sec.get("items")]
-    return json.dumps(cleaned, ensure_ascii=False, separators=(",", ":"))
-
-
-def _phrase_parts(
-    phrase: str, normalized: str, lang: str
-) -> tuple[str, str, str, int, str]:
-    if lang == "en":
-        tokens = normalized.split()
-        first_token = tokens[0] if tokens else normalized
-        word_count = len(tokens) if len(tokens) > 1 else 1
-    else:
-        first_token = normalized[:2] if len(normalized) >= 2 else normalized
-        word_count = max(1, len(normalized.split()))
-    return phrase, normalized, first_token, word_count, phrase
-
-
-def _en_phrase_word_count(headword: str) -> int:
-    parts = [part for part in str(headword or "").strip().split() if part]
-    if len(parts) < 2 or len(parts) > _MAX_PHRASE_WORDS:
-        return 0
-    return len(parts)
-
-
-_JA_PHRASE_POS = {
-    "phrase", "idiom", "proverb", "expression", "prep_phrase",
-}
-_JA_NO_PHRASE_POS = {
-    "romanization", "soft-redirect", "character", "syllable", "punct",
-    "symbol", "name", "affix", "prefix", "suffix", "root", "infix",
-    "postp", "contraction", "combining_form",
-}
-
-
-def _ja_phrase_word(headword: str, pos: str) -> bool:
-    normalized = _normalize_key(headword, "ja")
-    if len(normalized) < 3:
-        return False
-    if not (_KANA_RE.search(normalized) or _CJK_RE.search(normalized)):
-        return False
-    pos_key = str(pos or "").strip().lower()
-    if pos_key in _JA_PHRASE_POS:
-        return True
-    if pos_key in _JA_NO_PHRASE_POS:
-        return False
-    return True
 
 
 _JA_DEINFLECT_MAP: tuple[tuple[str, tuple[str, ...]], ...] = (
@@ -470,618 +223,6 @@ def _ja_deinflect_variants(value: str) -> list[str]:
     return out
 
 
-def _gloss_key(value: Any) -> str:
-    text = unicodedata.normalize("NFKC", _clean_text(value))
-    return " ".join(text.casefold().split())
-
-
-def _gloss_matches(left: str, right: str) -> bool:
-    a = _gloss_key(left)
-    b = _gloss_key(right)
-    if not a or not b:
-        return False
-    if a == b:
-        return True
-    if min(len(a), len(b)) >= 12 and (a in b or b in a):
-        return True
-    return False
-
-
-def _sections_to_rich(
-    sections: Iterable[dict[str, Any]],
-) -> list[dict[str, Any]]:
-    out: list[dict[str, Any]] = []
-    for section in sections:
-        items: list[dict[str, Any]] = []
-        for item in section.get("items") or []:
-            if isinstance(item, dict):
-                gloss = _clean_text(item.get("gloss"))
-                if not gloss:
-                    continue
-                items.append({
-                    "gloss": gloss,
-                    "examples": _clean_examples(item.get("examples") or []),
-                })
-            elif isinstance(item, str) and item.strip():
-                items.append({"gloss": item.strip(), "examples": []})
-        if items:
-            out.append({
-                "label": str(section.get("label") or ""),
-                "pos": str(section.get("pos") or ""),
-                "items": items,
-            })
-    return out
-
-
-def _merge_senses_into_sections(
-    sections: list[dict[str, Any]],
-    label: str,
-    pos: str,
-    senses: Iterable[dict[str, Any]],
-    *,
-    append_without_examples: bool = False,
-) -> bool:
-    """Merge per-sense examples (and optionally new senses) into sections."""
-    changed = False
-    target: dict[str, Any] | None = None
-    for section in sections:
-        if section.get("label") == label:
-            target = section
-            break
-    clean_senses = _dedupe_senses(senses)
-    if not clean_senses:
-        return False
-    if target is None:
-        target = {"label": label, "pos": str(pos or ""), "items": []}
-        sections.append(target)
-    items: list[dict[str, Any]] = target["items"]
-    for sense in clean_senses:
-        gloss = str(sense.get("gloss") or "")
-        examples = _clean_examples(sense.get("examples") or [])
-        if not gloss and not examples:
-            continue
-        match: dict[str, Any] | None = None
-        for item in items:
-            if _gloss_matches(str(item.get("gloss") or ""), gloss):
-                match = item
-                break
-        if match is not None:
-            if examples:
-                merged = _clean_examples(
-                    [*match.get("examples", []), *examples]
-                )
-                if merged != match.get("examples", []):
-                    match["examples"] = merged
-                    changed = True
-            continue
-        if examples or append_without_examples:
-            items.append({"gloss": gloss, "examples": examples})
-            changed = True
-    if not target["items"]:
-        sections.remove(target)
-    return changed
-
-
-def _create_tables(conn: sqlite3.Connection) -> None:
-    conn.executescript(_TABLES_SQL)
-
-
-def _create_indexes(conn: sqlite3.Connection) -> None:
-    conn.executescript(_INDEXES_SQL)
-
-
-def _create_schema(conn: sqlite3.Connection) -> None:
-    _create_tables(conn)
-    _create_indexes(conn)
-
-
-def _insert_batches(
-    conn: sqlite3.Connection, sql: str, rows: Iterable[tuple[Any, ...]],
-    batch_size: int = 2000,
-) -> None:
-    batch: list[tuple[Any, ...]] = []
-    for row in rows:
-        batch.append(row)
-        if len(batch) >= batch_size:
-            conn.executemany(sql, batch)
-            batch.clear()
-    if batch:
-        conn.executemany(sql, batch)
-
-
-_INSERT_ENTRY_SQL = (
-    "INSERT INTO entries (headword, normalized, reading, pitch, pos, "
-    "source_name, sections_json, freq, is_phrase) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
-)
-_INSERT_PHRASE_SQL = (
-    "INSERT INTO phrases (phrase, normalized, first_token, word_count, "
-    "headword) VALUES (?, ?, ?, ?, ?)"
-)
-
-
-def _finalize_db(
-    conn: sqlite3.Connection,
-    lang: str,
-    entry_count: int,
-    sources: str,
-    phrase_count: int = 0,
-    warnings: list[str] | None = None,
-) -> None:
-    conn.commit()
-    _create_indexes(conn)
-    now = str(int(time.time()))
-    meta = (
-        ("schema_version", "2"),
-        ("lang", lang),
-        ("entry_count", str(entry_count)),
-        ("phrase_count", str(phrase_count)),
-        ("updated_at", now),
-        ("sources", sources),
-        ("warnings_json", json.dumps(warnings or [], ensure_ascii=False)),
-    )
-    conn.executemany(
-        "INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", meta
-    )
-    conn.commit()
-
-
-def _open_build_db(db_path: Path) -> sqlite3.Connection:
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-    db_path.unlink(missing_ok=True)
-    conn = sqlite3.connect(db_path, timeout=10)
-    conn.row_factory = sqlite3.Row
-    conn.execute("PRAGMA journal_mode=OFF")
-    conn.execute("PRAGMA synchronous=OFF")
-    conn.execute("PRAGMA temp_store=MEMORY")
-    _create_tables(conn)
-    conn.commit()
-    return conn
-
-
-def _iter_json_array(path: Path) -> Iterator[Any]:
-    text = Path(path).read_text(encoding="utf-8-sig")
-    decoder = json.JSONDecoder()
-    idx = 0
-    size = len(text)
-    while idx < size and text[idx].isspace():
-        idx += 1
-    if idx >= size:
-        return
-    if text[idx] != "[":
-        value, _ = decoder.raw_decode(text, idx)
-        yield value
-        return
-    idx += 1
-    while idx < size:
-        while idx < size and text[idx].isspace():
-            idx += 1
-        if idx >= size or text[idx] == "]":
-            break
-        value, idx = decoder.raw_decode(text, idx)
-        yield value
-        while idx < size and text[idx].isspace():
-            idx += 1
-        if idx < size and text[idx] == ",":
-            idx += 1
-        elif idx < size and text[idx] == "]":
-            break
-        else:
-            raise ValueError(f"JSON 数组格式错误: {path}")
-
-
-def _lang_code_matches(record: dict[str, Any], lang: str) -> bool:
-    code = str(record.get("lang_code") or "").strip().lower()
-    if not code:
-        return True
-    aliases = {
-        "zh": {"zh", "zho", "chi"},
-        "en": {"en", "eng"},
-        "ja": {"ja", "jpn"},
-    }[lang]
-    return code in aliases
-
-
-def _kaikki_senses(
-    record: dict[str, Any], *, split_combined: bool = False
-) -> list[dict[str, Any]]:
-    """Extract rich per-sense glosses and structured examples from Kaikki."""
-    out: list[dict[str, Any]] = []
-    for sense in record.get("senses") or []:
-        if not isinstance(sense, dict):
-            continue
-        glosses = sense.get("glosses") or sense.get("raw_glosses") or []
-        gloss = "；".join(_dedupe_strings(glosses))
-        raw_examples: list[dict[str, str]] = []
-        for raw in sense.get("examples") or []:
-            if not isinstance(raw, dict):
-                continue
-            text = _clean_text(raw.get("text") or raw.get("example") or "")
-            if not text:
-                continue
-            translation = _clean_text(raw.get("translation") or "")
-            if split_combined and not translation and "\u3000" in text:
-                left, right = text.split("\u3000", 1)
-                if left.strip() and right.strip():
-                    text, translation = left.strip(), right.strip()
-            reading = _clean_text(
-                raw.get("roman") or raw.get("reading") or ""
-            )
-            raw_examples.append({
-                "text": text,
-                "translation": translation,
-                "reading": reading,
-            })
-        examples = _clean_examples(raw_examples)
-        if not gloss and not examples:
-            continue
-        out.append({"gloss": gloss, "examples": examples})
-    return _dedupe_senses(out)
-
-
-def _wiki_is_phrase(headword: str, pos: str, lang: str) -> bool:
-    pos_key = str(pos or "").strip().lower()
-    normalized = _normalize_key(headword, lang)
-    if lang == "zh":
-        return (
-            pos_key in ("phrase", "idiom", "proverb", "expression")
-            and len(normalized) >= 3
-        )
-    if lang == "en":
-        return bool(
-            _en_phrase_word_count(headword)
-            and pos_key not in (
-                "name", "character", "punct", "symbol",
-                "romanization", "soft-redirect",
-            )
-        )
-    return _ja_phrase_word(headword, pos)
-
-
-def _group_wiki_records(
-    records: Iterable[dict[str, Any]],
-    lang: str,
-    *,
-    split_combined: bool = False,
-) -> dict[str, list[dict[str, Any]]]:
-    groups: dict[str, list[dict[str, Any]]] = {}
-    for record in records:
-        if not isinstance(record, dict) or not _lang_code_matches(record, lang):
-            continue
-        headword = _clean_text(record.get("word"))
-        if not headword or len(headword) > 80:
-            continue
-        pos = _clean_text(record.get("pos") or record.get("pos_title"))
-        senses = _kaikki_senses(record, split_combined=split_combined)
-        if not senses:
-            continue
-        normalized = _normalize_key(headword, lang)
-        if not normalized:
-            continue
-        groups.setdefault(normalized, []).append({
-            "headword": headword,
-            "normalized": normalized,
-            "pos": pos,
-            "senses": senses,
-            "is_phrase": _wiki_is_phrase(headword, pos, lang),
-        })
-    return groups
-
-
-def _iter_wiki_source(
-    records: Iterable[dict[str, Any]] | None,
-    path: Path | None,
-    *,
-    paths: Iterable[Path] | None = None,
-) -> Iterable[dict[str, Any]]:
-    if records is not None:
-        return records
-    source_paths: list[Path] = []
-    if path is not None:
-        source_paths.append(Path(path))
-    if paths is not None:
-        source_paths.extend(Path(item) for item in paths)
-    if not source_paths:
-        return ()
-
-    def rows() -> Iterator[dict[str, Any]]:
-        for source_path in source_paths:
-            yield from _iter_kaikki_jsonl(source_path)
-
-    return rows()
-
-
-def build_zh_database(
-    db_path: Path,
-    *,
-    word_rows: Iterable[dict[str, Any]] | None = None,
-    ci_rows: Iterable[dict[str, Any]] | None = None,
-    idiom_rows: Iterable[dict[str, Any]] | None = None,
-    word_path: Path | None = None,
-    ci_path: Path | None = None,
-    idiom_path: Path | None = None,
-    wiki_records: Iterable[dict[str, Any]] | None = None,
-    wiki_path: Path | None = None,
-    kaikki_records: Iterable[dict[str, Any]] | None = None,
-    kaikki_path: Path | None = None,
-    warnings: list[str] | None = None,
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> int:
-    """Build a Chinese dictionary with rich senses, examples, and phrases."""
-    conn = _open_build_db(db_path)
-    count = 0
-    phrase_count = 0
-    entry_batch: list[tuple[Any, ...]] = []
-    phrase_batch: list[tuple[Any, ...]] = []
-    phrase_seen: set[str] = set()
-    last_emit = 0.0
-
-    def emit_progress(done: float, stage: str, *, force: bool = False) -> None:
-        nonlocal last_emit
-        if on_progress is None:
-            return
-        now = time.monotonic()
-        if not force and now - last_emit < 0.5:
-            return
-        last_emit = now
-        on_progress(max(0, min(100, int(done))), 100, stage)
-
-    def flush() -> None:
-        nonlocal phrase_count
-        if entry_batch:
-            conn.executemany(_INSERT_ENTRY_SQL, entry_batch)
-            entry_batch.clear()
-        if phrase_batch:
-            conn.executemany(_INSERT_PHRASE_SQL, phrase_batch)
-            phrase_count += len(phrase_batch)
-            phrase_batch.clear()
-
-    def queue_phrase(phrase: str, normalized: str, is_phrase: int) -> None:
-        if not is_phrase or normalized in phrase_seen:
-            return
-        phrase_seen.add(normalized)
-        phrase_batch.append(_phrase_parts(phrase, normalized, "zh"))
-
-    try:
-        emit_progress(0, "构建中文词典", force=True)
-        raw_wiki_source = _iter_wiki_source(
-            wiki_records if wiki_records is not None else kaikki_records,
-            wiki_path if wiki_path is not None else kaikki_path,
-        )
-        wiki_seen = 0
-
-        def progress_wiki_source() -> Iterator[dict[str, Any]]:
-            nonlocal wiki_seen
-            for record in raw_wiki_source:
-                wiki_seen += 1
-                if wiki_seen % 500 == 0:
-                    emit_progress(
-                        20 * min(wiki_seen / 50000.0, 0.95),
-                        "解析 Kaikki 汉语词典",
-                    )
-                yield record
-
-        wiki_groups = _group_wiki_records(
-            progress_wiki_source(), "zh"
-        )
-        emit_progress(20, "已整理 Kaikki 汉语词典", force=True)
-        wiki_consumed: set[str] = set()
-        sources = (
-            (
-                "word",
-                word_rows if word_rows is not None else (
-                    _iter_json_array(word_path)
-                    if word_path is not None else ()
-                ),
-                20, 45, 12000,
-            ),
-            (
-                "ci",
-                ci_rows if ci_rows is not None else (
-                    _iter_json_array(ci_path)
-                    if ci_path is not None else ()
-                ),
-                45, 68, 25000,
-            ),
-            (
-                "idiom",
-                idiom_rows if idiom_rows is not None else (
-                    _iter_json_array(idiom_path)
-                    if idiom_path is not None else ()
-                ),
-                68, 82, 25000,
-            ),
-        )
-        for kind, iterable, start_pct, end_pct, expected in sources:
-            emit_progress(start_pct, f"构建 chinese-xinhua {kind}", force=True)
-            seen = 0
-            for record in iterable:
-                seen += 1
-                if seen % 500 == 0:
-                    fraction = min(seen / float(expected), 0.95)
-                    emit_progress(
-                        start_pct + (end_pct - start_pct) * fraction,
-                        f"构建 chinese-xinhua {kind}",
-                    )
-                if not isinstance(record, dict):
-                    continue
-                headword = _clean_text(
-                    record.get("word") if kind != "ci" else record.get("ci")
-                )
-                items = _split_items(record.get("explanation"))
-                if not headword or not items:
-                    continue
-                reading = _clean_text(record.get("pinyin"))
-                normalized = _normalize_key(headword, "zh")
-                idiom_example: list[dict[str, str]] = []
-                if kind == "idiom" and record.get("example"):
-                    idiom_example = _clean_examples([record.get("example")])
-                senses = [
-                    {
-                        "gloss": item,
-                        "examples": idiom_example if idx == 0 else [],
-                    }
-                    for idx, item in enumerate(items)
-                ]
-                sections: list[dict[str, Any]] = []
-                section = _make_rich_section("中文释义", "", senses)
-                if section:
-                    sections.append(section)
-                if normalized in wiki_groups and normalized not in wiki_consumed:
-                    wiki_consumed.add(normalized)
-                    for group in wiki_groups[normalized]:
-                        _merge_senses_into_sections(
-                            sections, "中文释义", group["pos"],
-                            group["senses"], append_without_examples=True,
-                        )
-                if not sections:
-                    continue
-                is_phrase = (
-                    1 if kind == "idiom" and len(normalized) >= 3 else 0
-                )
-                entry_batch.append((
-                    headword, normalized, reading, "", "", "chinese-xinhua",
-                    _sections_json(sections), 0, is_phrase,
-                ))
-                queue_phrase(headword, normalized, is_phrase)
-                count += 1
-                if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
-                    flush()
-            emit_progress(end_pct, f"已完成 chinese-xinhua {kind}", force=True)
-        wiki_entries = [
-            (normalized, groups)
-            for normalized, groups in wiki_groups.items()
-            if normalized not in wiki_consumed
-        ]
-        wiki_total = max(1, len(wiki_entries))
-        emit_progress(82, "构建 Kaikki 汉语词典词条", force=True)
-        for index, (normalized, groups) in enumerate(wiki_entries, 1):
-            if index % 500 == 0:
-                emit_progress(
-                    82 + 17 * index / wiki_total,
-                    "构建 Kaikki 汉语词典词条",
-                )
-            combined: list[dict[str, Any]] = []
-            is_phrase = 0
-            for group in groups:
-                combined = _dedupe_senses([*combined, *group["senses"]])
-                if group["is_phrase"]:
-                    is_phrase = 1
-            headword = groups[0]["headword"]
-            pos = groups[0]["pos"]
-            section = _make_rich_section("中文释义", pos, combined)
-            if not section:
-                continue
-            entry_batch.append((
-                headword, normalized, "", "", pos, "zhwiktionary",
-                _sections_json((section,)), 0, is_phrase,
-            ))
-            queue_phrase(headword, normalized, is_phrase)
-            count += 1
-            if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
-                flush()
-        flush()
-        emit_progress(100, "中文词典构建完成", force=True)
-        _finalize_db(
-            conn, "zh", count, _SOURCES["zh"], phrase_count,
-            warnings=warnings,
-        )
-        return count
-    finally:
-        conn.close()
-
-
-def _ecdict_freq(bnc: Any, frq: Any) -> int:
-    ranks: list[int] = []
-    for raw in (bnc, frq):
-        try:
-            value = int(str(raw).strip())
-        except (TypeError, ValueError):
-            continue
-        if value > 0:
-            ranks.append(value)
-    if not ranks:
-        return 0
-    return max(0, 1_000_000 - min(ranks))
-
-
-def _parse_ecdict_exchange(
-    headword: str, exchange: Any
-) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-
-    def add(form: str, lemma: str) -> None:
-        pair = (_strip_trailing_punct(form), _strip_trailing_punct(lemma))
-        if pair[0] and pair[1] and pair not in seen:
-            seen.add(pair)
-            pairs.append(pair)
-
-    for part in str(exchange or "").split("/"):
-        code, sep, raw_value = part.partition(":")
-        code = code.strip()
-        value = raw_value.strip()
-        if not sep or not code or not value:
-            continue
-        if code == "0":
-            add(headword, value)
-        elif code != "1":
-            add(value, headword)
-    return pairs
-
-
-def _iter_ecdict_sqlite(path: Path) -> Iterator[dict[str, Any]]:
-    uri = Path(path).resolve().as_uri() + "?mode=ro"
-    conn = sqlite3.connect(uri, uri=True, timeout=10)
-    try:
-        tables = [
-            str(row[0])
-            for row in conn.execute(
-                "SELECT name FROM sqlite_master WHERE type = 'table'"
-            )
-        ]
-        table = "stardict" if "stardict" in tables else next(
-            (name for name in tables if not name.startswith("sqlite_")), ""
-        )
-        if not table:
-            raise RuntimeError("ECDICT SQLite 中未找到词条表")
-        qtable = '"' + table.replace('"', '""') + '"'
-        columns = {
-            str(row[1])
-            for row in conn.execute(f"PRAGMA table_info({qtable})")
-        }
-        if "word" not in columns:
-            raise RuntimeError("ECDICT SQLite 缺少 word 字段")
-        selected = (
-            "word", "phonetic", "definition", "translation",
-            "pos", "bnc", "frq", "exchange",
-        )
-        exprs = ", ".join(
-            ('"' + name + '"') if name in columns else f"'' AS \"{name}\""
-            for name in selected
-        )
-        for row in conn.execute(f"SELECT {exprs} FROM {qtable}"):
-            yield dict(zip(selected, row))
-    finally:
-        conn.close()
-
-
-def _iter_ecdict_csv(path: Path) -> Iterator[dict[str, Any]]:
-    with Path(path).open(
-        "r", encoding="utf-8-sig", errors="replace", newline=""
-    ) as handle:
-        reader = csv.DictReader(handle)
-        for row in reader:
-            yield row
-
-
-_EN_EXAMPLE_POS = {
-    "phrase", "idiom", "proverb", "verb", "adj", "noun", "adv", "prep_phrase",
-}
-_EN_NO_PHRASE_POS = {
-    "name", "character", "symbol", "punct", "romanization", "soft-redirect",
-    "suffix", "prefix",
-}
 _EN_IRREGULAR_LEMMAS = {
     "gave": "give", "given": "give", "gives": "give", "went": "go",
     "gone": "go", "did": "do", "done": "do", "was": "be", "were": "be",
@@ -1181,923 +322,14 @@ def _en_token_lemmas(
     return out[:limit]
 
 
-def _kaikki_ipa(record: dict[str, Any]) -> str:
-    for sound in record.get("sounds") or []:
-        if not isinstance(sound, dict):
-            continue
-        ipa = _clean_text(sound.get("ipa"))
-        if ipa and len(ipa) <= 64:
-            return ipa
-    return ""
-
-
-def _en_find_entries(
-    conn: sqlite3.Connection, normalized: str, select_sql: str, limit: int = 4
-) -> list[sqlite3.Row]:
-    return list(conn.execute(
-        f"{select_sql} WHERE normalized = ? ORDER BY id ASC LIMIT ?",
-        (normalized, limit),
-    ))
-
-
-def _merge_row_sections(
-    conn: sqlite3.Connection,
-    row: sqlite3.Row,
-    label: str,
-    pos: str,
-    senses: Iterable[dict[str, Any]],
-) -> bool:
-    sections = _sections_to_rich(
-        _decode_sections(row["sections_json"], str(row["pos"] or ""))
-    )
-    changed = _merge_senses_into_sections(
-        sections, label, pos, senses, append_without_examples=False
-    )
-    if not changed:
-        return False
-    conn.execute(
-        "UPDATE entries SET sections_json = ? WHERE id = ?",
-        (_sections_json(sections), int(row["id"])),
-    )
-    return True
-
-
-def _ensure_phrase_row(
-    conn: sqlite3.Connection,
-    phrase: str,
-    normalized: str,
-    lang: str,
-    seen: set[str],
-) -> int:
-    if not phrase or not normalized or normalized in seen:
-        return 0
-    seen.add(normalized)
-    conn.execute(
-        _INSERT_PHRASE_SQL, _phrase_parts(phrase, normalized, lang)
-    )
-    return 1
-
-
-def _stream_en_dict_enrichment(
-    conn: sqlite3.Connection,
-    source: Iterable[dict[str, Any]],
-    *,
-    select_sql: str,
-    phrase_seen: set[str],
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> tuple[int, int]:
-    """Stream English Wiktionary records for examples and phrasal entries."""
-    added_entries = 0
-    added_phrases = 0
-    processed = 0
-    stage = "解析 Kaikki 英语词典示例与短语"
-    if on_progress:
-        on_progress(0, 1, stage)
-    for record in source:
-        processed += 1
-        if processed % 20000 == 0:
-            conn.commit()
-        if not isinstance(record, dict) or not _lang_code_matches(record, "en"):
-            continue
-        headword = _clean_text(record.get("word"))
-        if not headword or len(headword) > 80:
-            continue
-        normalized = _normalize_key(headword, "en")
-        if not normalized:
-            continue
-        pos = _clean_text(record.get("pos") or record.get("pos_title"))
-        pos_key = pos.strip().lower()
-        is_multiword = bool(_en_phrase_word_count(headword))
-        if not (
-            " " in headword or pos_key in _EN_EXAMPLE_POS or not pos_key
-        ):
-            continue
-        senses = _kaikki_senses(record)
-        if not senses:
-            continue
-        has_examples = any(sense.get("examples") for sense in senses)
-        phrase_like = (
-            pos_key in ("phrase", "idiom", "proverb", "prep_phrase")
-            and len(normalized) >= 3
-        ) or (is_multiword and pos_key not in _EN_NO_PHRASE_POS)
-        rows = _en_find_entries(conn, normalized, select_sql)
-        if rows:
-            if phrase_like:
-                for row in rows:
-                    if not int(row["is_phrase"] or 0):
-                        conn.execute(
-                            "UPDATE entries SET is_phrase = 1 WHERE id = ?",
-                            (int(row["id"]),),
-                        )
-                added_phrases += _ensure_phrase_row(
-                    conn, headword, normalized, "en", phrase_seen
-                )
-            if has_examples:
-                for row in rows:
-                    _merge_row_sections(
-                        conn, row, "英英释义", str(row["pos"] or pos), senses
-                    )
-            continue
-        if not phrase_like:
-            continue
-        sections = [_make_rich_section("英英释义", pos, senses)]
-        conn.execute(_INSERT_ENTRY_SQL, (
-            headword, normalized, _kaikki_ipa(record), "", pos,
-            "Kaikki English Wiktionary", _sections_json(sections), 0, 1,
-        ))
-        added_entries += 1
-        added_phrases += _ensure_phrase_row(
-            conn, headword, normalized, "en", phrase_seen
-        )
-    if on_progress:
-        on_progress(1, 1, stage)
-    return added_entries, added_phrases
-
-
-def _build_en_base_entries(
-    conn: sqlite3.Connection,
-    source: Iterable[dict[str, Any]],
-    wiki_groups: dict[str, list[dict[str, Any]]],
-) -> tuple[int, int, set[str]]:
-    count = 0
-    phrase_count = 0
-    entry_batch: list[tuple[Any, ...]] = []
-    form_batch: list[tuple[str, str]] = []
-    phrase_batch: list[tuple[Any, ...]] = []
-    phrase_seen: set[str] = set()
-    wiki_consumed: set[str] = set()
-
-    def flush() -> None:
-        nonlocal phrase_count
-        if entry_batch:
-            conn.executemany(_INSERT_ENTRY_SQL, entry_batch)
-            entry_batch.clear()
-        if form_batch:
-            conn.executemany(
-                "INSERT INTO forms (form, lemma) VALUES (?, ?)", form_batch
-            )
-            form_batch.clear()
-        if phrase_batch:
-            conn.executemany(_INSERT_PHRASE_SQL, phrase_batch)
-            phrase_count += len(phrase_batch)
-            phrase_batch.clear()
-
-    def queue_phrase(headword: str, normalized: str, is_phrase: int) -> None:
-        if not is_phrase or normalized in phrase_seen:
-            return
-        phrase_seen.add(normalized)
-        phrase_batch.append(_phrase_parts(headword, normalized, "en"))
-
-    def merge_wiki(
-        sections: list[dict[str, Any]], normalized: str
-    ) -> None:
-        if normalized in wiki_groups and normalized not in wiki_consumed:
-            wiki_consumed.add(normalized)
-            for group in wiki_groups[normalized]:
-                _merge_senses_into_sections(
-                    sections, "英中释义", group["pos"],
-                    group["senses"], append_without_examples=True,
-                )
-
-    for record in source:
-        if not isinstance(record, dict):
-            continue
-        headword = _clean_text(record.get("word"))
-        if not headword:
-            continue
-        normalized = _normalize_key(headword, "en")
-        reading = _clean_text(record.get("phonetic"))
-        pos = _clean_text(record.get("pos"))
-        sections: list[dict[str, Any]] = []
-        for label, key in (
-            ("英中释义", "translation"), ("英英释义", "definition")
-        ):
-            glosses = _split_items(record.get(key))
-            section = _make_rich_section(
-                label, pos,
-                [{"gloss": item, "examples": []} for item in glosses],
-            )
-            if section:
-                sections.append(section)
-        merge_wiki(sections, normalized)
-        is_phrase = 1 if _en_phrase_word_count(headword) else 0
-        entry_batch.append((
-            headword, normalized, reading, "", pos, "ECDICT",
-            _sections_json(sections),
-            _ecdict_freq(record.get("bnc"), record.get("frq")),
-            is_phrase,
-        ))
-        queue_phrase(headword, normalized, is_phrase)
-        count += 1
-        for form, lemma in _parse_ecdict_exchange(
-            headword, record.get("exchange")
-        ):
-            norm_form = _normalize_key(form, "en")
-            if norm_form and norm_form != _normalize_key(lemma, "en"):
-                form_batch.append((norm_form, lemma))
-        if len(entry_batch) >= 2000 or len(form_batch) >= 4000:
-            flush()
-
-    for normalized, groups in wiki_groups.items():
-        if normalized in wiki_consumed:
-            continue
-        headword = groups[0]["headword"]
-        pos = groups[0]["pos"]
-        sections = []
-        is_phrase = 0
-        for group in groups:
-            _merge_senses_into_sections(
-                sections, "英中释义", group["pos"],
-                group["senses"], append_without_examples=True,
-            )
-            if group["is_phrase"]:
-                is_phrase = 1
-        if not sections:
-            continue
-        if (
-            _en_phrase_word_count(headword)
-            and str(pos).strip().lower() not in _EN_NO_PHRASE_POS
-        ):
-            is_phrase = 1
-        entry_batch.append((
-            headword, normalized, "", "", pos, "Kaikki zhwiktionary",
-            _sections_json(sections), 0, is_phrase,
-        ))
-        queue_phrase(headword, normalized, is_phrase)
-        count += 1
-        if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
-            flush()
-    flush()
-    return count, phrase_count, phrase_seen
-
-
-def build_en_database(
-    db_path: Path,
-    *,
-    rows: Iterable[dict[str, Any]] | None = None,
-    sqlite_path: Path | None = None,
-    csv_path: Path | None = None,
-    wiki_records: Iterable[dict[str, Any]] | None = None,
-    wiki_path: Path | None = None,
-    wiki_paths: Iterable[Path] | None = None,
-    dict_records: Iterable[dict[str, Any]] | None = None,
-    dict_path: Path | None = None,
-    kaikki_records: Iterable[dict[str, Any]] | None = None,
-    kaikki_path: Path | None = None,
-    kaikki_paths: Iterable[Path] | None = None,
-    en_records: Iterable[dict[str, Any]] | None = None,
-    en_path: Path | None = None,
-    warnings: list[str] | None = None,
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> int:
-    """Build a rich EN dictionary from ECDICT and Kaikki Wiktionary data."""
-    conn = _open_build_db(db_path)
-    source: Iterable[dict[str, Any]]
-    if rows is not None:
-        source = rows
-    elif sqlite_path is not None:
-        source = _iter_ecdict_sqlite(sqlite_path)
-    elif csv_path is not None:
-        source = _iter_ecdict_csv(csv_path)
-    else:
-        source = ()
-    wiki_rec = wiki_records if wiki_records is not None else kaikki_records
-    wiki_p = wiki_path if wiki_path is not None else kaikki_path
-    wiki_ps = wiki_paths if wiki_paths is not None else kaikki_paths
-    dict_rec = dict_records if dict_records is not None else en_records
-    dict_p = dict_path if dict_path is not None else en_path
-    try:
-        wiki_groups = _group_wiki_records(
-            _iter_wiki_source(wiki_rec, wiki_p, paths=wiki_ps),
-            "en",
-            split_combined=True,
-        )
-        count, phrase_count, phrase_seen = _build_en_base_entries(
-            conn, source, wiki_groups
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized)"
-        )
-        conn.commit()
-        if dict_rec is not None:
-            dict_source: Iterable[dict[str, Any]] = dict_rec
-        elif dict_p is not None:
-            dict_source = _iter_kaikki_jsonl_progress(
-                dict_p, on_progress, "解析 Kaikki 英语词典示例与短语"
-            )
-        else:
-            dict_source = ()
-        added, added_phrases = _stream_en_dict_enrichment(
-            conn, dict_source,
-            select_sql=_lookup_select(conn),
-            phrase_seen=phrase_seen,
-            on_progress=on_progress,
-        )
-        count += added
-        phrase_count += added_phrases
-        _finalize_db(
-            conn, "en", count, _SOURCES["en"], phrase_count,
-            warnings=warnings,
-        )
-        return count
-    finally:
-        conn.close()
-
-
-_ASCII_ROMAN_RE = re.compile(r"^[A-Za-z0-9 .'(),;:!?+\-/]+$")
-
-
-def _iter_kaikki_jsonl(path: Path) -> Iterator[dict[str, Any]]:
-    path = Path(path)
-    with path.open("rb") as probe:
-        compressed = probe.read(2) == b"\x1f\x8b"
-    opener = gzip.open if compressed else open
-    kwargs: dict[str, Any] = {"encoding": "utf-8", "errors": "replace"}
-    try:
-        with opener(path, "rt", **kwargs) as handle:
-            for line in handle:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    record = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(record, dict):
-                    yield record
-    except (EOFError, gzip.BadGzipFile) as exc:
-        raise RuntimeError(
-            "Kaikki 词典数据文件不完整或已损坏，请重新下载"
-        ) from exc
-
-
-def _iter_kaikki_jsonl_progress(
-    path: Path,
-    on_progress: Callable[[int, int, str], None] | None = None,
-    stage: str = "",
-) -> Iterator[dict[str, Any]]:
-    """Stream a JSONL (optionally gzipped) file with compressed-byte progress."""
-    path = Path(path)
-    try:
-        total = path.stat().st_size
-    except OSError:
-        total = 0
-    with path.open("rb") as raw:
-        magic = raw.read(2)
-        raw.seek(0)
-        stream: Any = (
-            gzip.GzipFile(fileobj=raw, mode="rb")
-            if magic == b"\x1f\x8b" else raw
-        )
-        wrapper: io.TextIOWrapper | None = None
-        try:
-            wrapper = io.TextIOWrapper(
-                stream, encoding="utf-8", errors="replace"
-            )
-            line_no = 0
-            last_emit = time.monotonic()
-            try:
-                for line in wrapper:
-                    line_no += 1
-                    now = time.monotonic()
-                    if (
-                        on_progress
-                        and line_no % 2000 == 0
-                        and now - last_emit >= 1.5
-                    ):
-                        last_emit = now
-                        on_progress(raw.tell(), total, stage)
-                    line = line.strip()
-                    if not line:
-                        continue
-                    try:
-                        record = json.loads(line)
-                    except json.JSONDecodeError:
-                        continue
-                    if isinstance(record, dict):
-                        yield record
-            except (EOFError, gzip.BadGzipFile) as exc:
-                raise RuntimeError(
-                    "Kaikki 词典数据文件不完整或已损坏，请重新下载"
-                ) from exc
-            if on_progress and total > 0:
-                on_progress(total, total, stage)
-        finally:
-            if wrapper is not None:
-                try:
-                    wrapper.detach()
-                except Exception:
-                    pass
-            if stream is not raw:
-                try:
-                    stream.close()
-                except Exception:
-                    pass
-
-
-def _format_pitch(value: Any) -> str:
-    accents = _dedupe_strings(re.findall(r"-?\d+", str(value or "")))
-    return "/".join(f"[{accent}]" for accent in accents)
-
-
-def _accent_word_key(value: Any) -> str:
-    return unicodedata.normalize("NFKC", _clean_text(value)).strip()
-
-
-def _load_accents(
-    text: str | None = None, path: Path | None = None
-) -> dict[str, list[tuple[str, str]]]:
-    raw = text
-    if raw is None and path is not None:
-        try:
-            raw = Path(path).read_text(encoding="utf-8-sig", errors="replace")
-        except OSError:
-            raw = ""
-    mapping: dict[str, list[tuple[str, str]]] = {}
-    for line in str(raw or "").splitlines():
-        parts = line.rstrip("\n").split("\t")
-        if len(parts) < 3:
-            continue
-        headword = _accent_word_key(parts[0])
-        reading = _normalize_key(parts[1], "ja")
-        pitch = _format_pitch(parts[2])
-        if not headword or not reading or not pitch:
-            continue
-        entries = mapping.setdefault(headword, [])
-        pair = (reading, pitch)
-        if pair not in entries:
-            entries.append(pair)
-    return mapping
-
-
-def _pitch_for(
-    headword: str,
-    readings: Iterable[str],
-    accents: dict[str, list[tuple[str, str]]],
-) -> str:
-    entries = accents.get(_accent_word_key(headword), [])
-    if not entries:
-        return ""
-    reading_keys = {
-        _normalize_key(reading, "ja") for reading in readings if reading
-    }
-    exact = [pitch for reading, pitch in entries if reading in reading_keys]
-    selected = exact or [pitch for _, pitch in entries]
-    return "/".join(dict.fromkeys(selected))
-
-
-def _ja_sense_items(record: dict[str, Any]) -> list[str]:
-    items: list[str] = []
-    for sense in record.get("senses") or []:
-        if not isinstance(sense, dict):
-            continue
-        glosses = sense.get("glosses") or sense.get("raw_glosses") or []
-        joined = "；".join(_dedupe_strings(glosses))
-        if joined:
-            items.append(joined)
-    return _dedupe_strings(items)
-
-
-def _ja_readings(record: dict[str, Any]) -> list[str]:
-    readings: list[str] = []
-    seen: set[str] = set()
-
-    def add(value: Any) -> None:
-        text = unicodedata.normalize("NFKC", _clean_text(value))
-        if not text or len(text) > 64 or not _is_kana(text):
-            return
-        if _CJK_RE.search(text):
-            return
-        compact = "".join(text.split())
-        if not compact or any(
-            not ("\u3040" <= ch <= "\u30ff") for ch in compact
-        ):
-            return
-        key = _normalize_key(text, "ja")
-        if key and key not in seen:
-            seen.add(key)
-            readings.append(text)
-
-    for form in record.get("forms") or []:
-        if not isinstance(form, dict):
-            continue
-        ruby = form.get("ruby") or []
-        if isinstance(ruby, list):
-            combined = "".join(
-                str(part[1]) for part in ruby
-                if isinstance(part, (list, tuple)) and len(part) > 1
-            )
-            add(combined)
-        add(form.get("form"))
-        if len(readings) >= 6:
-            break
-    for sound in record.get("sounds") or []:
-        if isinstance(sound, dict):
-            add(sound.get("other"))
-        if len(readings) >= 6:
-            break
-    return readings[:6]
-
-
-def _is_ja_record(record: dict[str, Any]) -> bool:
-    code = record.get("lang_code")
-    if code is not None and str(code).strip().lower() not in ("", "ja", "jpn"):
-        return False
-    return True
-
-
-def _kaikki_pos(record: dict[str, Any]) -> str:
-    return _clean_text(record.get("pos") or record.get("pos_title"))
-
-
-def _ja_form_pairs(
-    record: dict[str, Any], headword: str, readings: Iterable[str]
-) -> list[tuple[str, str]]:
-    pairs: list[tuple[str, str]] = []
-    seen: set[tuple[str, str]] = set()
-    normalized_headword = _normalize_key(headword, "ja")
-
-    def add(value: Any) -> None:
-        text = _clean_text(value)
-        if not text or len(text) > 64 or _ASCII_ROMAN_RE.match(text):
-            return
-        normalized = _normalize_key(text, "ja")
-        pair = (normalized, headword)
-        if normalized and normalized != normalized_headword and pair not in seen:
-            seen.add(pair)
-            pairs.append(pair)
-
-    for reading in readings:
-        add(reading)
-    for item in record.get("forms") or []:
-        if not isinstance(item, dict):
-            continue
-        form = item.get("form")
-        if form != headword:
-            add(form)
-        if len(pairs) >= 64:
-            break
-    return pairs[:64]
-
-
-def _merge_display_readings(groups: Iterable[Iterable[str]]) -> list[str]:
-    out: list[str] = []
-    seen: set[str] = set()
-    for values in groups:
-        for value in values:
-            text = _clean_text(value)
-            key = _normalize_key(text, "ja")
-            if text and key and key not in seen:
-                seen.add(key)
-                out.append(text)
-            if len(out) >= 6:
-                return out
-    return out
-
-
-def _group_zh_wiki(
-    records: Iterable[dict[str, Any]],
-) -> tuple[dict[tuple[str, str], dict[str, Any]], dict[str, list[tuple[str, str]]]]:
-    groups: dict[tuple[str, str], dict[str, Any]] = {}
-    by_norm: dict[str, list[tuple[str, str]]] = {}
-    for record in records:
-        if not isinstance(record, dict) or not _is_ja_record(record):
-            continue
-        headword = _clean_text(record.get("word"))
-        senses = _kaikki_senses(record)
-        if not headword or not senses:
-            continue
-        pos = _kaikki_pos(record)
-        normalized = _normalize_key(headword, "ja")
-        key = (normalized, pos)
-        group = groups.get(key)
-        if group is None:
-            group = {
-                "headword": headword,
-                "pos": pos,
-                "readings": [],
-                "senses": [],
-                "forms": [],
-                "is_phrase": _ja_phrase_word(headword, pos),
-            }
-            groups[key] = group
-            by_norm.setdefault(normalized, []).append(key)
-        readings = _ja_readings(record)
-        group["readings"] = _merge_display_readings(
-            (group["readings"], readings)
-        )
-        group["senses"] = _dedupe_senses((*group["senses"], *senses))
-        for pair in _ja_form_pairs(record, headword, readings):
-            if pair not in group["forms"]:
-                group["forms"].append(pair)
-    return groups, by_norm
-
-
-def _stream_ja_dict_enrichment(
-    conn: sqlite3.Connection,
-    source: Iterable[dict[str, Any]],
-    *,
-    select_sql: str,
-    accents: dict[str, list[tuple[str, str]]],
-    phrase_seen: set[str],
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> tuple[int, int]:
-    added_entries = 0
-    added_phrases = 0
-    processed = 0
-    stage = "解析 Kaikki 日语词典示例与短语"
-    if on_progress:
-        on_progress(0, 1, stage)
-    for record in source:
-        processed += 1
-        if processed % 20000 == 0:
-            conn.commit()
-        if not isinstance(record, dict) or not _is_ja_record(record):
-            continue
-        headword = _clean_text(record.get("word"))
-        if not headword or len(headword) > 80:
-            continue
-        normalized = _normalize_key(headword, "ja")
-        if not normalized:
-            continue
-        pos = _kaikki_pos(record)
-        pos_key = pos.strip().lower()
-        if pos_key in ("soft-redirect", "romanization", "character"):
-            continue
-        senses = _kaikki_senses(record)
-        if not senses:
-            continue
-        has_examples = any(sense.get("examples") for sense in senses)
-        has_japanese = bool(
-            _KANA_RE.search(normalized) or _CJK_RE.search(normalized)
-        )
-        is_expression = (
-            pos_key in _JA_PHRASE_POS and has_japanese
-            and len(normalized) >= 3
-        )
-        is_phrase = bool(_ja_phrase_word(headword, pos) or is_expression)
-        rows = list(conn.execute(
-            f"{select_sql} WHERE normalized = ? ORDER BY id ASC LIMIT 4",
-            (normalized,),
-        ))
-        if rows:
-            if is_phrase:
-                for row in rows:
-                    if not int(row["is_phrase"] or 0):
-                        conn.execute(
-                            "UPDATE entries SET is_phrase = 1 WHERE id = ?",
-                            (int(row["id"]),),
-                        )
-                added_phrases += _ensure_phrase_row(
-                    conn, headword, normalized, "ja", phrase_seen
-                )
-            if has_examples:
-                for row in rows:
-                    _merge_row_sections(
-                        conn, row, "英英释义", str(row["pos"] or pos), senses
-                    )
-            continue
-        if not (is_phrase or (has_examples and has_japanese)):
-            continue
-        section = _make_rich_section("英英释义", pos, senses)
-        if not section:
-            continue
-        readings = _ja_readings(record)
-        conn.execute(_INSERT_ENTRY_SQL, (
-            headword, normalized, " / ".join(readings),
-            _pitch_for(headword, readings, accents), pos,
-            "Kaikki English Wiktionary (Japanese)",
-            _sections_json((section,)), 0, 1 if is_phrase else 0,
-        ))
-        added_entries += 1
-        for pair in _ja_form_pairs(record, headword, readings):
-            conn.execute(
-                "INSERT INTO forms (form, lemma) VALUES (?, ?)", pair
-            )
-        if is_phrase:
-            added_phrases += _ensure_phrase_row(
-                conn, headword, normalized, "ja", phrase_seen
-            )
-    if on_progress:
-        on_progress(1, 1, stage)
-    return added_entries, added_phrases
-
-
-def _build_ja_base_entries(
-    conn: sqlite3.Connection,
-    jp_source: Iterable[dict[str, Any]],
-    zh_groups: dict[tuple[str, str], dict[str, Any]],
-    zh_by_norm: dict[str, list[tuple[str, str]]],
-    accents: dict[str, list[tuple[str, str]]],
-) -> tuple[int, int, set[str]]:
-    count = 0
-    phrase_count = 0
-    entry_batch: list[tuple[Any, ...]] = []
-    form_batch: list[tuple[str, str]] = []
-    phrase_batch: list[tuple[Any, ...]] = []
-    phrase_seen: set[str] = set()
-    seen_groups: set[tuple[str, str]] = set()
-    merged_norms: set[str] = set()
-
-    def flush() -> None:
-        nonlocal phrase_count
-        if entry_batch:
-            conn.executemany(_INSERT_ENTRY_SQL, entry_batch)
-            entry_batch.clear()
-        if form_batch:
-            conn.executemany(
-                "INSERT INTO forms (form, lemma) VALUES (?, ?)", form_batch
-            )
-            form_batch.clear()
-        if phrase_batch:
-            conn.executemany(_INSERT_PHRASE_SQL, phrase_batch)
-            phrase_count += len(phrase_batch)
-            phrase_batch.clear()
-
-    def queue_phrase(headword: str, normalized: str, is_phrase: int) -> None:
-        if not is_phrase or normalized in phrase_seen:
-            return
-        phrase_seen.add(normalized)
-        phrase_batch.append(_phrase_parts(headword, normalized, "ja"))
-
-    def take_zh_groups(normalized: str, pos: str) -> list[dict[str, Any]]:
-        key = (normalized, pos)
-        if key in seen_groups:
-            return []
-        seen_groups.add(key)
-        if key in zh_groups:
-            return [zh_groups.pop(key)]
-        if normalized in merged_norms:
-            return []
-        merged_norms.add(normalized)
-        merged: list[dict[str, Any]] = []
-        for zh_key in zh_by_norm.get(normalized, []):
-            group = zh_groups.pop(zh_key, None)
-            if group:
-                merged.append(group)
-        return merged
-
-    for record in jp_source:
-        if not isinstance(record, dict) or not _is_ja_record(record):
-            continue
-        headword = _clean_text(record.get("word"))
-        if not headword or len(headword) > 80:
-            continue
-        normalized = _normalize_key(headword, "ja")
-        pos = _kaikki_pos(record)
-        jp_senses = _kaikki_senses(record)
-        jp_readings = _ja_readings(record)
-        merged = take_zh_groups(normalized, pos)
-        sections: list[dict[str, Any] | None] = [
-            _make_rich_section("日日释义", pos, jp_senses)
-        ]
-        sections.extend(
-            _make_rich_section("中日释义", group["pos"], group["senses"])
-            for group in merged
-        )
-        if not any(section and section.get("items") for section in sections):
-            continue
-        readings = _merge_display_readings(
-            (jp_readings, *(group["readings"] for group in merged))
-        )
-        pairs = _ja_form_pairs(record, headword, jp_readings)
-        for group in merged:
-            for pair in group["forms"]:
-                if pair not in pairs:
-                    pairs.append(pair)
-        is_phrase = 1 if _ja_phrase_word(headword, pos) else 0
-        if not is_phrase and any(
-            group.get("is_phrase") for group in merged
-        ):
-            is_phrase = 1
-        entry_batch.append((
-            headword, normalized, " / ".join(readings),
-            _pitch_for(headword, readings, accents), pos,
-            "jawiktionary + zhwiktionary" if merged else "jawiktionary",
-            _sections_json(sections), 0, is_phrase,
-        ))
-        queue_phrase(headword, normalized, is_phrase)
-        form_batch.extend(pairs)
-        count += 1
-        if (
-            len(entry_batch) >= 2000 or len(form_batch) >= 4000
-            or len(phrase_batch) >= 2000
-        ):
-            flush()
-
-    for group in zh_groups.values():
-        headword = group["headword"]
-        normalized = _normalize_key(headword, "ja")
-        readings = group["readings"]
-        section = _make_rich_section(
-            "中日释义", group["pos"], group["senses"]
-        )
-        if not section:
-            continue
-        is_phrase = 1 if (
-            group.get("is_phrase") or _ja_phrase_word(headword, group["pos"])
-        ) else 0
-        entry_batch.append((
-            headword, normalized, " / ".join(readings),
-            _pitch_for(headword, readings, accents), group["pos"],
-            "zhwiktionary", _sections_json((section,)), 0, is_phrase,
-        ))
-        queue_phrase(headword, normalized, is_phrase)
-        form_batch.extend(group["forms"])
-        count += 1
-        if len(entry_batch) >= 2000 or len(form_batch) >= 4000:
-            flush()
-    flush()
-    return count, phrase_count, phrase_seen
-
-
-def build_ja_database(
-    db_path: Path,
-    *,
-    jp_records: Iterable[dict[str, Any]] | None = None,
-    zh_records: Iterable[dict[str, Any]] | None = None,
-    accents_text: str | None = None,
-    jp_path: Path | None = None,
-    zh_paths: Iterable[Path] | None = None,
-    accents_path: Path | None = None,
-    dict_records: Iterable[dict[str, Any]] | None = None,
-    dict_path: Path | None = None,
-    kaikki_records: Iterable[dict[str, Any]] | None = None,
-    kaikki_path: Path | None = None,
-    en_records: Iterable[dict[str, Any]] | None = None,
-    en_path: Path | None = None,
-    warnings: list[str] | None = None,
-    on_progress: Callable[[int, int, str], None] | None = None,
-) -> int:
-    """Build a rich JA dictionary from Kaikki JSONL and Kanjium accents."""
-    accents = _load_accents(accents_text, accents_path)
-    if zh_records is not None:
-        zh_source: Iterable[dict[str, Any]] = zh_records
-    elif zh_paths is not None:
-        def iter_zh() -> Iterator[dict[str, Any]]:
-            for path in zh_paths:
-                yield from _iter_kaikki_jsonl(Path(path))
-        zh_source = iter_zh()
-    else:
-        zh_source = ()
-    zh_groups, zh_by_norm = _group_zh_wiki(zh_source)
-    if jp_records is not None:
-        jp_source: Iterable[dict[str, Any]] = jp_records
-    elif jp_path is not None:
-        jp_source = _iter_kaikki_jsonl(Path(jp_path))
-    else:
-        jp_source = ()
-    conn = _open_build_db(db_path)
-    try:
-        count, phrase_count, phrase_seen = _build_ja_base_entries(
-            conn, jp_source, zh_groups, zh_by_norm, accents
-        )
-        conn.execute(
-            "CREATE INDEX IF NOT EXISTS idx_entries_norm ON entries(normalized)"
-        )
-        conn.commit()
-        dict_rec = (
-            dict_records if dict_records is not None
-            else kaikki_records if kaikki_records is not None
-            else en_records
-        )
-        dict_p = (
-            dict_path if dict_path is not None
-            else kaikki_path if kaikki_path is not None
-            else en_path
-        )
-        if dict_rec is not None:
-            dict_source: Iterable[dict[str, Any]] = dict_rec
-        elif dict_p is not None:
-            dict_source = _iter_kaikki_jsonl_progress(
-                dict_p, on_progress, "解析 Kaikki 日语词典示例与短语"
-            )
-        else:
-            dict_source = ()
-        added, added_phrases = _stream_ja_dict_enrichment(
-            conn, dict_source,
-            select_sql=_lookup_select(conn),
-            accents=accents,
-            phrase_seen=phrase_seen,
-            on_progress=on_progress,
-        )
-        count += added
-        phrase_count += added_phrases
-        _finalize_db(
-            conn, "ja", count, _SOURCES["ja"], phrase_count,
-            warnings=warnings,
-        )
-        return count
-    finally:
-        conn.close()
-
-
 def _set_lang_state(
     lang: str,
     *,
     state: str | None = None,
     progress_pct: int | None = None,
     stage: str | None = None,
+    downloaded_bytes: int | None = None,
+    total_bytes: int | None = None,
     error: str | None = None,
 ) -> None:
     with _lang_locks[lang]:
@@ -2108,218 +340,118 @@ def _set_lang_state(
             info["progress_pct"] = max(0, min(100, int(progress_pct)))
         if stage is not None:
             info["stage"] = stage
+        if downloaded_bytes is not None:
+            info["downloaded_bytes"] = max(0, int(downloaded_bytes))
+        if total_bytes is not None:
+            info["total_bytes"] = max(0, int(total_bytes))
         if error is not None:
             info["error"] = error
 
 
-def _download_language_sources(
-    lang: str, proxy_url: str, mirror: str
-) -> tuple[dict[str, Any], list[str]]:
-    directory = _dicts_dir()
-    directory.mkdir(parents=True, exist_ok=True)
-    prefix = directory / f".tmp_{lang}_"
-    warnings: list[str] = []
-    weights = (
-        {"word": 0.30, "ci": 0.30, "idiom": 0.12, "wiki": 0.28}
-        if lang == "zh"
-        else {"ecdict": 0.35, "zhwiki": 0.05, "dict": 0.60}
-        if lang == "en"
-        else {"jp": 0.28, "zh": 0.07, "dict": 0.57, "accents": 0.08}
-    )
-    total_weight = sum(weights.values())
-    completed = 0.0
+def _pack_url(lang: str, pack_meta: dict[str, Any]) -> str:
+    """Build a release URL without ever trusting an external manifest URL."""
+    base = _release_base()
+    expected_filename = f"dict_{lang}.db.gz"
+    filename = str(
+        pack_meta.get("filename") or expected_filename
+    ).strip()
+    if filename != expected_filename:
+        raise RuntimeError("词典发布清单中的数据包文件名无效，请稍后重试")
+    claimed_url = str(pack_meta.get("url") or "").strip()
+    if claimed_url and claimed_url.startswith(base + "/"):
+        return claimed_url
+    return f"{base}/{filename}"
 
-    def progress_cb(weight: float, stage: str) -> Callable[[int, int], None]:
-        best_fraction = 0.0
 
-        def callback(downloaded: int, total: int) -> None:
-            nonlocal best_fraction
-            if total > 0:
-                best_fraction = max(
-                    best_fraction, min(1.0, downloaded / total)
-                )
-            fraction = best_fraction
-            pct = int(2 + 80 * (completed + weight * fraction) / total_weight)
-            _set_lang_state(
-                lang, state="downloading", progress_pct=pct, stage=stage
-            )
-        return callback
-
-    def finish_source(weight: float, name: str) -> None:
-        nonlocal completed
-        completed += weight
-        pct = int(2 + 80 * completed / total_weight)
-        _set_lang_state(
-            lang, state="downloading", progress_pct=pct, stage=f"已下载 {name}"
-        )
-
-    def required_source(
-        weight: float,
-        name: str,
-        dst: Path,
-        url: str,
-        stage: str,
-        expected_kind: str,
-    ) -> Path:
-        _download_source(
-            url, name, dst, proxy_url, mirror,
-            progress_cb(weight, stage),
-            max_retries=5,
-            expected_kind=expected_kind,
-        )
-        finish_source(weight, stage.removeprefix("下载 "))
-        return dst
-
-    def optional_source(
-        weight: float,
-        name: str,
-        label: str,
-        dst: Path,
-        url: str,
-        expected_kind: str,
-    ) -> Path | None:
-        nonlocal completed
-        stage = f"下载 {label}"
-        try:
-            _download_source(
-                url, name, dst, proxy_url, mirror,
-                progress_cb(weight, stage),
-                max_retries=5,
-                expected_kind=expected_kind,
-            )
-        except Exception as exc:
-            logger.warning(
-                "词典 %s 跳过可选补充源 %s: %s", lang, label, exc
-            )
-            warnings.append(
-                f"已跳过 {label}（{_short_error(exc, proxy_url)}）"
-            )
-            completed += weight
-            pct = int(2 + 80 * completed / total_weight)
-            _set_lang_state(
-                lang, state="downloading", progress_pct=pct,
-                stage=f"已跳过 {label}",
-            )
-            return None
-        finish_source(weight, label)
-        return dst
-
-    if lang == "zh":
-        required = (
-            ("word", ".tmp_zh_word.json"),
-            ("ci", ".tmp_zh_ci.json"),
-            ("idiom", ".tmp_zh_idiom.json"),
-        )
-        paths: dict[str, Any] = {}
-        for key, filename in required:
-            dst = directory / filename
-            paths[key] = required_source(
-                weights[key],
-                dst.name,
-                dst,
-                _ZH_URLS[key],
-                f"下载 chinese-xinhua {key}",
-                "json",
-            )
-        paths["wiki"] = optional_source(
-            weights["wiki"],
-            ".tmp_zh_kaikki.jsonl.gz",
-            "Kaikki 汉语词典",
-            directory / ".tmp_zh_kaikki.jsonl.gz",
-            _ZH_WIKI_URL,
-            "gzip",
-        )
-        return paths, warnings
-
-    if lang == "en":
-        last_error = ""
-        result: dict[str, Any] = {}
-        for name, url in _EN_URLS:
-            dst = prefix.with_name(f".tmp_en_{name}")
-            try:
-                stage = f"下载 ECDICT {name}"
-                _download_source(
-                    url, name, dst, proxy_url, mirror,
-                    progress_cb(weights["ecdict"], stage),
-                    max_retries=5,
-                    expected_kind="zip" if name.endswith(".zip") else "text",
-                )
-                if name.endswith(".zip"):
-                    sqlite_path = prefix.with_name(".tmp_en_stardict.db")
-                    _extract_sqlite_member(dst, sqlite_path)
-                    result = {"sqlite": sqlite_path}
-                    finish_source(weights["ecdict"], name)
-                else:
-                    result = {"csv": dst}
-                    finish_source(weights["ecdict"], name)
+def _file_sha256(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        while True:
+            chunk = handle.read(_CHUNK)
+            if not chunk:
                 break
-            except Exception as exc:
-                last_error = _short_error(exc, proxy_url)
-                _set_lang_state(
-                    lang, state="downloading", progress_pct=2,
-                    stage=f"{name} 不可用，尝试下一数据源",
-                )
-                continue
-        if not result:
-            raise RuntimeError(last_error or "ECDICT 数据源全部不可用")
-        result["zhwiki"] = optional_source(
-            weights["zhwiki"],
-            ".tmp_en_zhwiktionary.jsonl.gz",
-            "Kaikki 英语中文词典",
-            prefix.with_name(".tmp_en_zhwiktionary.jsonl.gz"),
-            _EN_ZH_WIKI_URL,
-            "gzip",
-        )
-        result["dict"] = optional_source(
-            weights["dict"],
-            ".tmp_en_kaikki.jsonl.gz",
-            "Kaikki 英语词典 (534 MB)",
-            prefix.with_name(".tmp_en_kaikki.jsonl.gz"),
-            _EN_DICT_URL,
-            "gzip",
-        )
-        return result, warnings
+            digest.update(chunk)
+    return digest.hexdigest()
 
-    jp_dst = prefix.with_name(".tmp_ja_jawiktionary.jsonl.gz")
-    paths = {
-        "jp": required_source(
-            weights["jp"],
-            jp_dst.name,
-            jp_dst,
-            _JA_JP_URL,
-            "下载 Kaikki 日语日日词典",
-            "gzip",
-        )
-    }
-    paths["zh"] = optional_source(
-        weights["zh"],
-        ".tmp_ja_zhwiktionary.jsonl.gz",
-        "Kaikki 中日词典",
-        prefix.with_name(".tmp_ja_zhwiktionary.jsonl.gz"),
-        _JA_ZH_URL,
-        "gzip",
-    )
-    paths["dict"] = optional_source(
-        weights["dict"],
-        ".tmp_ja_enwiktionary.jsonl.gz",
-        "Kaikki 日语英语词典",
-        prefix.with_name(".tmp_ja_enwiktionary.jsonl.gz"),
-        _JA_EN_DICT_URL,
-        "gzip",
-    )
-    paths["accents"] = optional_source(
-        weights["accents"],
-        ".tmp_ja_kanjium.txt",
-        "Kanjium 声调词典",
-        prefix.with_name(".tmp_ja_kanjium.txt"),
-        _JA_ACCENTS_URL,
-        "text",
-    )
-    return paths, warnings
+
+def _decompress_pack(lang: str, src: Path, dst: Path) -> str:
+    """Stream-decompress a gzip pack to SQLite and return the DB SHA-256."""
+    dst.unlink(missing_ok=True)
+    try:
+        gz_size = src.stat().st_size
+    except OSError:
+        gz_size = 0
+    digest = hashlib.sha256()
+    last_pct = 90
+    try:
+        with src.open("rb") as raw:
+            with gzip.GzipFile(fileobj=raw, mode="rb") as gz:
+                with dst.open("wb") as out:
+                    while True:
+                        chunk = gz.read(_CHUNK)
+                        if not chunk:
+                            break
+                        out.write(chunk)
+                        digest.update(chunk)
+                        if gz_size > 0:
+                            ratio = min(
+                                1.0, max(0.0, raw.tell() / gz_size)
+                            )
+                            pct = int(90 + 7 * ratio)
+                            if pct > last_pct:
+                                last_pct = min(97, pct)
+                                _set_lang_state(
+                                    lang,
+                                    state="building",
+                                    progress_pct=last_pct,
+                                    stage="解压离线词典数据库...",
+                                )
+            if gz_size > 0:
+                ratio = min(1.0, max(0.0, raw.tell() / gz_size))
+                pct = int(90 + 7 * ratio)
+                if pct > last_pct:
+                    last_pct = min(97, pct)
+                    _set_lang_state(
+                        lang,
+                        state="building",
+                        progress_pct=last_pct,
+                        stage="解压离线词典数据库...",
+                    )
+    except (EOFError, gzip.BadGzipFile, zlib.error) as exc:
+        raise RuntimeError(
+            "词典压缩包已损坏或不完整，请重新下载"
+        ) from exc
+    return digest.hexdigest()
+
+
+def _validate_sqlite_db(path: Path) -> None:
+    try:
+        uri = path.resolve().as_uri() + "?mode=ro"
+        with closing(sqlite3.connect(uri, uri=True, timeout=5)) as conn:
+            tables = {
+                str(row[0])
+                for row in conn.execute(
+                    "SELECT name FROM sqlite_master WHERE type = 'table'"
+                )
+            }
+            if "entries" not in tables or "meta" not in tables:
+                raise RuntimeError("词典数据库缺少 entries 或 meta 表，请重试")
+            entries_row = conn.execute(
+                "SELECT COUNT(*) FROM entries"
+            ).fetchone()
+            meta_row = conn.execute("SELECT COUNT(*) FROM meta").fetchone()
+            if not entries_row or int(entries_row[0]) <= 0:
+                raise RuntimeError("词典数据库条目为空，请重试")
+            if not meta_row or int(meta_row[0]) <= 0:
+                raise RuntimeError("词典数据库元数据为空，请重试")
+    except sqlite3.Error as exc:
+        raise RuntimeError("下载的词典数据库无效或已损坏，请重试") from exc
 
 
 def _dict_worker(lang: str) -> None:
     directory = _dicts_dir()
+    directory.mkdir(parents=True, exist_ok=True)
+    tmp_gz = directory / f".tmp_{lang}.db.gz"
     tmp_db = directory / f".tmp_{lang}.db"
     final_path = _dict_path(lang)
     proxy_url = ""
@@ -2331,83 +463,169 @@ def _dict_worker(lang: str) -> None:
             else ""
         )
         mirror = str(settings.get("suwayomi_github_mirror") or "").strip()
+        base = _release_base()
         _set_lang_state(
-            lang, state="downloading", progress_pct=2,
-            stage="准备下载字词典数据源", error="",
+            lang,
+            state="downloading",
+            progress_pct=2,
+            downloaded_bytes=0,
+            total_bytes=0,
+            stage="获取词典清单...",
+            error="",
         )
-        sources, warnings = _download_language_sources(
-            lang, proxy_url, mirror
-        )
-        _set_lang_state(
-            lang, state="building", progress_pct=85,
-            stage="构建 SQLite 离线词典",
-        )
-
-        def build_progress(done: int, total: int, stage: str) -> None:
-            fraction = min(1.0, done / total) if total > 0 else 0.0
-            pct = int(86 + 13 * fraction)
-            _set_lang_state(
-                lang, state="building", progress_pct=pct, stage=stage
+        try:
+            manifest_raw = stream_download.fetch_bytes(
+                f"{base}/manifest.json",
+                proxy_url=proxy_url,
+                mirror=mirror,
+                user_agent=_UA,
+                timeout=30.0,
+                max_retries=3,
+                max_bytes=2 * 1024 * 1024,
             )
-
-        tmp_db.unlink(missing_ok=True)
-        if lang == "zh":
-            count = build_zh_database(
-                tmp_db,
-                word_path=sources["word"],
-                ci_path=sources["ci"],
-                idiom_path=sources["idiom"],
-                wiki_path=sources.get("wiki"),
-                warnings=warnings,
-                on_progress=build_progress,
-            )
-        elif lang == "en":
-            common = {
-                "wiki_path": sources.get("zhwiki"),
-                "dict_path": sources.get("dict"),
-                "warnings": warnings,
-                "on_progress": build_progress,
-            }
-            if sources.get("sqlite") is not None:
-                count = build_en_database(
-                    tmp_db,
-                    sqlite_path=sources["sqlite"],
-                    **common,
-                )
+        except Exception as exc:
+            detail = _short_error(exc, proxy_url)
+            if "404" in detail:
+                raise RuntimeError(
+                    "词典发布清单中未找到该语种数据包，请稍后重试"
+                ) from exc
+            raise RuntimeError(f"获取词典清单失败: {detail}") from exc
+        try:
+            if isinstance(manifest_raw, (bytes, bytearray)):
+                manifest_text = bytes(manifest_raw).decode("utf-8-sig")
+            elif isinstance(manifest_raw, str):
+                manifest_text = manifest_raw.lstrip("\ufeff")
             else:
-                count = build_en_database(
-                    tmp_db,
-                    csv_path=sources["csv"],
-                    **common,
-                )
-        else:
-            zh_path = sources.get("zh")
-            count = build_ja_database(
-                tmp_db,
-                jp_path=sources["jp"],
-                zh_paths=(zh_path,) if zh_path is not None else (),
-                accents_path=sources.get("accents"),
-                dict_path=sources.get("dict"),
-                warnings=warnings,
-                on_progress=build_progress,
+                raise ValueError("manifest response is not bytes")
+            manifest = json.loads(manifest_text)
+        except (UnicodeDecodeError, TypeError, ValueError) as exc:
+            raise RuntimeError("词典发布清单格式无效，请稍后重试") from exc
+        packs = manifest.get("packs") if isinstance(manifest, dict) else None
+        pack_meta = packs.get(lang) if isinstance(packs, dict) else None
+        if not isinstance(pack_meta, dict):
+            raise RuntimeError(
+                "词典发布清单中未找到该语种数据包，请稍后重试"
             )
-        if count <= 0:
-            raise RuntimeError("词典构建结果为空")
+
+        expected_sha256 = str(pack_meta.get("sha256") or "").strip()
+        expected_db_sha256 = str(pack_meta.get("db_sha256") or "").strip()
+        try:
+            expected_gz_size = max(
+                0, int(pack_meta.get("gz_size_bytes") or 0)
+            )
+        except (TypeError, ValueError):
+            expected_gz_size = 0
+        pack_url = _pack_url(lang, pack_meta)
+
+        _set_lang_state(
+            lang,
+            state="downloading",
+            progress_pct=4,
+            stage=f"下载 {_LABELS[lang]}包",
+            downloaded_bytes=0,
+            total_bytes=expected_gz_size,
+        )
+        last_pct = 4
+        last_downloaded = 0
+
+        def on_progress(downloaded: int, total: int) -> None:
+            nonlocal last_pct, last_downloaded
+            downloaded = max(0, int(downloaded or 0))
+            total = max(0, int(total or 0))
+            eff_total = total if total > 0 else expected_gz_size
+            if eff_total > 0:
+                pct = int(
+                    4 + 80 * min(1.0, downloaded / eff_total)
+                )
+                pct = max(4, min(84, pct))
+                last_pct = pct
+            else:
+                if downloaded > last_downloaded:
+                    last_pct = min(84, last_pct + 1)
+                pct = last_pct
+            last_downloaded = downloaded
+            _set_lang_state(
+                lang,
+                state="downloading",
+                progress_pct=pct,
+                stage=f"下载 {_LABELS[lang]}包",
+                downloaded_bytes=downloaded,
+                total_bytes=eff_total,
+            )
+
+        try:
+            stream_download.download_file(
+                pack_url,
+                tmp_gz,
+                proxy_url=proxy_url,
+                mirror=mirror,
+                user_agent=_UA,
+                expected_kind="gzip",
+                max_retries=5,
+                on_progress=on_progress,
+            )
+        except Exception as exc:
+            detail = _short_error(exc, proxy_url)
+            raise RuntimeError(
+                f"下载 {_LABELS[lang]}包失败: {detail}"
+            ) from exc
+
+        _set_lang_state(
+            lang,
+            state="building",
+            progress_pct=86,
+            stage="校验数据包完整性...",
+        )
+        if expected_sha256:
+            actual_sha256 = _file_sha256(tmp_gz)
+            if actual_sha256.casefold() != expected_sha256.casefold():
+                raise RuntimeError("词典压缩包 SHA-256 校验失败，请重试")
+
+        _set_lang_state(
+            lang,
+            state="building",
+            progress_pct=90,
+            stage="解压离线词典数据库...",
+        )
+        actual_db_sha256 = _decompress_pack(lang, tmp_gz, tmp_db)
+        _set_lang_state(
+            lang,
+            state="building",
+            progress_pct=98,
+            stage="解压离线词典数据库...",
+        )
+        if expected_db_sha256 and (
+            actual_db_sha256.casefold() != expected_db_sha256.casefold()
+        ):
+            raise RuntimeError("词典数据库 SHA-256 校验失败，请重试")
+        _validate_sqlite_db(tmp_db)
+
         for suffix in ("-wal", "-shm"):
-            Path(f"{final_path}{suffix}").unlink(missing_ok=True)
+            Path(f"{tmp_db}{suffix}").unlink(missing_ok=True)
         os.replace(tmp_db, final_path)
         for suffix in ("-wal", "-shm"):
             Path(f"{final_path}{suffix}").unlink(missing_ok=True)
         with _stats_lock:
             _stats_cache.pop(str(final_path), None)
         _set_lang_state(
-            lang, state="ready", progress_pct=100, stage="ready", error=""
+            lang,
+            state="ready",
+            progress_pct=100,
+            stage="ready",
+            downloaded_bytes=0,
+            total_bytes=0,
+            error="",
         )
     except Exception as exc:
-        logger.exception("构建 %s 词典失败", lang)
+        logger.exception("下载或安装 %s 词典失败", lang)
         message = _short_error(exc, proxy_url)
         _set_lang_state(
-            lang, state="error", progress_pct=0, stage="error",
+            lang,
+            state="error",
+            progress_pct=0,
+            stage="error",
+            downloaded_bytes=0,
+            total_bytes=0,
             error=f"安装词典失败: {message}",
         )
     finally:
@@ -2420,15 +638,18 @@ def _dict_worker(lang: str) -> None:
 
 def _read_db_stats(lang: str) -> dict[str, Any]:
     path = _dict_path(lang)
+    empty = {
+        "entry_count": 0,
+        "size_bytes": 0,
+        "updated_at": 0,
+        "warnings": [],
+        "schema_version": 0,
+        "sources": "",
+    }
     try:
         stat = path.stat()
     except OSError:
-        return {
-            "entry_count": 0,
-            "size_bytes": 0,
-            "updated_at": 0,
-            "warnings": [],
-        }
+        return empty
     identity = (stat.st_mtime_ns, stat.st_size)
     key = str(path)
     with _stats_lock:
@@ -2438,23 +659,31 @@ def _read_db_stats(lang: str) -> dict[str, Any]:
     entry_count = 0
     updated_at = int(stat.st_mtime)
     warnings: list[str] = []
+    schema_version = 0
+    sources = ""
     try:
         uri = path.resolve().as_uri() + "?mode=ro"
         with closing(sqlite3.connect(uri, uri=True, timeout=2)) as conn:
             meta: dict[str, str] = {}
-            for k, v in conn.execute("SELECT key, value FROM meta"):
-                meta[str(k)] = str(v)
+            if _has_table(conn, "meta"):
+                for k, v in conn.execute("SELECT key, value FROM meta"):
+                    meta[str(k)] = "" if v is None else str(v)
             try:
                 entry_count = int(meta.get("entry_count") or 0)
-            except ValueError:
+            except (TypeError, ValueError):
                 entry_count = 0
-            if not entry_count:
+            if not entry_count and _has_table(conn, "entries"):
                 row = conn.execute("SELECT COUNT(*) FROM entries").fetchone()
                 entry_count = int(row[0]) if row else 0
             try:
                 updated_at = int(meta.get("updated_at") or updated_at)
-            except ValueError:
+            except (TypeError, ValueError):
                 pass
+            try:
+                schema_version = int(meta.get("schema_version") or 0)
+            except (TypeError, ValueError):
+                schema_version = 0
+            sources = str(meta.get("sources") or "").strip()
             raw_warnings = meta.get("warnings_json")
             if raw_warnings:
                 try:
@@ -2472,6 +701,8 @@ def _read_db_stats(lang: str) -> dict[str, Any]:
         "size_bytes": stat.st_size,
         "updated_at": updated_at,
         "warnings": warnings,
+        "schema_version": max(0, schema_version),
+        "sources": sources,
     }
     with _stats_lock:
         _stats_cache[key] = (identity, dict(result))
@@ -2495,9 +726,10 @@ def _queue_worker() -> None:
         try:
             _dict_worker(lang)
         except Exception as exc:
-            logger.exception("构建 %s 词典失败", lang)
+            logger.exception("下载或安装 %s 词典失败", lang)
             _set_lang_state(
                 lang, state="error", progress_pct=0, stage="error",
+                downloaded_bytes=0, total_bytes=0,
                 error=f"安装词典失败: {_short_error(exc)}",
             )
         finally:
@@ -2514,7 +746,7 @@ def get_status() -> dict[str, dict[str, Any]]:
         installed = path.is_file()
         stats = _read_db_stats(lang) if installed else {
             "entry_count": 0, "size_bytes": 0, "updated_at": 0,
-            "warnings": [],
+            "warnings": [], "schema_version": 0, "sources": "",
         }
         with _queue_lock:
             active = _is_lang_active_or_queued(lang)
@@ -2523,16 +755,26 @@ def get_status() -> dict[str, dict[str, Any]]:
                 if active and info["state"] == "idle":
                     info.update(
                         state="downloading", progress_pct=0,
+                        downloaded_bytes=0, total_bytes=0,
                         stage="排队等待下载...", error="",
                     )
                 if not active and info["state"] in _ACTIVE_STATES:
                     info["state"] = "error" if info.get("error") else "idle"
                 if installed and info["state"] == "idle":
-                    info.update(state="ready", progress_pct=100, stage="ready")
+                    info.update(
+                        state="ready", progress_pct=100, stage="ready",
+                        downloaded_bytes=0, total_bytes=0,
+                    )
                 if not installed and info["state"] == "ready":
-                    info.update(state="idle", progress_pct=0, stage="")
+                    info.update(
+                        state="idle", progress_pct=0, stage="",
+                        downloaded_bytes=0, total_bytes=0,
+                    )
                 if info["state"] == "ready":
-                    info.update(progress_pct=100, stage="ready")
+                    info.update(
+                        progress_pct=100, stage="ready",
+                        downloaded_bytes=0, total_bytes=0,
+                    )
         result[lang] = {
             "lang": lang,
             "label": _LABELS[lang],
@@ -2540,11 +782,20 @@ def get_status() -> dict[str, dict[str, Any]]:
             "installed": installed,
             "progress_pct": max(0, min(100, int(info.get("progress_pct") or 0))),
             "stage": str(info.get("stage") or ""),
+            "downloaded_bytes": max(
+                0, int(info.get("downloaded_bytes") or 0)
+            ),
+            "total_bytes": max(0, int(info.get("total_bytes") or 0)),
+            "schema_version": max(
+                0, int(stats.get("schema_version") or 0)
+            ),
             "entry_count": int(stats["entry_count"]),
             "size_bytes": int(stats["size_bytes"]),
             "updated_at": int(stats["updated_at"]),
             "error": str(info.get("error") or ""),
-            "sources": _SOURCES[lang],
+            "sources": (
+                str(stats.get("sources") or "").strip() or _SOURCES[lang]
+            ),
             "warnings": list(stats.get("warnings") or []),
         }
     return result
@@ -2563,6 +814,7 @@ def trigger_download(lang: str) -> dict[str, dict[str, Any]]:
             with _lang_locks[item]:
                 _lang_state[item].update(
                     state="downloading", progress_pct=0,
+                    downloaded_bytes=0, total_bytes=0,
                     stage="排队等待下载...", error="",
                 )
         if _pending_queue and (
@@ -2584,6 +836,7 @@ def trigger_download(lang: str) -> dict[str, dict[str, Any]]:
                     with _lang_locks[item]:
                         _lang_state[item].update(
                             state="error", progress_pct=0, stage="error",
+                            downloaded_bytes=0, total_bytes=0,
                             error=f"启动词典下载线程失败: {exc}",
                         )
                 raise RuntimeError("启动词典下载线程失败") from exc
@@ -2607,7 +860,8 @@ def delete_dict(lang: str) -> dict[str, dict[str, Any]]:
                 except OSError:
                     pass
             _lang_state[value] = {
-                "state": "idle", "progress_pct": 0, "stage": "", "error": ""
+                "state": "idle", "progress_pct": 0, "stage": "",
+                "downloaded_bytes": 0, "total_bytes": 0, "error": "",
             }
     with _stats_lock:
         _stats_cache.pop(str(path), None)
@@ -2618,6 +872,11 @@ _LOOKUP_SELECT = (
     "SELECT id, headword, normalized, reading, pitch, pos, source_name, "
     "sections_json, freq, is_phrase FROM entries"
 )
+_SECTION_ORDER: dict[str, tuple[str, ...]] = {
+    "ja": ("中日释义", "日日释义", "日英释义"),
+    "en": ("英中释义", "英英释义"),
+    "zh": ("现代释义", "成语释义", "中文释义", "古义考据"),
+}
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> set[str]:
@@ -2701,14 +960,45 @@ def _sorted_matches(
     )[:_MAX_ENTRIES]
 
 
-def _decode_sections(raw: Any, fallback_pos: str) -> list[dict[str, Any]]:
+def _clean_pos(value: Any, headword: str = "") -> str:
+    pos = " ".join(
+        unicodedata.normalize("NFKC", _clean_text(value)).split()
+    )
+    if not pos:
+        return ""
+    drop_character = len(str(headword or "").strip()) > 1
+    parts = re.split(r"(\s*(?:·|•|\||/|,|，|、)\s*)", pos)
+    tokens = [token for token in parts[::2] if token]
+    if not tokens:
+        return ""
+    kept: list[str] = []
+    for token in tokens:
+        key = token.strip().casefold().rstrip(".。 ")
+        if key == "unknown":
+            continue
+        if drop_character and key in ("character", "char"):
+            continue
+        if token not in kept:
+            kept.append(token)
+    if len(kept) == len(tokens):
+        return pos
+    return " · ".join(kept)
+
+
+def _decode_sections(
+    raw: Any,
+    fallback_pos: str,
+    headword: str = "",
+    lang: str = "",
+) -> list[dict[str, Any]]:
     try:
         decoded = json.loads(str(raw or "[]"))
     except (TypeError, ValueError):
         decoded = []
-    sections: list[dict[str, Any]] = []
     if not isinstance(decoded, list):
-        return sections
+        return []
+    cleaned_fallback = _clean_pos(fallback_pos, headword)
+    sections: list[dict[str, Any]] = []
     for section in decoded:
         if not isinstance(section, dict):
             continue
@@ -2719,44 +1009,66 @@ def _decode_sections(raw: Any, fallback_pos: str) -> list[dict[str, Any]]:
                 if not gloss:
                     continue
                 examples = _clean_examples(item.get("examples") or [])
-                items.append({"gloss": gloss, "examples": examples})
+                sense: dict[str, Any] = {
+                    "gloss": gloss,
+                    "examples": examples,
+                }
+                domain = _clean_text(item.get("domain") or "")
+                if domain:
+                    sense["domain"] = domain
+                items.append(sense)
             elif isinstance(item, str):
-                text = item.strip()
+                text = _clean_text(item)
                 if text:
                     items.append(text)
             elif item is not None:
-                text = str(item).strip()
+                text = _clean_text(item)
                 if text:
                     items.append(text)
         if not items:
             continue
+        label = _clean_text(section.get("label") or "")
+        pos = _clean_pos(section.get("pos"), headword) or cleaned_fallback
         sections.append({
-            "label": str(section.get("label") or ""),
-            "pos": str(section.get("pos") or fallback_pos or ""),
+            "label": label,
+            "pos": pos,
             "items": items,
         })
+    order = _SECTION_ORDER.get(str(lang or "").strip().lower(), ())
+    if order and len(sections) > 1:
+        rank = {label: idx for idx, label in enumerate(order)}
+        sections.sort(
+            key=lambda section: rank.get(
+                str(section.get("label") or "").strip(), len(order)
+            )
+        )
     return sections
 
 
-def _entry_from_row(row: sqlite3.Row) -> dict[str, Any]:
-    pos = str(row["pos"] or "")
+def _entry_from_row(row: sqlite3.Row, lang: str = "") -> dict[str, Any]:
+    headword = str(row["headword"] or "")
+    pos = _clean_pos(row["pos"], headword)
     is_phrase = bool(row["is_phrase"]) if "is_phrase" in row.keys() else False
     return {
-        "headword": str(row["headword"] or ""),
+        "headword": headword,
         "reading": str(row["reading"] or ""),
         "pitch": str(row["pitch"] or ""),
         "pos": pos,
         "source_name": str(row["source_name"] or ""),
         "is_phrase": is_phrase,
-        "sections": _decode_sections(row["sections_json"], pos),
+        "sections": _decode_sections(
+            row["sections_json"], pos, headword=headword, lang=lang
+        ),
     }
 
 
 def _entries_from_matches(
-    matches: Iterable[dict[str, Any]], limit: int = _MAX_ENTRIES
+    matches: Iterable[dict[str, Any]],
+    lang: str = "",
+    limit: int = _MAX_ENTRIES,
 ) -> list[dict[str, Any]]:
     return [
-        _entry_from_row(item["row"])
+        _entry_from_row(item["row"], lang)
         for item in list(matches)[:limit]
     ]
 
@@ -2772,7 +1084,7 @@ def _build_lookup_result(
     matches: Iterable[dict[str, Any]] = (),
     fallback_entries: Iterable[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
-    entries = _entries_from_matches(matches, _MAX_ENTRIES)
+    entries = _entries_from_matches(matches, lang, _MAX_ENTRIES)
     fallback = list(fallback_entries or [])[:3]
     return {
         "ok": True,
@@ -2882,6 +1194,14 @@ def _matches_for_phrase_rows(
     return _sorted_matches(matches)
 
 
+def _row_is_phrase(row: sqlite3.Row, lang_key: str) -> bool:
+    is_phrase = bool(row["is_phrase"]) if "is_phrase" in row.keys() else False
+    if is_phrase:
+        return True
+    headword = str(row["headword"] or "").strip()
+    return lang_key == "en" and len(headword.split()) >= 2
+
+
 def _lookup_direct_phrase(
     conn: sqlite3.Connection,
     query: str,
@@ -2891,7 +1211,7 @@ def _lookup_direct_phrase(
     select_sql: str,
     has_phrases: bool,
     has_forms: bool,
-) -> tuple[str, list[dict[str, Any]]] | None:
+) -> tuple[str, list[dict[str, Any]], str] | None:
     variants = _phrase_variants(
         conn, query, lang_key, candidate_values, has_forms
     )
@@ -2926,7 +1246,12 @@ def _lookup_direct_phrase(
                     lang_key,
                 )
                 if matches:
-                    return headword, matches
+                    matched_phrase = (
+                        headword
+                        if _row_is_phrase(matches[0]["row"], lang_key)
+                        else ""
+                    )
+                    return headword, matches, matched_phrase
     rows = _fetch_lookup_rows(
         conn,
         (query,),
@@ -2935,11 +1260,7 @@ def _lookup_direct_phrase(
     )
     phrase_entries: list[sqlite3.Row] = []
     for row in rows:
-        headword = str(row["headword"] or "")
-        is_phrase = bool(row["is_phrase"]) if "is_phrase" in row.keys() else False
-        if is_phrase or (
-            lang_key == "en" and " " in headword.strip()
-        ):
+        if _row_is_phrase(row, lang_key):
             phrase_entries.append(row)
     if not phrase_entries:
         return None
@@ -2961,8 +1282,12 @@ def _lookup_direct_phrase(
     for idx, row in enumerate(phrase_entries):
         _remember_match(matches, row, idx)
     ordered = _sorted_matches(matches)
-    best_headword = str(ordered[0]["row"]["headword"] or "").strip()
-    return best_headword, ordered
+    best_row = ordered[0]["row"]
+    best_headword = str(best_row["headword"] or "").strip()
+    matched_phrase = (
+        best_headword if _row_is_phrase(best_row, lang_key) else ""
+    )
+    return best_headword, ordered, matched_phrase
 
 
 _EN_TOKEN_RE = re.compile(r"[^\W_]+(?:['’\-][^\W_]+)*", re.UNICODE)
@@ -3260,13 +1585,13 @@ def lookup(
                 has_forms=has_forms,
             )
             if direct is not None:
-                headword, ordered = direct
+                headword, ordered, matched_phrase = direct
                 return _build_lookup_result(
                     query=query,
                     lang=lang_key,
                     installed=True,
                     matched_word=headword,
-                    matched_phrase=headword,
+                    matched_phrase=matched_phrase,
                     lemma=headword,
                     matches=ordered,
                     fallback_entries=[],

@@ -118,8 +118,6 @@ def handle_dict_routes(
     path = (str(path or "/").rstrip("/") or "/")
     if method == "GET" and path == "/api/reader/dict/lookup":
         return _handle_lookup(qs, json_resp, err_resp)
-    if method == "GET" and path == "/api/reader/dict/status":
-        return json_resp({"ok": True, "dicts": dict_engine.get_status()})
     if path.startswith("/api/admin/dict"):
         if not isinstance(user, dict) or not user.get("is_admin"):
             return err_resp("仅管理员可执行此操作", 403)

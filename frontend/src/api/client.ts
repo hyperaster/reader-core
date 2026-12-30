@@ -274,6 +274,7 @@ export interface DictExampleItem {
 
 export interface DictSenseItem {
   gloss: string;
+  domain?: string;
   examples?: DictExampleItem[];
 }
 
@@ -312,6 +313,9 @@ export interface DictPackStatus {
   installed: boolean;
   progress_pct: number;
   stage: string;
+  downloaded_bytes?: number;
+  total_bytes?: number;
+  schema_version?: number;
   entry_count: number;
   size_bytes: number;
   updated_at: number;
@@ -707,8 +711,6 @@ export const api = {
     if (params.phrase_offset !== undefined) sp.set('phrase_offset', String(params.phrase_offset));
     return req<DictLookupResponse>(`/api/reader/dict/lookup?${sp.toString()}`, { signal });
   },
-  dictStatus: (signal?: AbortSignal) =>
-    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/reader/dict/status', { signal }),
 
   // Shelves
   shelves: (signalOrOpts?: AbortSignal | { scope?: ShelfScope; signal?: AbortSignal }) => {
