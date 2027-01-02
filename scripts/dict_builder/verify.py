@@ -1,4 +1,4 @@
-"""Quality gate for Schema v3 offline SQLite dictionaries.
+"""Quality gate for Schema v4 offline SQLite dictionaries.
 
 The verifier scans every entry: local SQLite scans are cheap and a partial
 check is not strong enough for a published dictionary artifact.
@@ -14,12 +14,29 @@ from pathlib import Path
 from typing import Any, Iterator
 
 from scripts.dict_builder.common import (
+    DIRECTIONS_BY_LANG,
     LANGS,
     SECTION_ORDER,
     SCHEMA_VERSION,
 )
 
 REQUIRED_TABLES = frozenset({"meta", "entries", "forms", "phrases"})
+REQUIRED_ENTRY_COLUMNS = frozenset({
+    "id",
+    "headword",
+    "normalized",
+    "reading",
+    "pitch",
+    "pos",
+    "source_name",
+    "sections_json",
+    "freq",
+    "is_phrase",
+    "readings_json",
+    "ipa_uk",
+    "ipa_us",
+    "ipa_same",
+})
 REQUIRED_INDEXES = frozenset({
     "idx_entries_headword",
     "idx_entries_norm",
@@ -35,10 +52,12 @@ CITATION_RE = re.compile(r"《[^》]+》")
 BOGUS_EXAMPLES = frozenset({"无", "暂无"})
 JA_BOGUS_DAILY_GLOSS = "まちがいの漢字表記。"
 ZH_JA_SECTION = "中日释义"
+ZH_EN_SECTION = "中英释义"
 JA_JA_SECTION = "日日释义"
 JA_EN_SECTION = "日英释义"
 EN_ZH_SECTION = "英中释义"
 EN_EN_SECTION = "英英释义"
+EN_JA_SECTION = "英日释义"
 
 
 def _expect(condition: Any, message: str) -> None:
@@ -77,6 +96,32 @@ def _pos_tokens(pos: Any) -> set[str]:
         for token in re.split(r"\s*(?:·|•|\||/|,|，)\s*", text)
         if token.strip()
     }
+
+
+def _decode_readings(
+    raw: Any, *, entry_id: Any, headword: str
+) -> tuple[list[dict[str, Any]], str | None]:
+    if raw is None or not str(raw).strip():
+        return [], f"id={entry_id} headword={headword!r} empty readings_json"
+    try:
+        items = json.loads(str(raw))
+    except (TypeError, ValueError, json.JSONDecodeError) as exc:
+        return [], f"id={entry_id} headword={headword!r} invalid JSON: {exc}"
+    if not isinstance(items, list):
+        return [], f"id={entry_id} headword={headword!r} readings_json not list"
+    for item in items:
+        if not isinstance(item, dict):
+            return [], f"id={entry_id} headword={headword!r} reading item not dict"
+        if not isinstance(item.get("reading"), str) or not item["reading"].strip():
+            return [], f"id={entry_id} headword={headword!r} reading item missing reading"
+        for list_key in ("pitch", "tags", "senses_hint"):
+            val = item.get(list_key)
+            if val is not None and not isinstance(val, list):
+                return [], (
+                    f"id={entry_id} headword={headword!r} "
+                    f"reading.{list_key} must be a list"
+                )
+    return items, None
 
 
 def _decode_sections(raw: Any, *, entry_id: Any, headword: str) -> list[dict[str, Any]]:
@@ -194,6 +239,16 @@ def _check_schema_and_meta(
         f"{lang} dictionary is missing required tables: {missing_tables}",
     )
 
+    entry_cols = {
+        str(row[1])
+        for row in conn.execute("PRAGMA table_info(entries)")
+    }
+    missing_cols = sorted(REQUIRED_ENTRY_COLUMNS - entry_cols)
+    _expect(
+        not missing_cols,
+        f"{lang} entries table is missing Schema v4 columns: {missing_cols}",
+    )
+
     indexes = {
         str(row[0])
         for row in conn.execute(
@@ -220,6 +275,29 @@ def _check_schema_and_meta(
         meta.get("lang") == lang,
         f"meta.lang is {meta.get('lang')!r}, expected {lang!r}",
     )
+    for meta_list_key in ("directions_json", "features_json"):
+        raw_val = meta.get(meta_list_key)
+        _expect(
+            bool(raw_val),
+            f"{lang} meta.{meta_list_key} is missing",
+        )
+        try:
+            parsed_list = json.loads(str(raw_val))
+        except (TypeError, ValueError, json.JSONDecodeError) as exc:
+            raise AssertionError(
+                f"{lang} meta.{meta_list_key} is invalid JSON: {exc}"
+            ) from exc
+        _expect(
+            isinstance(parsed_list, list)
+            and all(isinstance(item, str) for item in parsed_list),
+            f"{lang} meta.{meta_list_key} must be a JSON list of strings",
+        )
+        if meta_list_key == "directions_json":
+            expected_dirs = list(DIRECTIONS_BY_LANG.get(lang, ()))
+            _expect(
+                all(d in parsed_list for d in expected_dirs),
+                f"{lang} meta.directions_json={parsed_list!r} missing {expected_dirs!r}",
+            )
     try:
         meta_entry_count = int(meta.get("entry_count", "0"))
     except (TypeError, ValueError):
@@ -256,6 +334,8 @@ def _validate_all_entries(
         "bogus_example": [],
         "ja_wall": [],
         "section_order": [],
+        "invalid_readings_json": [],
+        "invalid_ipa_same": [],
     }
 
     def add(key: str, detail: str) -> None:
@@ -267,7 +347,8 @@ def _validate_all_entries(
     section_counts: dict[str, int] = {label: 0 for label in order}
 
     rows = conn.execute(
-        "SELECT id, headword, pos, sections_json FROM entries ORDER BY id"
+        "SELECT id, headword, pos, sections_json, readings_json, "
+        "ipa_uk, ipa_us, ipa_same FROM entries ORDER BY id"
     )
     for row in rows:
         entry_count += 1
@@ -276,6 +357,28 @@ def _validate_all_entries(
         pos = _clean(row[2])
         label = f"id={entry_id} headword={headword!r}"
         tokens = _pos_tokens(pos)
+
+        _, reading_err = _decode_readings(
+            row[4], entry_id=entry_id, headword=headword
+        )
+        if reading_err:
+            add("invalid_readings_json", reading_err)
+
+        ipa_uk = _clean(row[5])
+        ipa_us = _clean(row[6])
+        ipa_same = int(row[7] or 0)
+        if ipa_same not in (0, 1):
+            add("invalid_ipa_same", f"{label} ipa_same={ipa_same!r}")
+        elif ipa_same == 1 and (not ipa_uk or ipa_uk != ipa_us):
+            add(
+                "invalid_ipa_same",
+                f"{label} ipa_same=1 with uk={ipa_uk!r} us={ipa_us!r}",
+            )
+        elif ipa_same == 0 and ipa_uk and ipa_us and ipa_uk == ipa_us:
+            add(
+                "invalid_ipa_same",
+                f"{label} ipa_same=0 but uk==us=={ipa_uk!r}",
+            )
 
         if "UNKNOWN" in tokens:
             add("unknown_pos", f"{label} pos={pos!r}")
@@ -352,7 +455,8 @@ def _find_entry(
     require_phrase: int | None = None,
 ) -> sqlite3.Row:
     rows = list(conn.execute(
-        "SELECT id, headword, pos, sections_json, is_phrase FROM entries "
+        "SELECT id, headword, reading, pitch, pos, sections_json, is_phrase, "
+        "readings_json, ipa_uk, ipa_us, ipa_same FROM entries "
         "WHERE headword = ? COLLATE NOCASE ORDER BY id",
         (headword,),
     ))
@@ -491,6 +595,103 @@ def _validate_zh_samples(
         coverage >= 0.15,
         f"zh example coverage is {coverage:.4f}, expected >= 0.15",
     )
+    verify_zh_multidir(conn)
+
+
+def verify_zh_multidir(conn: sqlite3.Connection) -> dict[str, int]:
+    """Verify Schema v4 zh multi-direction coverage (zh-en and zh-ja)."""
+    zh_en_entries = int(conn.execute(
+        "SELECT COUNT(*) FROM entries WHERE instr(sections_json, ?) > 0",
+        (ZH_EN_SECTION,),
+    ).fetchone()[0])
+    zh_ja_entries = int(conn.execute(
+        "SELECT COUNT(*) FROM entries WHERE instr(sections_json, ?) > 0",
+        (ZH_JA_SECTION,),
+    ).fetchone()[0])
+    _expect(
+        zh_en_entries > 0,
+        f"zh dictionary has no {ZH_EN_SECTION!r} entries",
+    )
+    _expect(
+        zh_ja_entries > 0,
+        f"zh dictionary has no {ZH_JA_SECTION!r} entries",
+    )
+    return {
+        "zh_en_entries": zh_en_entries,
+        "zh_ja_entries": zh_ja_entries,
+    }
+
+
+def _reading_keys_for_row(row: sqlite3.Row) -> tuple[list[dict[str, Any]], set[str]]:
+    readings, err = _decode_readings(
+        row["readings_json"],
+        entry_id=row["id"],
+        headword=str(row["headword"]),
+    )
+    _expect(not err, f"invalid readings_json: {err}")
+    keys: set[str] = set()
+    for item in readings:
+        r = _clean(item.get("reading"))
+        k = _clean(item.get("kana"))
+        if r:
+            keys.add(r)
+        if k:
+            keys.add(k)
+    return readings, keys
+
+
+def verify_ja_multi_readings(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Verify Schema v4 Japanese multi-reading retention and primary selection."""
+    kyou = _find_entry(conn, "今日")
+    kyou_readings, kyou_keys = _reading_keys_for_row(kyou)
+    _expect(
+        _clean(kyou["reading"]) == "きょう",
+        f"ja sample 今日 primary reading must be 'きょう', got {kyou['reading']!r}",
+    )
+    _expect(
+        len(kyou_readings) >= 2
+        and "きょう" in kyou_keys
+        and bool({"こんにち", "こんじつ"} & kyou_keys),
+        f"ja sample 今日 must retain multiple readings including きょう/こんにち, got {sorted(kyou_keys)!r}",
+    )
+
+    multi_targets: tuple[tuple[str, set[str]], ...] = (
+        ("行く", {"いく", "ゆく"}),
+        ("上手", {"じょうず"}),
+        ("人気", {"にんき"}),
+        ("開く", {"ひらく", "あく"}),
+        ("辛い", {"からい", "つらい"}),
+    )
+    summary: dict[str, Any] = {"今日": sorted(kyou_keys)}
+    for headword, required_keys in multi_targets:
+        row = _find_entry(conn, headword)
+        readings, keys = _reading_keys_for_row(row)
+        _expect(
+            len(readings) >= 2,
+            f"ja sample {headword} must have >= 2 readings in readings_json, got {sorted(keys)!r}",
+        )
+        missing = sorted(required_keys - keys)
+        _expect(
+            not missing,
+            f"ja sample {headword} is missing expected readings {missing!r} (got {sorted(keys)!r})",
+        )
+        if headword == "上手":
+            _expect(
+                bool({"うわて", "かみて"} & keys),
+                f"ja sample 上手 missing secondary reading うわて/かみて (got {sorted(keys)!r})",
+            )
+            _require_section(
+                _sections_for_row(row),
+                ZH_JA_SECTION,
+                "ja sample 上手",
+            )
+        if headword == "人気":
+            _expect(
+                bool({"ひとけ", "じんき"} & keys),
+                f"ja sample 人気 missing secondary reading ひとけ/じんき (got {sorted(keys)!r})",
+            )
+        summary[headword] = sorted(keys)
+    return summary
 
 
 def _structured_bilingual_examples(section: dict[str, Any]) -> list[Any]:
@@ -577,6 +778,7 @@ def _validate_ja_samples(
         coverage >= 0.20,
         f"ja example coverage is {coverage:.4f}, expected >= 0.20",
     )
+    verify_ja_multi_readings(conn)
 
 
 def _validate_en_samples(
@@ -628,6 +830,39 @@ def _validate_en_samples(
         coverage >= 0.10,
         f"en example coverage is {coverage:.4f}, expected >= 0.10",
     )
+    verify_en_dual_ipa_and_multidir(conn)
+
+
+def verify_en_dual_ipa_and_multidir(conn: sqlite3.Connection) -> dict[str, int]:
+    """Verify Schema v4 English dual UK/US IPA separation and en-ja direction."""
+    en_ja_entries = int(conn.execute(
+        "SELECT COUNT(*) FROM entries WHERE instr(sections_json, ?) > 0",
+        (EN_JA_SECTION,),
+    ).fetchone()[0])
+    dual_ipa_entries = int(conn.execute(
+        "SELECT COUNT(*) FROM entries WHERE ipa_uk != '' AND ipa_us != ''"
+    ).fetchone()[0])
+    distinct_uk_us_entries = int(conn.execute(
+        "SELECT COUNT(*) FROM entries "
+        "WHERE ipa_uk != '' AND ipa_us != '' AND ipa_uk != ipa_us"
+    ).fetchone()[0])
+    _expect(
+        en_ja_entries > 0,
+        f"en dictionary has no {EN_JA_SECTION!r} entries",
+    )
+    _expect(
+        dual_ipa_entries > 0,
+        "en dictionary has no entries with both ipa_uk and ipa_us",
+    )
+    _expect(
+        distinct_uk_us_entries > 0,
+        "en dictionary has no entries with distinct ipa_uk vs ipa_us",
+    )
+    return {
+        "en_ja_entries": en_ja_entries,
+        "dual_ipa_entries": dual_ipa_entries,
+        "distinct_uk_us_entries": distinct_uk_us_entries,
+    }
 
 
 def _parse_warnings(raw: Any) -> list[str]:
@@ -655,7 +890,7 @@ def verify_dict_db(
     *,
     strict_samples: bool = True,
 ) -> dict[str, Any]:
-    """Validate every critical Schema v3 invariant in an offline dictionary.
+    """Validate every critical Schema v4 invariant in an offline dictionary.
 
     Full-scan checks always run.  Production samples and example-coverage
     thresholds run unless ``strict_samples`` is explicitly disabled.
@@ -691,7 +926,7 @@ def verify_dict_db(
             conn.close()
     except sqlite3.Error as exc:
         raise AssertionError(
-            f"{lang} dictionary is not a valid SQLite Schema v3 database: {exc}"
+            f"{lang} dictionary is not a valid SQLite Schema v4 database: {exc}"
         ) from exc
 
     coverage = example_entries / entry_count if entry_count else 0.0
@@ -704,6 +939,8 @@ def verify_dict_db(
         "example_entries": example_entries,
         "example_coverage": round(coverage, 6),
         "section_counts": section_counts,
+        "directions": _parse_warnings(meta.get("directions_json")),
+        "features": _parse_warnings(meta.get("features_json")),
         "updated_at": _parse_epoch(meta.get("updated_at")),
         "sources": str(meta.get("sources") or ""),
         "warnings": _parse_warnings(meta.get("warnings_json")),
@@ -713,7 +950,7 @@ def verify_dict_db(
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(
-        description="Verify a Schema v3 offline SQLite dictionary"
+        description="Verify a Schema v4 offline SQLite dictionary"
     )
     parser.add_argument("--db", required=True, type=Path, help="SQLite dictionary path")
     parser.add_argument(

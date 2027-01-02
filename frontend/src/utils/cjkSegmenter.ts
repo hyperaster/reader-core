@@ -18,6 +18,9 @@ export interface SegmentedHit {
   context: string;
   windowText: string;
   windowOffset: number;
+  sentence: string;
+  sentenceOffset: number;
+  rubyReading?: string;
 }
 
 const HIRAGANA_KATAKANA_RE = /[\u3040-\u309F\u30A0-\u30FF]/;
@@ -27,6 +30,8 @@ const ASCII_WORD_CHAR_RE = /[A-Za-z0-9'-]/;
 const ASCII_LETTER_RE = /[A-Za-z]/;
 const CONTEXT_RADIUS = 30;
 const PHRASE_WINDOW_RADIUS = 80;
+const SENTENCE_BOUNDARY_RADIUS = 80;
+const SENTENCE_TERMINATOR_RE = /[。！？!?\n]/;
 const BLOCK_SELECTOR =
   'p, div, li, blockquote, h1, h2, h3, h4, h5, h6, td, dd, dt';
 const RUBY_ANNOTATION_SELECTOR = 'rt, rp';
@@ -400,6 +405,96 @@ function buildPhraseWindow(
   };
 }
 
+function buildSentenceWindow(
+  fullText: string,
+  start: number,
+  end: number,
+): { sentence: string; sentenceOffset: number } {
+  const minStart = Math.max(0, start - SENTENCE_BOUNDARY_RADIUS);
+  const maxEnd = Math.min(fullText.length, end + SENTENCE_BOUNDARY_RADIUS);
+
+  let sentenceStart = minStart;
+  for (let i = start - 1; i >= minStart; i -= 1) {
+    if (SENTENCE_TERMINATOR_RE.test(fullText[i])) {
+      sentenceStart = i + 1;
+      break;
+    }
+  }
+  while (sentenceStart < start && /\s/.test(fullText[sentenceStart])) {
+    sentenceStart += 1;
+  }
+
+  let sentenceEnd = maxEnd;
+  for (let i = end; i < maxEnd; i += 1) {
+    if (SENTENCE_TERMINATOR_RE.test(fullText[i])) {
+      sentenceEnd = fullText[i] === '\n' ? i : i + 1;
+      break;
+    }
+  }
+
+  return {
+    sentence: fullText.slice(sentenceStart, sentenceEnd),
+    sentenceOffset: start - sentenceStart,
+  };
+}
+
+function cleanRubyReadingText(raw: string): string {
+  return raw.replace(/[\s()（）[\]【】〔〕]+/g, '').trim();
+}
+
+function findAncestorRuby(node: Node | null): Element | null {
+  let current: Node | null = node;
+  while (current) {
+    if (
+      current.nodeType === Node.ELEMENT_NODE &&
+      (current as Element).tagName.toLowerCase() === 'ruby'
+    ) {
+      return current as Element;
+    }
+    current = current.parentNode;
+  }
+  return null;
+}
+
+function collectRubyElementReading(rubyEl: Element): string {
+  return Array.from(rubyEl.querySelectorAll('rt'))
+    .map(rt => cleanRubyReadingText(rt.textContent || ''))
+    .filter(Boolean)
+    .join('');
+}
+
+export function extractRubyReadingFromRange(range: Range): string | undefined {
+  try {
+    const commonRuby = findAncestorRuby(range.commonAncestorContainer);
+    if (commonRuby) {
+      const reading = collectRubyElementReading(commonRuby);
+      return reading || undefined;
+    }
+
+    const fragment = range.cloneContents();
+    const parts = Array.from(fragment.querySelectorAll('rt'))
+      .map(rt => cleanRubyReadingText(rt.textContent || ''))
+      .filter(Boolean);
+
+    const startRuby = findAncestorRuby(range.startContainer);
+    const endRuby = findAncestorRuby(range.endContainer);
+    if (endRuby && endRuby !== startRuby && range.endOffset > 0) {
+      const endReading = collectRubyElementReading(endRuby);
+      if (endReading) parts.push(endReading);
+    }
+
+    if (parts.length === 0 && startRuby) {
+      const startReading = collectRubyElementReading(startRuby);
+      if (startReading) parts.push(startReading);
+    }
+
+    const combined = parts.join('');
+    return combined || undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function previousEnglishWordStart(str: string, from: number): number | null {
   let end = Math.max(0, Math.min(from, str.length));
   while (end > 0 && !isAsciiWordChar(str[end - 1])) end -= 1;
@@ -507,6 +602,12 @@ export function segmentWordAtPoint(
     selectedRange.start,
     selectedRange.end,
   );
+  const { sentence, sentenceOffset } = buildSentenceWindow(
+    str,
+    selectedRange.start,
+    selectedRange.end,
+  );
+  const rubyReading = extractRubyReadingFromRange(range);
   return {
     word,
     lang,
@@ -516,6 +617,9 @@ export function segmentWordAtPoint(
     context,
     windowText,
     windowOffset,
+    sentence,
+    sentenceOffset,
+    rubyReading,
   };
 }
 
@@ -527,6 +631,9 @@ export function extractWindowExcludingRuby(
   context: string;
   windowText: string;
   windowOffset: number;
+  sentence: string;
+  sentenceOffset: number;
+  rubyReading?: string;
   rect: RectBox;
   rects: RectBox[];
 } | null {
@@ -547,6 +654,8 @@ export function extractWindowExcludingRuby(
   let context = word;
   let windowText = word;
   let windowOffset = 0;
+  let sentence = word;
+  let sentenceOffset = 0;
   const map = buildBlockTextMap(range.startContainer, rootEl);
   if (
     map.block.contains(range.endContainer) &&
@@ -565,10 +674,26 @@ export function extractWindowExcludingRuby(
         windowText = phraseWindow.windowText;
         windowOffset = phraseWindow.windowOffset;
       }
+      const sentenceWindow = buildSentenceWindow(map.fullText, startIndex, endIndex);
+      if (sentenceWindow.sentence) {
+        sentence = sentenceWindow.sentence;
+        sentenceOffset = sentenceWindow.sentenceOffset;
+      }
     }
   }
 
-  return { word, context, windowText, windowOffset, rect, rects };
+  const rubyReading = extractRubyReadingFromRange(range);
+  return {
+    word,
+    context,
+    windowText,
+    windowOffset,
+    sentence,
+    sentenceOffset,
+    rubyReading,
+    rect,
+    rects,
+  };
 }
 
 export function adjustSelectionRange(
@@ -663,6 +788,12 @@ export function adjustSelectionRange(
     newStart,
     newEnd,
   );
+  const { sentence, sentenceOffset } = buildSentenceWindow(
+    map.fullText,
+    newStart,
+    newEnd,
+  );
+  const rubyReading = extractRubyReadingFromRange(range);
   return {
     word,
     lang: adjustedLang,
@@ -672,6 +803,9 @@ export function adjustSelectionRange(
     context,
     windowText,
     windowOffset,
+    sentence,
+    sentenceOffset,
+    rubyReading,
   };
 }
 

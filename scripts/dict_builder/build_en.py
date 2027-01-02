@@ -1,11 +1,13 @@
-"""Build the Schema v3 English bilingual dictionary (dict_en.db).
+"""Build the Schema v4 English bilingual dictionary (dict_en.db).
 
 Sources: curated ECDICT CSV, Kaikki zhwiktionary English entries, Kaikki
-English Wiktionary, and Tatoeba eng-cmn bilingual examples.
+English Wiktionary, Kaikki jawiktionary English entries, CMU Pronouncing
+Dictionary, and Tatoeba eng-cmn bilingual examples.
 """
 from __future__ import annotations
 
 import csv
+import gzip
 import json
 import re
 import sqlite3
@@ -18,6 +20,7 @@ from scripts.dict_builder.common import (
     INSERT_FORM_SQL,
     INSERT_PHRASE_SQL,
     MAX_EXAMPLES,
+    build_readings_json,
     clean_examples,
     clean_text,
     create_indexes,
@@ -28,11 +31,12 @@ from scripts.dict_builder.common import (
     extract_domain_tag,
     finalize_db,
     iter_kaikki_jsonl,
-    kaikki_ipa,
+    kaikki_ipa_pair,
     kaikki_senses,
     load_tatoeba_bilingual,
     make_rich_section,
     merge_senses_into_sections,
+    normalize_ipa,
     normalize_key,
     normalize_pos,
     open_build_db,
@@ -53,6 +57,14 @@ EN_SOURCE_URLS: dict[str, str] = {
         "https://kaikki.org/dictionary/English/"
         "kaikki.org-dictionary-English.jsonl.gz"
     ),
+    "jawiki": (
+        "https://kaikki.org/jawiktionary/%E8%8B%B1%E8%AA%9E/"
+        "kaikki.org-dictionary-%E8%8B%B1%E8%AA%9E.jsonl.gz"
+    ),
+    "cmu": (
+        "https://raw.githubusercontent.com/cmusphinx/cmudict/master/"
+        "cmudict.dict"
+    ),
     "tatoeba_eng": (
         "https://downloads.tatoeba.org/exports/per_language/eng/"
         "eng_sentences.tsv.bz2"
@@ -70,13 +82,16 @@ EN_ECDICT_FALLBACK_URL = (
     "https://github.com/skywind3000/ECDICT/raw/master/ecdict.mini.csv"
 )
 EN_SOURCES_DESC = (
-    "ECDICT + Kaikki zhwiktionary + Kaikki English Wiktionary + Tatoeba"
+    "ECDICT + Kaikki (zhwiktionary/enwiktionary/jawiktionary) + "
+    "CMUdict + Tatoeba"
 )
 
 _EN_SOURCE_NAMES = {
     "ecdict_csv": "ecdict.csv",
     "zhwiki": "kaikki_zhwiktionary_en.jsonl.gz",
     "en_dict": "kaikki_enwiktionary.jsonl.gz",
+    "jawiki": "kaikki_jawiktionary_en.jsonl.gz",
+    "cmu": "cmudict.dict",
     "tatoeba_eng": "eng_sentences.tsv.bz2",
     "tatoeba_cmn": "cmn_sentences.tsv.bz2",
     "tatoeba_links": "eng-cmn_links.tsv.bz2",
@@ -84,12 +99,26 @@ _EN_SOURCE_NAMES = {
 _EN_SOURCE_LABELS = {
     "zhwiki": "Kaikki zhwiktionary 英语",
     "en_dict": "Kaikki English Wiktionary",
+    "jawiki": "Kaikki jawiktionary 英语",
+    "cmu": "CMU Pronouncing Dictionary",
     "tatoeba_eng": "Tatoeba eng 句子",
     "tatoeba_cmn": "Tatoeba cmn 句子",
     "tatoeba_links": "Tatoeba eng-cmn 链接",
 }
 _EN_DICT_LANG_CODES = {"", "en", "eng"}
 _ZH_WIKI_LANG_CODES = {"", "en", "eng"}
+_JA_WIKI_LANG_CODES = {"", "en", "eng"}
+_JA_TR_LANG_CODES = frozenset({"ja", "jpn"})
+_JA_TR_LANG_NAMES = frozenset({"japanese", "日本語", "日语", "日本语"})
+_JA_TEXT_RE = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]")
+_UK_SOUND_TAGS = frozenset({
+    "uk", "received-pronunciation", "rp", "british", "england",
+    "southern-british", "british-english", "uk-english",
+})
+_US_SOUND_TAGS = frozenset({
+    "us", "general-american", "ga", "american", "north-america",
+    "american-english", "us-english",
+})
 _SKIPPED_EN_POS = {
     "soft-redirect",
     "soft_redirect",
@@ -397,6 +426,16 @@ def _ecdict_senses(
     return dedupe_senses(senses)
 
 
+def _clean_ecdict_phonetic(raw: Any) -> str:
+    """Clean legacy ECDICT phonetic text without ever promoting it to UK/US."""
+    text = clean_text(raw)
+    if not text:
+        return ""
+    for ch in ('"', "“", "”", "`"):
+        text = text.replace(ch, "")
+    return normalize_ipa(text)
+
+
 def parse_ecdict_row(row: dict[str, Any]) -> dict[str, Any] | None:
     if not isinstance(row, dict):
         return None
@@ -459,11 +498,13 @@ def parse_ecdict_row(row: dict[str, Any]) -> dict[str, Any] | None:
     if not sections:
         return None
     sections = order_sections(sections, "en")
+    ipa_generic = _clean_ecdict_phonetic(row.get("phonetic"))
 
     return {
         "headword": headword,
         "normalized": normalized,
-        "reading": clean_text(row.get("phonetic")),
+        "reading": ipa_generic,
+        "ipa_generic": ipa_generic,
         "pos": normalized_pos,
         "sections": sections,
         "freq": _ecdict_freq(row.get("bnc"), row.get("frq")),
@@ -521,6 +562,290 @@ def _is_genuine_phrase(headword: str, pos: str) -> bool:
     return pos_key in _EXPLICIT_PHRASE_POS and len(normalized) >= 3
 
 
+def _is_jawiki_en_record(record: dict[str, Any]) -> bool:
+    code = clean_text(record.get("lang_code")).lower()
+    if code not in _JA_WIKI_LANG_CODES:
+        return False
+    lang = clean_text(record.get("lang")).casefold()
+    if lang and lang not in {"英語", "英语", "english"}:
+        return False
+    return True
+
+
+def _senses_hints(
+    senses: Iterable[dict[str, Any]], limit: int = 3
+) -> list[str]:
+    hints: list[str] = []
+    for sense in senses:
+        if not isinstance(sense, dict):
+            continue
+        gloss = clean_text(sense.get("gloss"))
+        if not gloss:
+            continue
+        if len(gloss) > 60:
+            gloss = gloss[:59].rstrip() + "…"
+        if gloss not in hints:
+            hints.append(gloss)
+        if len(hints) >= limit:
+            break
+    return hints
+
+
+def _normalize_sound_tag(tag: Any) -> str:
+    return re.sub(r"[\s_]+", "-", clean_text(tag).casefold()).strip("-")
+
+
+def _add_en_reading(
+    readings_map: dict[str, dict[str, Any]],
+    ipa: str,
+    *,
+    region: str = "generic",
+    pos: str = "",
+    tags: Iterable[str] = (),
+    senses_hint: Iterable[str] = (),
+) -> None:
+    cleaned = normalize_ipa(ipa)
+    if not cleaned or len(cleaned) > 64:
+        return
+    key = cleaned.casefold()
+    is_uk = region == "uk"
+    is_us = region == "us"
+    clean_tags = dedupe_strings([
+        *(["uk"] if is_uk else ["us"] if is_us else ["generic"]),
+        *tags,
+        *([pos] if pos else []),
+    ])
+    eff_common = is_uk
+    eff_rank = 1 if is_uk else (2 if is_us else 3)
+    hints = dedupe_strings(senses_hint)[:6]
+    existing = readings_map.get(key)
+    if existing is None:
+        readings_map[key] = {
+            "reading": cleaned,
+            "kana": cleaned,
+            "pitch": [],
+            "common": eff_common,
+            "freq_rank": eff_rank,
+            "tags": clean_tags,
+            "senses_hint": hints,
+        }
+        return
+    existing["common"] = bool(existing["common"]) or eff_common
+    cur_rank = int(existing.get("freq_rank") or 99)
+    existing["freq_rank"] = min(cur_rank, eff_rank) if cur_rank > 0 else eff_rank
+    existing["tags"] = dedupe_strings([*existing["tags"], *clean_tags])
+    existing["senses_hint"] = dedupe_strings([*existing["senses_hint"], *hints])[:6]
+
+
+def _en_readings_map_from_json(raw_json: Any) -> dict[str, dict[str, Any]]:
+    readings_map: dict[str, dict[str, Any]] = {}
+    try:
+        items = json.loads(str(raw_json or "[]"))
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return readings_map
+    if not isinstance(items, list):
+        return readings_map
+    for item in items:
+        if not isinstance(item, dict):
+            continue
+        ipa = normalize_ipa(item.get("reading") or item.get("kana") or "")
+        if not ipa:
+            continue
+        tags = dedupe_strings(item.get("tags") or ())
+        tag_set = {t.casefold() for t in tags}
+        region = "uk" if "uk" in tag_set else ("us" if "us" in tag_set else "generic")
+        _add_en_reading(
+            readings_map,
+            ipa,
+            region=region,
+            tags=tags,
+            senses_hint=item.get("senses_hint") or (),
+        )
+    return readings_map
+
+
+def _extract_kaikki_ipa_data(
+    record: dict[str, Any],
+    *,
+    pos: str = "",
+    senses: Iterable[dict[str, Any]] = (),
+) -> dict[str, Any]:
+    """Extract strict regional ``(ipa_uk, ipa_us, ipa_generic)`` + all readings."""
+    ipa_uk, ipa_us, ipa_generic = kaikki_ipa_pair(record)
+    readings_map: dict[str, dict[str, Any]] = {}
+    hints = _senses_hints(senses, limit=2)
+    for sound in record.get("sounds") or []:
+        if not isinstance(sound, dict):
+            continue
+        ipa = normalize_ipa(sound.get("ipa") or "")
+        if not ipa or len(ipa) > 64:
+            continue
+        tag_set = {
+            norm
+            for raw_tag in (sound.get("tags") or [])
+            if (norm := _normalize_sound_tag(raw_tag))
+        }
+        is_uk = bool(tag_set & _UK_SOUND_TAGS)
+        is_us = bool(tag_set & _US_SOUND_TAGS)
+        if is_uk:
+            _add_en_reading(
+                readings_map, ipa, region="uk", pos=pos,
+                tags=sorted(tag_set), senses_hint=hints,
+            )
+        if is_us:
+            _add_en_reading(
+                readings_map, ipa, region="us", pos=pos,
+                tags=sorted(tag_set), senses_hint=hints,
+            )
+        if not is_uk and not is_us:
+            _add_en_reading(
+                readings_map, ipa, region="generic", pos=pos,
+                tags=sorted(tag_set), senses_hint=hints,
+            )
+    if ipa_uk:
+        _add_en_reading(
+            readings_map, ipa_uk, region="uk", pos=pos, senses_hint=hints
+        )
+    if ipa_us:
+        _add_en_reading(
+            readings_map, ipa_us, region="us", pos=pos, senses_hint=hints
+        )
+    if ipa_generic and not ipa_uk and not ipa_us:
+        _add_en_reading(
+            readings_map, ipa_generic, region="generic", pos=pos, senses_hint=hints
+        )
+    return {
+        "ipa_uk": ipa_uk,
+        "ipa_us": ipa_us,
+        "ipa_generic": ipa_generic,
+        "readings": list(readings_map.values()),
+    }
+
+
+def _merge_ipa_fields(
+    *,
+    existing_uk: str = "",
+    existing_us: str = "",
+    existing_reading: str = "",
+    existing_readings_json: Any = "[]",
+    incoming_uk: str = "",
+    incoming_us: str = "",
+    incoming_generic: str = "",
+    incoming_readings: Iterable[dict[str, Any]] = (),
+) -> tuple[str, str, int, str, str]:
+    """Merge IPA tracks strictly: US/generic never leak into ``ipa_uk``."""
+    cur_uk = normalize_ipa(existing_uk) if existing_uk else ""
+    cur_us = normalize_ipa(existing_us) if existing_us else ""
+    inc_uk = normalize_ipa(incoming_uk) if incoming_uk else ""
+    inc_us = normalize_ipa(incoming_us) if incoming_us else ""
+    inc_gen = normalize_ipa(incoming_generic) if incoming_generic else ""
+
+    new_uk = cur_uk or inc_uk
+    new_us = cur_us or inc_us
+    new_ipa_same = 1 if (new_uk and new_us and new_uk == new_us) else 0
+
+    cur_reading = normalize_ipa(existing_reading) if existing_reading else ""
+    cur_generic = ""
+    if cur_reading and cur_reading != cur_uk and cur_reading != cur_us:
+        cur_generic = cur_reading
+    best_generic = cur_generic or inc_gen
+    new_reading = new_uk or best_generic or ""
+
+    readings_map = _en_readings_map_from_json(existing_readings_json)
+    if cur_uk:
+        _add_en_reading(readings_map, cur_uk, region="uk")
+    if cur_us:
+        _add_en_reading(readings_map, cur_us, region="us")
+    if cur_generic:
+        _add_en_reading(readings_map, cur_generic, region="generic")
+    for item in incoming_readings:
+        if not isinstance(item, dict):
+            continue
+        ipa = clean_text(item.get("reading") or item.get("kana"))
+        if not ipa:
+            continue
+        tags = dedupe_strings(item.get("tags") or ())
+        tag_set = {t.casefold() for t in tags}
+        region = "uk" if "uk" in tag_set else ("us" if "us" in tag_set else "generic")
+        _add_en_reading(
+            readings_map,
+            ipa,
+            region=region,
+            tags=tags,
+            senses_hint=item.get("senses_hint") or (),
+        )
+    if inc_uk:
+        _add_en_reading(readings_map, inc_uk, region="uk")
+    if inc_us:
+        _add_en_reading(readings_map, inc_us, region="us")
+    if inc_gen:
+        _add_en_reading(readings_map, inc_gen, region="generic")
+
+    return (
+        new_uk,
+        new_us,
+        new_ipa_same,
+        new_reading,
+        build_readings_json(list(readings_map.values())),
+    )
+
+
+def _is_ja_translation_entry(tr: dict[str, Any]) -> bool:
+    code = clean_text(tr.get("lang_code")).casefold()
+    if code in _JA_TR_LANG_CODES:
+        return True
+    lang = clean_text(tr.get("lang")).casefold()
+    return not code and lang in _JA_TR_LANG_NAMES
+
+
+def _clean_ja_translation_word(word: Any) -> str:
+    text = clean_text(word)
+    if not text or len(text) > 48 or not _JA_TEXT_RE.search(text):
+        return ""
+    return text
+
+
+def _extract_en_ja_translations(record: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract Japanese glosses from Kaikki enwiktionary ``translations``."""
+    if not isinstance(record, dict):
+        return []
+    out: list[dict[str, Any]] = []
+    for sense in record.get("senses") or []:
+        if not isinstance(sense, dict):
+            continue
+        words: list[str] = []
+        for tr in sense.get("translations") or []:
+            if not isinstance(tr, dict) or not _is_ja_translation_entry(tr):
+                continue
+            ja_word = _clean_ja_translation_word(tr.get("word"))
+            if ja_word:
+                words.append(ja_word)
+        unique_words = dedupe_strings(words)
+        if unique_words:
+            out.append({
+                "gloss": "；".join(unique_words[:4]),
+                "examples": [],
+            })
+
+    grouped: dict[str, list[str]] = {}
+    for tr in record.get("translations") or []:
+        if not isinstance(tr, dict) or not _is_ja_translation_entry(tr):
+            continue
+        ja_word = _clean_ja_translation_word(tr.get("word"))
+        if not ja_word:
+            continue
+        sense_key = clean_text(tr.get("sense"))
+        grouped.setdefault(sense_key, []).append(ja_word)
+    for words in grouped.values():
+        unique_words = dedupe_strings(words)
+        if unique_words:
+            out.append({
+                "gloss": "；".join(unique_words[:4]),
+                "examples": [],
+            })
+    return dedupe_senses(out, limit=MAX_EXAMPLES)
+
+
 def _iter_zhwiki(source: Iterable[dict[str, Any]]):
     for record in source:
         if not isinstance(record, dict):
@@ -540,10 +865,11 @@ def _iter_zhwiki(source: Iterable[dict[str, Any]]):
         senses = kaikki_senses(record, split_combined=True)
         if not senses:
             continue
+        ipa_data = _extract_kaikki_ipa_data(record, pos=pos, senses=senses)
         yield {
             "headword": headword,
             "normalized": normalized,
-            "reading": kaikki_ipa(record),
+            "ipa_data": ipa_data,
             "pos": pos,
             "senses": senses,
             "is_phrase": _is_genuine_phrase(headword, pos),
@@ -645,6 +971,10 @@ def _build_en_base(
         sections: list[dict[str, Any]],
         freq: int,
         is_phrase: int,
+        readings_json_str: str,
+        ipa_uk: str,
+        ipa_us: str,
+        ipa_same: int,
     ) -> None:
         sections = order_sections(sections, "en")
         entry_batch.append((
@@ -657,6 +987,10 @@ def _build_en_base(
             sections_json(sections),
             freq,
             is_phrase,
+            readings_json_str,
+            ipa_uk,
+            ipa_us,
+            ipa_same,
         ))
         queue_phrase(headword, normalized, is_phrase)
         if len(entry_batch) >= 2000 or len(phrase_batch) >= 2000:
@@ -671,16 +1005,24 @@ def _build_en_base(
         normalized = parsed["normalized"]
         consumed.add(normalized)
         sections = parsed["sections"]
-        reading = parsed["reading"]
         pos = parsed["pos"]
         is_phrase = parsed["is_phrase"]
+        ipa_uk = ""
+        ipa_us = ""
+        ipa_generic = parsed["ipa_generic"]
+        readings_acc: list[dict[str, Any]] = []
         groups = zh_groups.get(normalized)
         if groups:
             _merge_zhwiki_groups(sections, groups)
-            if not reading:
-                reading = next(
-                    (g["reading"] for g in groups if g.get("reading")), ""
-                )
+            for g in groups:
+                idata = g.get("ipa_data") or {}
+                if not ipa_uk and idata.get("ipa_uk"):
+                    ipa_uk = idata["ipa_uk"]
+                if not ipa_us and idata.get("ipa_us"):
+                    ipa_us = idata["ipa_us"]
+                if idata.get("ipa_generic") and not ipa_generic:
+                    ipa_generic = idata["ipa_generic"]
+                readings_acc.extend(idata.get("readings") or ())
             if not pos:
                 pos = _combine_positions(g.get("pos") for g in groups)
                 if pos:
@@ -689,15 +1031,25 @@ def _build_en_base(
                             section["pos"] = pos
             if any(g.get("is_phrase") for g in groups):
                 is_phrase = 1
+        final_uk, final_us, final_same, final_reading, r_json = _merge_ipa_fields(
+            incoming_uk=ipa_uk,
+            incoming_us=ipa_us,
+            incoming_generic=ipa_generic,
+            incoming_readings=readings_acc,
+        )
         add_row(
             headword=parsed["headword"],
             normalized=normalized,
-            reading=reading,
+            reading=final_reading,
             pos=pos,
             source_name="ECDICT",
             sections=sections,
             freq=parsed["freq"],
             is_phrase=is_phrase,
+            readings_json_str=r_json,
+            ipa_uk=final_uk,
+            ipa_us=final_us,
+            ipa_same=final_same,
         )
         for form, lemma in parsed["forms"]:
             norm_form = normalize_key(form, "en")
@@ -711,8 +1063,24 @@ def _build_en_base(
             continue
         headword = groups[0]["headword"]
         pos = _combine_positions(g.get("pos") for g in groups)
-        reading = next(
-            (g["reading"] for g in groups if g.get("reading")), ""
+        ipa_uk = ""
+        ipa_us = ""
+        ipa_generic = ""
+        readings_acc = []
+        for g in groups:
+            idata = g.get("ipa_data") or {}
+            if not ipa_uk and idata.get("ipa_uk"):
+                ipa_uk = idata["ipa_uk"]
+            if not ipa_us and idata.get("ipa_us"):
+                ipa_us = idata["ipa_us"]
+            if not ipa_generic and idata.get("ipa_generic"):
+                ipa_generic = idata["ipa_generic"]
+            readings_acc.extend(idata.get("readings") or ())
+        final_uk, final_us, final_same, final_reading, r_json = _merge_ipa_fields(
+            incoming_uk=ipa_uk,
+            incoming_us=ipa_us,
+            incoming_generic=ipa_generic,
+            incoming_readings=readings_acc,
         )
         sections: list[dict[str, Any]] = []
         _merge_zhwiki_groups(sections, groups)
@@ -725,12 +1093,16 @@ def _build_en_base(
         add_row(
             headword=headword,
             normalized=normalized,
-            reading=reading,
+            reading=final_reading,
             pos=pos,
             source_name="Kaikki zhwiktionary",
             sections=sections,
             freq=0,
             is_phrase=is_phrase,
+            readings_json_str=r_json,
+            ipa_uk=final_uk,
+            ipa_us=final_us,
+            ipa_same=final_same,
         )
     flush()
     return phrase_seen
@@ -765,19 +1137,39 @@ def _enrich_existing_en_row(
     *,
     pos: str,
     senses: list[dict[str, Any]],
-    ipa: str,
+    ja_senses: list[dict[str, Any]] = (),
+    ja_label: str = "英日释义",
+    ipa_data: dict[str, Any],
     phrase_like: bool,
+    primary_section_label: str = "英英释义",
 ) -> None:
     sections = _decode_sections(row["sections_json"])
-    has_en_section = _section_has_items(sections, "英英释义")
-    merge_senses = senses if has_en_section else senses[:5]
-    merged = merge_senses_into_sections(
-        sections,
-        "英英释义",
-        clean_text(row["pos"]) or pos,
-        merge_senses,
-        append_without_examples=not has_en_section,
-    )
+    merged = False
+    if senses:
+        has_section = _section_has_items(sections, primary_section_label)
+        merge_senses = (
+            senses
+            if (has_section or primary_section_label == "英日释义")
+            else senses[:5]
+        )
+        if merge_senses_into_sections(
+            sections,
+            primary_section_label,
+            clean_text(row["pos"]) or pos,
+            merge_senses,
+            append_without_examples=not has_section or primary_section_label == "英日释义",
+        ):
+            merged = True
+    if ja_senses:
+        if merge_senses_into_sections(
+            sections,
+            ja_label,
+            clean_text(row["pos"]) or pos,
+            ja_senses,
+            append_without_examples=True,
+        ):
+            merged = True
+
     assignments: list[str] = []
     values: list[Any] = []
     if not clean_text(row["pos"]) and pos:
@@ -789,9 +1181,33 @@ def _enrich_existing_en_row(
         sections = order_sections(sections, "en")
         assignments.append("sections_json = ?")
         values.append(sections_json(sections))
-    if not clean_text(row["reading"]) and ipa:
+
+    new_uk, new_us, new_same, new_reading, new_r_json = _merge_ipa_fields(
+        existing_uk=clean_text(row["ipa_uk"]),
+        existing_us=clean_text(row["ipa_us"]),
+        existing_reading=clean_text(row["reading"]),
+        existing_readings_json=row["readings_json"],
+        incoming_uk=ipa_data.get("ipa_uk", ""),
+        incoming_us=ipa_data.get("ipa_us", ""),
+        incoming_generic=ipa_data.get("ipa_generic", ""),
+        incoming_readings=ipa_data.get("readings") or (),
+    )
+    if new_reading != clean_text(row["reading"]):
         assignments.append("reading = ?")
-        values.append(ipa)
+        values.append(new_reading)
+    if new_uk != clean_text(row["ipa_uk"]):
+        assignments.append("ipa_uk = ?")
+        values.append(new_uk)
+    if new_us != clean_text(row["ipa_us"]):
+        assignments.append("ipa_us = ?")
+        values.append(new_us)
+    if new_same != int(row["ipa_same"] or 0):
+        assignments.append("ipa_same = ?")
+        values.append(new_same)
+    if new_r_json != str(row["readings_json"] or "[]"):
+        assignments.append("readings_json = ?")
+        values.append(new_r_json)
+
     if not clean_text(row["pos"]) and pos:
         assignments.append("pos = ?")
         values.append(pos)
@@ -831,12 +1247,16 @@ def _stream_en_dict(
                 continue
             pos = clean_text(normalize_pos(raw_pos, headword))
             senses = kaikki_senses(record)
-            if not senses:
+            ja_senses = _extract_en_ja_translations(record)
+            if not senses and not ja_senses:
                 continue
-            ipa = kaikki_ipa(record)
+            ipa_data = _extract_kaikki_ipa_data(
+                record, pos=pos, senses=senses or ja_senses
+            )
             phrase_like = _is_genuine_phrase(headword, pos)
             rows = list(conn.execute(
-                "SELECT id, reading, pos, sections_json, is_phrase "
+                "SELECT id, reading, pos, sections_json, is_phrase, "
+                "readings_json, ipa_uk, ipa_us, ipa_same "
                 "FROM entries WHERE normalized = ? ORDER BY id ASC LIMIT 4",
                 (normalized,),
             ))
@@ -847,7 +1267,8 @@ def _stream_en_dict(
                         row,
                         pos=pos,
                         senses=senses,
-                        ipa=ipa,
+                        ja_senses=ja_senses,
+                        ipa_data=ipa_data,
                         phrase_like=phrase_like,
                     )
                 if phrase_like:
@@ -857,26 +1278,301 @@ def _stream_en_dict(
                 continue
             if not phrase_like:
                 continue
-            section = make_rich_section(
-                "英英释义", pos, senses[:5]
-            )
-            if not section:
+            sections_list: list[dict[str, Any]] = []
+            if senses:
+                sec = make_rich_section("英英释义", pos, senses[:5])
+                if sec:
+                    sections_list.append(sec)
+            if ja_senses:
+                ja_sec = make_rich_section("英日释义", pos, ja_senses)
+                if ja_sec:
+                    sections_list.append(ja_sec)
+            if not sections_list:
                 continue
-            sections = order_sections([section], "en")
+            sections = order_sections(sections_list, "en")
+            ipa_uk, ipa_us, ipa_same, scalar_reading, r_json = _merge_ipa_fields(
+                incoming_uk=ipa_data.get("ipa_uk", ""),
+                incoming_us=ipa_data.get("ipa_us", ""),
+                incoming_generic=ipa_data.get("ipa_generic", ""),
+                incoming_readings=ipa_data.get("readings") or (),
+            )
             conn.execute(INSERT_ENTRY_SQL, (
                 headword,
                 normalized,
-                ipa,
+                scalar_reading,
                 "",
                 pos,
                 "Kaikki English Wiktionary",
                 sections_json(sections),
                 0,
                 1,
+                r_json,
+                ipa_uk,
+                ipa_us,
+                ipa_same,
             ))
             _ensure_phrase_row(conn, headword, normalized, phrase_seen)
     finally:
         conn.commit()
+
+
+def _stream_jawiki(
+    conn: sqlite3.Connection,
+    source: Iterable[dict[str, Any]],
+    phrase_seen: set[str],
+) -> None:
+    """Ingest Kaikki jawiktionary English entries into 英日释义 and dual IPA."""
+    processed = 0
+    try:
+        for record in source:
+            processed += 1
+            if processed % 20000 == 0:
+                conn.commit()
+            if not isinstance(record, dict) or not _is_jawiki_en_record(record):
+                continue
+            headword = clean_text(record.get("word"))
+            if not headword or len(headword) > 80:
+                continue
+            raw_pos = _record_pos(record)
+            if _is_skipped_pos(raw_pos):
+                continue
+            normalized = normalize_key(headword, "en")
+            if not normalized:
+                continue
+            pos = clean_text(normalize_pos(raw_pos, headword))
+            senses = kaikki_senses(record, split_combined=True)
+            if not senses:
+                continue
+            ipa_data = _extract_kaikki_ipa_data(record, pos=pos, senses=senses)
+            phrase_like = _is_genuine_phrase(headword, pos)
+            rows = list(conn.execute(
+                "SELECT id, reading, pos, sections_json, is_phrase, "
+                "readings_json, ipa_uk, ipa_us, ipa_same "
+                "FROM entries WHERE normalized = ? ORDER BY id ASC LIMIT 4",
+                (normalized,),
+            ))
+            if rows:
+                for row in rows:
+                    _enrich_existing_en_row(
+                        conn,
+                        row,
+                        pos=pos,
+                        senses=senses,
+                        ipa_data=ipa_data,
+                        phrase_like=phrase_like,
+                        primary_section_label="英日释义",
+                    )
+                if phrase_like:
+                    _ensure_phrase_row(
+                        conn, headword, normalized, phrase_seen
+                    )
+                continue
+            section = make_rich_section("英日释义", pos, senses)
+            if not section:
+                continue
+            sections = order_sections([section], "en")
+            ipa_uk, ipa_us, ipa_same, scalar_reading, r_json = _merge_ipa_fields(
+                incoming_uk=ipa_data.get("ipa_uk", ""),
+                incoming_us=ipa_data.get("ipa_us", ""),
+                incoming_generic=ipa_data.get("ipa_generic", ""),
+                incoming_readings=ipa_data.get("readings") or (),
+            )
+            is_phrase = int(phrase_like)
+            conn.execute(INSERT_ENTRY_SQL, (
+                headword,
+                normalized,
+                scalar_reading,
+                "",
+                pos,
+                "Kaikki jawiktionary",
+                sections_json(sections),
+                0,
+                is_phrase,
+                r_json,
+                ipa_uk,
+                ipa_us,
+                ipa_same,
+            ))
+            if is_phrase:
+                _ensure_phrase_row(conn, headword, normalized, phrase_seen)
+    finally:
+        conn.commit()
+
+
+_ARPABET_VOWELS = {
+    "AA": "ɑ",
+    "AE": "æ",
+    "AH": "ʌ",
+    "AO": "ɔ",
+    "AW": "aʊ",
+    "AY": "aɪ",
+    "EH": "ɛ",
+    "ER": "ɝ",
+    "EY": "eɪ",
+    "IH": "ɪ",
+    "IY": "i",
+    "OW": "oʊ",
+    "OY": "ɔɪ",
+    "UH": "ʊ",
+    "UW": "u",
+}
+_ARPABET_CONSONANTS = {
+    "B": "b",
+    "CH": "tʃ",
+    "D": "d",
+    "DH": "ð",
+    "F": "f",
+    "G": "ɡ",
+    "HH": "h",
+    "JH": "dʒ",
+    "K": "k",
+    "L": "l",
+    "M": "m",
+    "N": "n",
+    "NG": "ŋ",
+    "P": "p",
+    "R": "ɹ",
+    "S": "s",
+    "SH": "ʃ",
+    "T": "t",
+    "TH": "θ",
+    "V": "v",
+    "W": "w",
+    "Y": "j",
+    "Z": "z",
+    "ZH": "ʒ",
+}
+
+
+def _arpabet_to_ipa(phones: Iterable[str]) -> str:
+    """Convert ARPAbet phonemes from CMUdict into normalized General American IPA."""
+    tokens = [clean_text(p).upper() for p in phones if clean_text(p)]
+    if not tokens:
+        return ""
+    syllable_parts: list[tuple[str, str]] = []
+    for tok in tokens:
+        stress = ""
+        base = tok
+        if tok[-1] in "012":
+            stress = tok[-1]
+            base = tok[:-1]
+        if base in _ARPABET_VOWELS:
+            if base == "AH" and stress == "0":
+                sym = "ə"
+            elif base == "ER" and stress == "0":
+                sym = "ɚ"
+            else:
+                sym = _ARPABET_VOWELS[base]
+            syllable_parts.append((sym, stress))
+        elif base in _ARPABET_CONSONANTS:
+            syllable_parts.append((_ARPABET_CONSONANTS[base], ""))
+        else:
+            return ""
+    out: list[str] = []
+    for idx, (sym, stress) in enumerate(syllable_parts):
+        if stress in {"1", "2"}:
+            mark = "ˈ" if stress == "1" else "ˌ"
+            if out and out[-1] not in {"ˈ", "ˌ"} and out[-1] in _ARPABET_CONSONANTS.values():
+                prev_c = out.pop()
+                out.append(mark)
+                out.append(prev_c)
+            else:
+                out.append(mark)
+        out.append(sym)
+    return normalize_ipa("".join(out))
+
+
+def _load_cmu_ipa(
+    path: Path | None = None,
+    *,
+    lines: Iterable[str] | None = None,
+) -> dict[str, list[str]]:
+    """Load CMU Pronouncing Dictionary as ``normalized_word -> [ga_ipa, ...]``."""
+    cmu_map: dict[str, list[str]] = {}
+    if lines is not None:
+        line_iter: Iterable[str] = lines
+    elif path is not None:
+        source = Path(path)
+        with source.open("rb") as probe:
+            compressed = probe.read(2) == b"\x1f\x8b"
+        opener = gzip.open if compressed else open
+        with opener(source, "rt", encoding="utf-8", errors="replace") as handle:
+            for raw_line in handle:
+                line = raw_line.split("#", 1)[0].strip()
+                if not line:
+                    continue
+                parts = line.split()
+                if len(parts) < 2:
+                    continue
+                word = re.sub(r"\(\d+\)$", "", parts[0]).strip()
+                norm = normalize_key(word, "en")
+                if not norm:
+                    continue
+                ipa = _arpabet_to_ipa(parts[1:])
+                if ipa:
+                    bucket = cmu_map.setdefault(norm, [])
+                    if ipa not in bucket:
+                        bucket.append(ipa)
+        return cmu_map
+    else:
+        return cmu_map
+
+    for raw_line in line_iter:
+        line = str(raw_line or "").split("#", 1)[0].strip()
+        if not line:
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        word = re.sub(r"\(\d+\)$", "", parts[0]).strip()
+        norm = normalize_key(word, "en")
+        if not norm:
+            continue
+        ipa = _arpabet_to_ipa(parts[1:])
+        if ipa:
+            bucket = cmu_map.setdefault(norm, [])
+            if ipa not in bucket:
+                bucket.append(ipa)
+    return cmu_map
+
+
+def _apply_cmu_ipa(
+    conn: sqlite3.Connection,
+    cmu_map: dict[str, list[str]],
+) -> None:
+    """Fill missing ``ipa_us`` (never ``ipa_uk``) from CMUdict."""
+    if not cmu_map:
+        return
+    rows = list(conn.execute(
+        "SELECT id, normalized, reading, readings_json, ipa_uk, ipa_us, ipa_same "
+        "FROM entries WHERE ipa_us = '' AND COALESCE(is_phrase, 0) = 0"
+    ))
+    updated = 0
+    for row in rows:
+        ipas = cmu_map.get(clean_text(row["normalized"]))
+        if not ipas:
+            continue
+        incoming_readings = [
+            {"reading": ipa, "tags": ["us", "cmu"]}
+            for ipa in ipas
+        ]
+        new_uk, new_us, new_same, new_reading, new_r_json = _merge_ipa_fields(
+            existing_uk=clean_text(row["ipa_uk"]),
+            existing_us=clean_text(row["ipa_us"]),
+            existing_reading=clean_text(row["reading"]),
+            existing_readings_json=row["readings_json"],
+            incoming_us=ipas[0],
+            incoming_readings=incoming_readings,
+        )
+        conn.execute(
+            "UPDATE entries SET ipa_us = ?, ipa_same = ?, reading = ?, "
+            "readings_json = ? WHERE id = ?",
+            (new_us, new_same, new_reading, new_r_json, int(row["id"])),
+        )
+        updated += 1
+        if updated % 10000 == 0:
+            conn.commit()
+    conn.commit()
 
 
 def _tatoeba_tokens(text: str) -> list[str]:
@@ -1031,13 +1727,17 @@ def build_en_database(
     zhwiki_path: Path | None = None,
     en_records: Iterable[dict[str, Any]] | None = None,
     en_path: Path | None = None,
+    jawiki_records: Iterable[dict[str, Any]] | None = None,
+    jawiki_path: Path | None = None,
+    cmu_lines: Iterable[str] | None = None,
+    cmu_path: Path | None = None,
     tatoeba_pairs: Iterable[tuple[str, str]] | None = None,
     tatoeba_eng_path: Path | None = None,
     tatoeba_cmn_path: Path | None = None,
     tatoeba_links_path: Path | None = None,
     warnings: list[str] | None = None,
 ) -> dict[str, int]:
-    """Build dict_en.db from ECDICT, Kaikki, and Tatoeba sources."""
+    """Build Schema v4 dict_en.db from ECDICT, Kaikki, CMUdict, and Tatoeba."""
     warn_list = warnings if warnings is not None else []
     conn = open_build_db(Path(db_path))
     conn.row_factory = sqlite3.Row
@@ -1087,6 +1787,33 @@ def build_en_database(
                 _warn(
                     warn_list,
                     f"已跳过 Kaikki English Wiktionary（{exc}）",
+                )
+                conn.commit()
+
+        if jawiki_records is not None or jawiki_path is not None:
+            try:
+                ja_source = (
+                    jawiki_records
+                    if jawiki_records is not None
+                    else iter_kaikki_jsonl(Path(jawiki_path))  # type: ignore[arg-type]
+                )
+                _stream_jawiki(conn, ja_source, phrase_seen)
+            except Exception as exc:
+                _warn(
+                    warn_list,
+                    f"已跳过 Kaikki jawiktionary 英语（{exc}）",
+                )
+                conn.commit()
+
+        if cmu_lines is not None or cmu_path is not None:
+            try:
+                cmu_map = _load_cmu_ipa(cmu_path, lines=cmu_lines)
+                _apply_cmu_ipa(conn, cmu_map)
+                cmu_map.clear()
+            except Exception as exc:
+                _warn(
+                    warn_list,
+                    f"已跳过 CMU Pronouncing Dictionary（{exc}）",
                 )
                 conn.commit()
 

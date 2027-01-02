@@ -29,6 +29,31 @@ _scan_state: dict[str, Any] = {
 }
 
 SCAN_BATCH_SIZE = 25
+_ARCHIVE_MANGA_META_VERSION = 2
+
+
+def _get_scanner_meta_version() -> int:
+    try:
+        row = db.get_conn().execute(
+            "SELECT value_json FROM settings WHERE key = 'scanner_meta_version'"
+        ).fetchone()
+        if row and row["value_json"] is not None:
+            return int(json.loads(str(row["value_json"])))
+    except Exception:
+        pass
+    return 1
+
+
+def _set_scanner_meta_version(version: int) -> None:
+    try:
+        with db.write_tx() as conn:
+            conn.execute(
+                "INSERT INTO settings (key, value_json) VALUES ('scanner_meta_version', ?) "
+                "ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+                (json.dumps(int(version)),),
+            )
+    except Exception as exc:
+        logger.warning("写入 scanner_meta_version 失败: %s", exc)
 _DEFAULT_SCAN_WORKERS = 4
 _MAX_SCAN_WORKERS = 16
 _AUXILIARY_SUBDIR_NAMES = {
@@ -777,25 +802,53 @@ def _parse_single_file(
     poster_path, poster_mtime = _poster_fingerprint(file_path)
     comp_mtime = max(float(st.st_mtime), float(poster_mtime))
     existing = db.get_conn().execute(
-        "SELECT dir_mtime, size_bytes, cover_path, library_name, category, collection, lang "
+        "SELECT dir_mtime, size_bytes, cover_path, library_name, category, collection, lang, kind, format "
         "FROM books WHERE root_path = ?",
         (rp,),
     ).fetchone()
+    is_manga_archive = ext in config.ARCHIVE_EXTS and kind_hint != "ebook"
+    parsed_manga = (
+        parse_manga_work_name(file_path.stem, collection=collection)
+        if is_manga_archive
+        else None
+    )
+    expected_category = (
+        (parsed_manga["category"] or category) if parsed_manga is not None else category
+    )
+    skip_cache_for_manga_archive = False
+    if existing and is_manga_archive:
+        if (
+            str(existing["kind"] or "") == "manga"
+            and str(existing["format"] or "").lower() in {"zip", "cbz", "rar", "cbr", "7z", "cb7"}
+            and _get_scanner_meta_version() < _ARCHIVE_MANGA_META_VERSION
+        ):
+            skip_cache_for_manga_archive = True
+        elif (
+            str(existing["category"] or "") == ""
+            and expected_category != ""
+        ):
+            skip_cache_for_manga_archive = True
     if (
         existing
         and not force
+        and not skip_cache_for_manga_archive
         and abs(float(existing["dir_mtime"]) - comp_mtime) < 0.5
         and int(existing["size_bytes"]) == st.st_size
         and str(existing["cover_path"] or "") == poster_path
         and str(existing["library_name"]) == library_name
-        and str(existing["category"]) == category
+        and str(existing["category"]) == expected_category
         and str(existing["collection"]) == collection
         and str(existing["lang"]) != ""
     ):
         return seen_keys, None
 
     fmt = ext.lstrip(".")
-    parsed = parse_ebook_name(file_path.stem, category=category, is_series=False)
+    if parsed_manga is not None:
+        parsed = parsed_manga
+        final_category = expected_category
+    else:
+        parsed = parse_ebook_name(file_path.stem, category=category, is_series=False)
+        final_category = category
     title = parsed["title"]
     author = parsed["author"]
     description = ""
@@ -927,7 +980,7 @@ def _parse_single_file(
         "tags": tags,
         "rating_age": rating_age,
         "library_name": library_name,
-        "category": category,
+        "category": final_category,
         "collection": collection,
         "lang": lang,
         "publish_date": publish_date,
@@ -2033,6 +2086,7 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
     }
     try:
         settings = db.get_settings()
+        meta_ver = _get_scanner_meta_version()
         roots = resolve_library_roots(settings)
         max_depth = max(1, min(8, int(settings.get("scan_depth") or 4)))
         seen: set[str] = set()
@@ -2112,6 +2166,9 @@ def run_scan(force: bool = False, scrape_after: bool = False) -> dict[str, Any]:
 
         thumb_cache.trim_thumb_cache()
 
+        if meta_ver < _ARCHIVE_MANGA_META_VERSION:
+            _set_scanner_meta_version(_ARCHIVE_MANGA_META_VERSION)
+
         if scrape_after or (settings.get("auto_scrape") and (stats["added"] > 0 or stats["updated"] > 0)):
             from ..metadata import scraper as meta_scraper
 
@@ -2149,6 +2206,7 @@ def start_scan_async(force: bool = False, scrape_after: bool = False) -> dict[st
 def scan_single_path(path: Path) -> None:
     try:
         settings = db.get_settings()
+        meta_ver = _get_scanner_meta_version()
         roots = resolve_library_roots(settings)
         rp = str(path.resolve())
         lib_name = ""

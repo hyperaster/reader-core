@@ -4,8 +4,8 @@ import {
   formatBytes,
   type AppSettings,
   type CardDensity,
-  type DictLang,
-  type DictPackStatus,
+  type DictLanguageMeta,
+  type DictPackRecord,
   type LibraryRootConfig,
   type ScanStatus,
   type ScrapeStatus,
@@ -36,17 +36,6 @@ interface SettingsPageProps {
   onUserUpdated: (user: User) => void;
   onLibraryChanged: () => void;
 }
-
-const DICT_ROWS: Array<{
-  lang: DictLang;
-  code: string;
-  label: string;
-  coverage: string;
-}> = [
-  { lang: 'zh', code: 'ZH', label: '中文词典', coverage: '现代释义、拼音、成语、古义考据与双语例句' },
-  { lang: 'en', code: 'EN', label: '英语词典', coverage: '英中双解、英英释义、音标、例句与固定短语' },
-  { lang: 'ja', code: 'JA', label: '日语词典', coverage: '中日双解、日日释义、日英对照、声调、例句与惯用句' },
-];
 
 const SCRAPER_ROWS: { key: keyof AppSettings; title: string; desc: string }[] = [
   { key: 'scrape_douban', title: '豆瓣读书', desc: '中文出版图书与轻小说的简介、作者、出版社及评分来源。' },
@@ -82,7 +71,21 @@ const ADMIN_PANEL_KEYS: Record<string, (keyof AppSettings)[]> = {
     'scrape_openlibrary',
     'skip_exam_scrape',
   ],
-  ntfy: ['ntfy_enabled', 'ntfy_host', 'ntfy_base', 'ntfy_topic', 'ntfy_token'],
+  ntfy: [
+    'ntfy_enabled',
+    'notify_channel',
+    'ntfy_host',
+    'ntfy_base',
+    'ntfy_topic',
+    'ntfy_token',
+    'mail_to',
+    'mail_relay_host',
+    'mail_from',
+    'mail_security',
+    'mail_username',
+    'mail_password',
+    'mail_subject_prefix',
+  ],
 };
 
 type DiagnosticsSnapshot = {
@@ -148,7 +151,7 @@ function formatSuwayomiMb(bytes?: number): string {
   return mb.toFixed(mb >= 100 ? 0 : 1);
 }
 
-function formatDictBadge(pack?: DictPackStatus): { text: string; tone: string } {
+function formatDictBadge(pack?: DictPackRecord): { text: string; tone: string } {
   if (!pack) return { text: 'UNINSTALLED', tone: '' };
   if (pack.state === 'downloading') {
     const pct = Math.max(0, Math.min(100, Math.round(Number(pack.progress_pct) || 0)));
@@ -186,12 +189,21 @@ export function SettingsPage({
   const [users, setUsers] = useState<User[]>([]);
   const [savingPanel, setSavingPanel] = useState<string | null>(null);
   const [ntfyTest, setNtfyTest] = useState<{ kind: '' | 'ok' | 'err'; text: string } | null>(null);
+  const [showAdvancedSmtp, setShowAdvancedSmtp] = useState(false);
   const [diagnostics, setDiagnostics] = useState<DiagnosticsSnapshot | null>(null);
   const [diagLoading, setDiagLoading] = useState(false);
   const [resettingScrape, setResettingScrape] = useState(false);
-  const [dicts, setDicts] = useState<Record<DictLang, DictPackStatus> | null>(null);
+  const [dictLanguages, setDictLanguages] = useState<DictLanguageMeta[]>([]);
+  const [dictPacks, setDictPacks] = useState<DictPackRecord[]>([]);
   const [dictAction, setDictAction] = useState<string | null>(null);
   const [dictRefreshing, setDictRefreshing] = useState(false);
+  const [dictImportOpen, setDictImportOpen] = useState(false);
+  const [dictImportFile, setDictImportFile] = useState<File | null>(null);
+  const [dictImportSourceLang, setDictImportSourceLang] = useState('');
+  const [dictImportTargetLangs, setDictImportTargetLangs] = useState('');
+  const [dictImportName, setDictImportName] = useState('');
+  const [dictImportErr, setDictImportErr] = useState('');
+  const [dictImporting, setDictImporting] = useState(false);
 
   // Admin create / edit user state
   const [newUsername, setNewUsername] = useState('');
@@ -280,16 +292,24 @@ export function SettingsPage({
     void load();
   }, [load]);
 
+  const applyDictRegistry = useCallback(
+    (res: { languages?: DictLanguageMeta[]; dicts?: DictPackRecord[] }) => {
+      if (Array.isArray(res.languages)) setDictLanguages(res.languages);
+      if (Array.isArray(res.dicts)) setDictPacks(res.dicts);
+    },
+    [],
+  );
+
   const loadDictStatus = useCallback(
     async (notifyError = false) => {
       try {
-        const res = await api.adminDictStatus();
-        setDicts(res.dicts);
+        const res = await api.adminDictRegistry();
+        applyDictRegistry(res);
       } catch (e) {
         if (notifyError) toast(e instanceof Error ? e.message : String(e));
       }
     },
-    [toast],
+    [applyDictRegistry, toast],
   );
 
   useEffect(() => {
@@ -297,17 +317,13 @@ export function SettingsPage({
     void loadDictStatus(true);
   }, [isAdmin, loadDictStatus]);
 
-  const anyDictBusy = Boolean(
-    dicts &&
-      Object.values(dicts).some(pack => pack.state === 'downloading' || pack.state === 'building'),
+  const anyDictBusy = dictPacks.some(
+    pack => pack.state === 'downloading' || pack.state === 'building',
   );
-  const allDictsReady = Boolean(
-    dicts &&
-      DICT_ROWS.every(row => {
-        const pack = dicts[row.lang];
-        return Boolean(pack?.installed || pack?.state === 'ready');
-      }),
-  );
+  const builtinDictPacks = dictPacks.filter(pack => pack.origin === 'builtin');
+  const allBuiltinDictsReady =
+    builtinDictPacks.length > 0 &&
+    builtinDictPacks.every(pack => Boolean(pack.installed || pack.state === 'ready'));
 
   useEffect(() => {
     if (!isAdmin || !anyDictBusy) return;
@@ -315,15 +331,15 @@ export function SettingsPage({
       if (dictPollingRef.current) return;
       dictPollingRef.current = true;
       try {
-        const res = await api.adminDictStatus();
-        setDicts(res.dicts);
+        const res = await api.adminDictRegistry();
+        applyDictRegistry(res);
       } catch {
       } finally {
         dictPollingRef.current = false;
       }
     }, 2500);
     return () => window.clearInterval(timer);
-  }, [isAdmin, anyDictBusy]);
+  }, [isAdmin, anyDictBusy, applyDictRegistry]);
 
   const suwayomiLive =
     suwayomiStatus?.state === 'downloading' || suwayomiStatus?.state === 'starting';
@@ -436,23 +452,56 @@ export function SettingsPage({
     }
   };
 
-  const handleDictRefresh = async () => {
-    if (dictRefreshing) return;
+  const handleDictRefreshCatalog = async () => {
+    if (dictRefreshing || dictAction !== null) return;
     setDictRefreshing(true);
-    await loadDictStatus(true);
-    setDictRefreshing(false);
+    try {
+      const res = await api.adminDictRefreshCatalog();
+      applyDictRegistry(res);
+      toast('词典目录已刷新');
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictRefreshing(false);
+    }
   };
 
-  const handleDictDownload = async (lang: DictLang | 'all') => {
+  const handleDictScanImports = async () => {
     if (dictAction !== null) return;
-    setDictAction(lang);
+    setDictAction('scan-imports');
     try {
-      const res = await api.adminDictDownload(lang);
-      setDicts(res.dicts);
+      const res = await api.adminDictScanImports();
+      applyDictRegistry(res);
+      const importedCount = res.imported?.length ?? 0;
+      const skippedCount = res.skipped?.length ?? 0;
+      const errCount = res.errors?.length ?? 0;
+      if (errCount > 0 && importedCount === 0) {
+        toast(`扫描完成：${errCount} 项导入失败（${res.errors?.[0] || ''}）`);
+      } else {
+        toast(
+          `导入目录扫描完成：新增 ${importedCount} 本${skippedCount > 0 ? `，跳过 ${skippedCount} 项` : ''}`,
+        );
+      }
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictAction(null);
+    }
+  };
+
+  const handleDictInstall = async (target: { dictId?: string; label?: string; all?: boolean }) => {
+    if (dictAction !== null) return;
+    const actionKey = target.all ? 'all' : `install:${target.dictId || ''}`;
+    setDictAction(actionKey);
+    try {
+      const res = await api.adminDictInstall(
+        target.all ? { all: true } : { dict_id: target.dictId },
+      );
+      applyDictRegistry(res);
       toast(
-        lang === 'all'
-          ? '已开始下载三语离线词典'
-          : `${lang.toUpperCase()} 离线词典下载任务已启动`,
+        target.all
+          ? '已开始安装全部官方开放词典包'
+          : `「${target.label || target.dictId}」安装任务已启动`,
       );
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
@@ -461,26 +510,104 @@ export function SettingsPage({
     }
   };
 
-  const handleDictDelete = async (lang: DictLang) => {
+  const handleDictToggleEnabled = async (pack: DictPackRecord, enabled: boolean) => {
     if (dictAction !== null) return;
-    const label =
-      DICT_ROWS.find(row => row.lang === lang)?.label || dicts?.[lang]?.label || lang.toUpperCase();
-    const ok = await confirm({
-      title: '卸载离线词典',
-      message: `确认卸载「${label}」？卸载后将删除服务端数据目录中的对应词典文件，可随时重新安装。`,
-      confirmLabel: '确认卸载',
-      danger: true,
-    });
-    if (!ok) return;
-    setDictAction(`delete:${lang}`);
+    setDictAction(`toggle:${pack.id}`);
     try {
-      const res = await api.adminDictDelete(lang);
-      setDicts(res.dicts);
-      toast('离线词典已卸载');
+      const res = await api.adminDictPatch(pack.id, { enabled });
+      applyDictRegistry(res);
+      toast(enabled ? `已启用「${pack.name}」` : `已停用「${pack.name}」`);
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e));
     } finally {
       setDictAction(null);
+    }
+  };
+
+  const handleDictMovePriority = async (
+    group: DictPackRecord[],
+    index: number,
+    direction: -1 | 1,
+  ) => {
+    if (dictAction !== null) return;
+    const targetIndex = index + direction;
+    if (targetIndex < 0 || targetIndex >= group.length) return;
+    const current = group[index];
+    const neighbor = group[targetIndex];
+    setDictAction(`move:${current.id}`);
+    try {
+      let nextCurrentPri = neighbor.priority;
+      let nextNeighborPri = current.priority;
+      if (nextCurrentPri === nextNeighborPri) {
+        const minPri = Math.min(current.priority, neighbor.priority);
+        if (direction < 0) {
+          nextCurrentPri = minPri;
+          nextNeighborPri = minPri + 1;
+        } else {
+          nextNeighborPri = minPri;
+          nextCurrentPri = minPri + 1;
+        }
+      }
+      await api.adminDictPatch(current.id, { priority: nextCurrentPri });
+      const res = await api.adminDictPatch(neighbor.id, { priority: nextNeighborPri });
+      applyDictRegistry(res);
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictAction(null);
+    }
+  };
+
+  const handleDictDelete = async (pack: DictPackRecord) => {
+    if (dictAction !== null) return;
+    const ok = await confirm({
+      title: pack.origin === 'imported' ? '删除本地词典' : '卸载离线词典',
+      message: `确认${pack.origin === 'imported' ? '删除' : '卸载'}「${pack.name}」？将从服务端数据目录移除对应词典文件，可随时重新安装或导入。`,
+      confirmLabel: pack.origin === 'imported' ? '确认删除' : '确认卸载',
+      danger: true,
+    });
+    if (!ok) return;
+    setDictAction(`delete:${pack.id}`);
+    try {
+      const res = await api.adminDictDeleteById(pack.id);
+      applyDictRegistry(res);
+      toast(pack.origin === 'imported' ? '本地词典已删除' : '离线词典已卸载');
+    } catch (e) {
+      toast(e instanceof Error ? e.message : String(e));
+    } finally {
+      setDictAction(null);
+    }
+  };
+
+  const handleDictImportSubmit = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!dictImportFile) {
+      setDictImportErr('请先选择本地词典文件（.mdx / .zip / .tar.gz / .ifo）。');
+      return;
+    }
+    setDictImportErr('');
+    setDictImporting(true);
+    try {
+      const targetLangs = dictImportTargetLangs
+        .split(/[,，\s]+/)
+        .map(s => s.trim().toLowerCase())
+        .filter(Boolean);
+      const res = await api.adminDictImport(dictImportFile, {
+        source_lang: dictImportSourceLang.trim().toLowerCase() || undefined,
+        target_langs: targetLangs.length > 0 ? targetLangs : undefined,
+        custom_name: dictImportName.trim() || undefined,
+      });
+      applyDictRegistry(res);
+      toast(`已导入本地词典「${res.dict?.name || dictImportFile.name}」`);
+      setDictImportOpen(false);
+      setDictImportFile(null);
+      setDictImportSourceLang('');
+      setDictImportTargetLangs('');
+      setDictImportName('');
+    } catch (err) {
+      setDictImportErr(err instanceof Error ? err.message : String(err));
+    } finally {
+      setDictImporting(false);
     }
   };
 
@@ -514,6 +641,13 @@ export function SettingsPage({
       ) {
         payload.suwayomi_auth_pass = '__KEEP__';
       }
+      if (
+        panelKey === 'ntfy' &&
+        !String(form.mail_password || '').trim() &&
+        form.mail_has_password
+      ) {
+        payload.mail_password = '__KEEP__';
+      }
       const res = await api.saveSettings(payload);
       const s = res.settings;
       const roots: LibraryRootConfig[] =
@@ -539,6 +673,15 @@ export function SettingsPage({
         }
         if ('suwayomi_has_auth_pass' in s) {
           next.suwayomi_has_auth_pass = s.suwayomi_has_auth_pass;
+        }
+        if ('mail_has_password' in s) {
+          next.mail_has_password = s.mail_has_password;
+        }
+        if ('mail_relay_env_configured' in s) {
+          next.mail_relay_env_configured = s.mail_relay_env_configured;
+        }
+        if ('mail_from_env_configured' in s) {
+          next.mail_from_env_configured = s.mail_from_env_configured;
         }
         return next;
       });
@@ -781,7 +924,13 @@ export function SettingsPage({
         <KpiCard
           label="NOTIFY // 推送通知"
           value={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ENABLED' : 'OFF'}
-          sub="NTFY 追更推送状态"
+          sub={
+            form.ntfy_enabled
+              ? form.notify_channel === 'email'
+                ? '邮件转发追更通知'
+                : 'NTFY 追更推送'
+              : '追更推送与邮件通知状态'
+          }
           tone={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ok' : 'default'}
         />
       </div>
@@ -1275,185 +1424,337 @@ export function SettingsPage({
             }
           />
           {isAdmin && (
-            <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-2.5">
+            <div className="pt-3 border-t border-[var(--border)] flex flex-col gap-3">
               <div className="flex items-start justify-between gap-2 flex-wrap">
                 <div className="flex flex-col gap-1 min-w-0">
                   <span className="ef-mono text-[11px] font-bold text-[var(--text-3)]">
-                    DICT // EPUB 离线词典库
+                    DICT // 动态词典注册表 ({dictPacks.length})
                   </span>
                   <span className="text-[11.5px] text-[var(--text-2)]">
-                    预构建词典包托管于 GITHUB 发行版，下载时自动沿用网络代理与镜像加速设置，无需本地建库。
+                    支持官方开放词典包自动拉取与本地权威词库（MDX / StarDict / Yomitan）合规导入，同语种内按优先级顺序查词。
                   </span>
                 </div>
-                <div className="flex items-center gap-2 flex-wrap ml-auto">
-                  {!allDictsReady ? (
+                <div className="flex items-center gap-1.5 flex-wrap ml-auto">
+                  {!allBuiltinDictsReady ? (
                     <Button
                       size="sm"
                       variant="accent"
-                      disabled={dictAction !== null || anyDictBusy}
-                      onClick={() => void handleDictDownload('all')}
+                      disabled={dictAction !== null || anyDictBusy || builtinDictPacks.length === 0}
+                      onClick={() => void handleDictInstall({ all: true })}
                     >
-                      {dictAction === 'all' ? '安装中...' : '+ 安装全部词典'}
+                      {dictAction === 'all' ? '安装中...' : '+ 一键安装全部官方包'}
                     </Button>
                   ) : (
                     <Button
                       size="sm"
                       variant="outline"
                       disabled={dictAction !== null || anyDictBusy}
-                      onClick={() => void handleDictDownload('all')}
+                      onClick={() => void handleDictInstall({ all: true })}
                     >
-                      {dictAction === 'all' ? '更新中...' : '↻ 更新全部'}
+                      {dictAction === 'all' ? '更新中...' : '↻ 更新全部官方包'}
                     </Button>
                   )}
                   <Button
                     size="sm"
                     variant="outline"
-                    disabled={dictRefreshing}
-                    onClick={() => void handleDictRefresh()}
+                    disabled={dictRefreshing || dictAction !== null}
+                    onClick={() => void handleDictRefreshCatalog()}
                   >
-                    {dictRefreshing ? '刷新中...' : '↻ 刷新状态'}
+                    {dictRefreshing ? '刷新中...' : '↻ 刷新目录'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={dictAction !== null}
+                    onClick={() => void handleDictScanImports()}
+                  >
+                    {dictAction === 'scan-imports' ? '扫描中...' : '扫描导入目录'}
+                  </Button>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={dictAction !== null}
+                    onClick={() => {
+                      setDictImportErr('');
+                      setDictImportOpen(true);
+                    }}
+                  >
+                    + 导入本地词典
                   </Button>
                 </div>
               </div>
-              <div className="flex flex-col bg-[var(--surface-2)] border border-[var(--border)]">
-                {DICT_ROWS.map((row, index) => {
-                  const pack = dicts?.[row.lang];
-                  const badge = formatDictBadge(pack);
-                  const packBusy = pack?.state === 'downloading' || pack?.state === 'building';
-                  const packQueued = Boolean(pack?.stage?.includes('排队'));
-                  const installed = Boolean(pack?.installed || pack?.state === 'ready');
-                  const pctText = Math.round(Number(pack?.progress_pct) || 0);
-                  const dlBytes = Number(pack?.downloaded_bytes) || 0;
-                  const totBytes = Number(pack?.total_bytes) || 0;
-                  const progressPct = packQueued
-                    ? 0
-                    : Math.max(4, Math.min(100, Number(pack?.progress_pct) || 0));
+
+              {(() => {
+                const grouped = new Map<string, { meta: DictLanguageMeta; items: DictPackRecord[] }>();
+                for (const langMeta of dictLanguages) {
+                  grouped.set(langMeta.code, { meta: langMeta, items: [] });
+                }
+                for (const pack of dictPacks) {
+                  const code = pack.source_lang || 'und';
+                  if (!grouped.has(code)) {
+                    grouped.set(code, {
+                      meta: {
+                        code,
+                        label: pack.source_lang_label || code.toUpperCase(),
+                        short_label: code.toUpperCase(),
+                      },
+                      items: [],
+                    });
+                  }
+                  grouped.get(code)!.items.push(pack);
+                }
+                const groups = Array.from(grouped.values())
+                  .map(g => ({
+                    meta: g.meta,
+                    items: [...g.items].sort(
+                      (a, b) => a.priority - b.priority || a.name.localeCompare(b.name),
+                    ),
+                  }))
+                  .filter(g => g.items.length > 0);
+
+                if (groups.length === 0) {
                   return (
-                    <div
-                      key={row.lang}
-                      className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 min-w-0 ${
-                        index > 0 ? 'border-t border-[var(--border)]' : ''
-                      }`}
-                    >
-                      <div className="flex items-start gap-2.5 min-w-0 flex-1 basis-[240px]">
-                        <span className="ef-mono text-[10.5px] font-bold px-1.5 py-0.5 bg-[var(--surface-3)] border border-[var(--border-strong)] text-[var(--text-2)] shrink-0">
-                          {row.code}
-                        </span>
-                        <div className="flex flex-col gap-1 min-w-0 flex-1">
-                          <div className="flex items-center gap-2 flex-wrap">
-                            <span className="text-[12.5px] font-bold text-[var(--text)]">{row.label}</span>
-                            <span className={`ef-tag ${badge.tone}`}>{badge.text}</span>
-                          </div>
-                          <span className="text-[11px] text-[var(--text-2)] break-words">{row.coverage}</span>
-                          {packBusy && pack && (
-                            <div className="flex flex-col gap-1 w-full max-w-[360px] pt-0.5">
-                              <div className="flex items-center justify-between gap-2 ef-mono text-[10.5px] font-bold text-[var(--text-2)]">
-                                <span className="break-words">
-                                  {pack.stage || (pack.state === 'building' ? '构建中' : '下载中')}
-                                </span>
-                                <span className="tabular-nums shrink-0">
-                                  {packQueued
-                                    ? '排队中'
-                                    : pack.state === 'downloading' && totBytes > 0
-                                      ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} / ${formatSuwayomiMb(totBytes)} MB`
-                                      : pack.state === 'downloading' && dlBytes > 0
-                                        ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} MB`
-                                        : `${pctText}%`}
-                                </span>
-                              </div>
-                              <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">
-                                <div
-                                  className="h-full bg-[var(--accent-ui)] transition-all"
-                                  style={{ width: `${progressPct}%` }}
-                                />
-                              </div>
-                            </div>
-                          )}
-                          {badge.text === 'READY' && pack && (
-                            <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
-                              {(Number(pack.entry_count) || 0).toLocaleString('zh-CN')} 条 ·{' '}
-                              {formatBytes(Number(pack.size_bytes) || 0)}
-                            </span>
-                          )}
-                          {badge.text === 'READY' &&
-                            pack &&
-                            Array.isArray(pack.warnings) &&
-                            pack.warnings.length > 0 && (
-                              <span className="text-[11px] font-semibold text-[var(--warn)] break-words">
-                                {pack.warnings.join('；')}（可稍后点击「↻ 更新」补齐）
-                              </span>
-                            )}
-                          {pack?.state === 'error' && pack.error && (
-                            <span className="text-[11px] font-bold text-[var(--danger)] break-words">
-                              {pack.error}
-                            </span>
-                          )}
-                        </div>
-                      </div>
-                      <div className="flex items-center gap-1.5 shrink-0 ml-auto">
-                        {packBusy ? (
-                          <Button size="sm" variant="outline" disabled>
-                            {packQueued
-                              ? '排队中...'
-                              : pack?.state === 'building'
-                                ? '构建中...'
-                                : `下载中 ${pctText}%`}
-                          </Button>
-                        ) : pack?.state === 'error' ? (
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={dictAction !== null}
-                              onClick={() => void handleDictDownload(row.lang)}
-                            >
-                              ↻ 重试
-                            </Button>
-                            {installed && (
-                              <Button
-                                size="sm"
-                                variant="danger"
-                                disabled={dictAction !== null}
-                                onClick={() => void handleDictDelete(row.lang)}
-                              >
-                                {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
-                              </Button>
-                            )}
-                          </>
-                        ) : installed ? (
-                          <>
-                            <Button
-                              size="sm"
-                              variant="outline"
-                              disabled={dictAction !== null}
-                              onClick={() => void handleDictDownload(row.lang)}
-                            >
-                              ↻ 更新
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="danger"
-                              disabled={dictAction !== null}
-                              onClick={() => void handleDictDelete(row.lang)}
-                            >
-                              {dictAction === `delete:${row.lang}` ? '卸载中...' : '卸载'}
-                            </Button>
-                          </>
-                        ) : (
-                          <Button
-                            size="sm"
-                            variant="outline"
-                            disabled={dictAction !== null}
-                            onClick={() => void handleDictDownload(row.lang)}
-                          >
-                            + 安装
-                          </Button>
-                        )}
-                      </div>
+                    <div className="p-3 bg-[var(--surface-2)] border border-[var(--border)] text-[12px] text-[var(--text-2)]">
+                      暂无词典目录数据，可点击「刷新目录」拉取官方开放词典或「导入本地词典」。
                     </div>
                   );
-                })}
-              </div>
+                }
+
+                return (
+                  <div className="flex flex-col gap-3">
+                    {groups.map(({ meta, items }) => (
+                      <div
+                        key={meta.code}
+                        className="flex flex-col bg-[var(--surface-2)] border border-[var(--border)]"
+                      >
+                        <div className="flex items-center justify-between gap-2 px-3 py-2 bg-[var(--surface-3)] border-b border-[var(--border)]">
+                          <div className="flex items-center gap-2 min-w-0">
+                            <span className="ef-mono text-[10.5px] font-bold px-1.5 py-0.5 bg-[var(--surface)] border border-[var(--border-strong)] text-[var(--text)]">
+                              {meta.short_label || meta.code.toUpperCase()}
+                            </span>
+                            <span className="text-[12.5px] font-extrabold text-[var(--text)] truncate">
+                              {meta.label || meta.code.toUpperCase()}
+                            </span>
+                          </div>
+                          <span className="ef-mono text-[10.5px] font-bold text-[var(--text-3)] shrink-0">
+                            {items.filter(i => i.installed || i.state === 'ready').length} / {items.length} READY
+                          </span>
+                        </div>
+
+                        {items.map((pack, idx) => {
+                          const badge = formatDictBadge(pack);
+                          const packBusy = pack.state === 'downloading' || pack.state === 'building';
+                          const packQueued = Boolean(pack.stage?.includes('排队'));
+                          const installed = Boolean(pack.installed || pack.state === 'ready');
+                          const pctText = Math.round(Number(pack.progress_pct) || 0);
+                          const dlBytes = Number(pack.downloaded_bytes) || 0;
+                          const totBytes = Number(pack.total_bytes) || 0;
+                          const progressPct = packQueued
+                            ? 0
+                            : Math.max(4, Math.min(100, Number(pack.progress_pct) || 0));
+                          const dirTargets =
+                            pack.target_langs && pack.target_langs.length > 0
+                              ? pack.target_langs.map(t => t.toUpperCase()).join(' / ')
+                              : pack.source_lang.toUpperCase();
+                          const directionLabel = `${pack.source_lang.toUpperCase()} → ${dirTargets}`;
+                          const isImported = pack.origin === 'imported';
+
+                          return (
+                            <div
+                              key={pack.id}
+                              className={`flex flex-wrap items-center justify-between gap-2.5 px-3 py-2.5 min-w-0 ${
+                                idx > 0 ? 'border-t border-[var(--border)]' : ''
+                              }`}
+                            >
+                              <div className="flex flex-col gap-1 min-w-0 flex-1 basis-[260px]">
+                                <div className="flex items-center gap-1.5 flex-wrap">
+                                  <span className="text-[12.5px] font-bold text-[var(--text)]">
+                                    {pack.name}
+                                  </span>
+                                  <span className={`ef-tag ${isImported ? 'accent' : ''}`}>
+                                    {isImported
+                                      ? `本地导入 · ${(pack.format || 'LOCAL').toUpperCase()}`
+                                      : '官方开放包'}
+                                  </span>
+                                  <span className="ef-tag">{directionLabel}</span>
+                                  <span className={`ef-tag ${badge.tone}`}>{badge.text}</span>
+                                </div>
+                                {(pack.coverage_desc || pack.sources) && (
+                                  <span className="text-[11px] text-[var(--text-2)] break-words">
+                                    {pack.coverage_desc || pack.sources}
+                                  </span>
+                                )}
+                                {packBusy && (
+                                  <div className="flex flex-col gap-1 w-full max-w-[360px] pt-0.5">
+                                    <div className="flex items-center justify-between gap-2 ef-mono text-[10.5px] font-bold text-[var(--text-2)]">
+                                      <span className="break-words">
+                                        {pack.stage || (pack.state === 'building' ? '构建中' : '下载中')}
+                                      </span>
+                                      <span className="tabular-nums shrink-0">
+                                        {packQueued
+                                          ? '排队中'
+                                          : pack.state === 'downloading' && totBytes > 0
+                                            ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} / ${formatSuwayomiMb(totBytes)} MB`
+                                            : pack.state === 'downloading' && dlBytes > 0
+                                              ? `${pctText}% · ${formatSuwayomiMb(dlBytes)} MB`
+                                              : `${pctText}%`}
+                                      </span>
+                                    </div>
+                                    <div className="h-1.5 bg-[var(--surface-3)] overflow-hidden">
+                                      <div
+                                        className="h-full bg-[var(--accent-ui)] transition-all"
+                                        style={{ width: `${progressPct}%` }}
+                                      />
+                                    </div>
+                                  </div>
+                                )}
+                                {(installed || badge.text === 'READY') && (
+                                  <span className="ef-mono text-[10.5px] text-[var(--text-3)]">
+                                    {(Number(pack.entry_count) || 0).toLocaleString('zh-CN')} 条 ·{' '}
+                                    {formatBytes(Number(pack.size_bytes) || 0)} · 优先级 #{idx + 1}
+                                  </span>
+                                )}
+                                {badge.text === 'READY' &&
+                                  Array.isArray(pack.warnings) &&
+                                  pack.warnings.length > 0 && (
+                                    <span className="text-[11px] font-semibold text-[var(--warn)] break-words">
+                                      {pack.warnings.join('；')}（可稍后点击「↻ 更新」补齐）
+                                    </span>
+                                  )}
+                                {pack.state === 'error' && pack.error && (
+                                  <span className="text-[11px] font-bold text-[var(--danger)] break-words">
+                                    {pack.error}
+                                  </span>
+                                )}
+                              </div>
+
+                              <div className="flex items-center gap-1.5 shrink-0 ml-auto flex-wrap">
+                                {installed && (
+                                  <Switch
+                                    checked={pack.enabled !== false}
+                                    disabled={dictAction !== null}
+                                    title={pack.enabled !== false ? '已启用查词' : '已停用查词'}
+                                    onCheckedChange={checked =>
+                                      void handleDictToggleEnabled(pack, checked)
+                                    }
+                                  />
+                                )}
+                                {items.length > 1 && (
+                                  <>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={dictAction !== null || idx === 0}
+                                      title="上移优先级"
+                                      onClick={() => void handleDictMovePriority(items, idx, -1)}
+                                    >
+                                      ↑
+                                    </Button>
+                                    <Button
+                                      size="sm"
+                                      variant="outline"
+                                      disabled={dictAction !== null || idx === items.length - 1}
+                                      title="下移优先级"
+                                      onClick={() => void handleDictMovePriority(items, idx, 1)}
+                                    >
+                                      ↓
+                                    </Button>
+                                  </>
+                                )}
+                                {packBusy ? (
+                                  <Button size="sm" variant="outline" disabled>
+                                    {packQueued
+                                      ? '排队中...'
+                                      : pack.state === 'building'
+                                        ? '构建中...'
+                                        : `下载中 ${pctText}%`}
+                                  </Button>
+                                ) : pack.state === 'error' ? (
+                                  <>
+                                    {!isImported && (
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={dictAction !== null}
+                                        onClick={() =>
+                                          void handleDictInstall({
+                                            dictId: pack.id,
+                                            label: pack.name,
+                                          })
+                                        }
+                                      >
+                                        ↻ 重试
+                                      </Button>
+                                    )}
+                                    {(installed || isImported) && (
+                                      <Button
+                                        size="sm"
+                                        variant="danger"
+                                        disabled={dictAction !== null}
+                                        onClick={() => void handleDictDelete(pack)}
+                                      >
+                                        {dictAction === `delete:${pack.id}`
+                                          ? '处理中...'
+                                          : isImported
+                                            ? '删除'
+                                            : '卸载'}
+                                      </Button>
+                                    )}
+                                  </>
+                                ) : installed ? (
+                                  <>
+                                    {!isImported && (
+                                      <Button
+                                        size="sm"
+                                        variant="outline"
+                                        disabled={dictAction !== null}
+                                        onClick={() =>
+                                          void handleDictInstall({
+                                            dictId: pack.id,
+                                            label: pack.name,
+                                          })
+                                        }
+                                      >
+                                        ↻ 更新
+                                      </Button>
+                                    )}
+                                    <Button
+                                      size="sm"
+                                      variant="danger"
+                                      disabled={dictAction !== null}
+                                      onClick={() => void handleDictDelete(pack)}
+                                    >
+                                      {dictAction === `delete:${pack.id}`
+                                        ? '处理中...'
+                                        : isImported
+                                          ? '删除'
+                                          : '卸载'}
+                                    </Button>
+                                  </>
+                                ) : (
+                                  <Button
+                                    size="sm"
+                                    variant="outline"
+                                    disabled={dictAction !== null}
+                                    onClick={() =>
+                                      void handleDictInstall({
+                                        dictId: pack.id,
+                                        label: pack.name,
+                                      })
+                                    }
+                                  >
+                                    + 安装
+                                  </Button>
+                                )}
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    ))}
+                  </div>
+                );
+              })()}
             </div>
           )}
         </Panel>
@@ -1783,22 +2084,28 @@ export function SettingsPage({
         </Panel>
         ) : null;
 
+        const activeNotifyChannel: 'ntfy' | 'email' =
+          form.notify_channel === 'email' ? 'email' : 'ntfy';
+
         const panelNtfy = isAdmin ? (
         <Panel
           idx="06"
-          title="NTFY // 通知推送设置"
-          tag={dirtyPanel.ntfy ? 'UNSAVED' : form.ntfy_enabled ? 'ENABLED' : 'OFF'}
+          title="NOTIFY // 通知推送设置"
+          tag={
+            dirtyPanel.ntfy
+              ? 'UNSAVED'
+              : form.ntfy_enabled
+                ? activeNotifyChannel === 'email'
+                  ? 'EMAIL'
+                  : 'NTFY'
+                : 'OFF'
+          }
           tagTone={dirtyPanel.ntfy ? 'warn' : form.ntfy_enabled ? 'ok' : ''}
           bodyClassName="p-4 flex flex-col gap-3.5"
         >
           <PrefRow
-            title="启用通知推送"
-            desc={
-              <>
-                <div>开启：触发云端追更等事件时自动向目标话题推送通知卡片。</div>
-                <div>关闭：停用推送服务，仅在界面记录状态。</div>
-              </>
-            }
+            title="启用通知"
+            desc="开启后在触发云端追更等事件时通过所选渠道推送通知。"
             control={
               <Switch
                 checked={Boolean(form.ntfy_enabled)}
@@ -1806,35 +2113,170 @@ export function SettingsPage({
               />
             }
           />
-          <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
-            <Field
-              label="内网直连地址"
-              value={form.ntfy_host || ''}
-              onChange={e => patchAdminField('ntfy', 'ntfy_host', e.target.value)}
-              hint="同网络环境下优先使用的推送服务地址。"
-            />
-            <Field
-              label="公网备用地址"
-              optional
-              value={form.ntfy_base || ''}
-              onChange={e => patchAdminField('ntfy', 'ntfy_base', e.target.value)}
-              hint="内网不可达时自动回退的外部推送地址。"
-            />
-            <Field
-              label="推送目标话题"
-              value={form.ntfy_topic || ''}
-              onChange={e => patchAdminField('ntfy', 'ntfy_topic', e.target.value)}
-              hint="不含空格的订阅主题名称。"
-            />
-            <Field
-              label="访问鉴权令牌"
-              optional
-              passwordToggle
-              value={form.ntfy_token || ''}
-              onChange={e => patchAdminField('ntfy', 'ntfy_token', e.target.value)}
-              hint="服务端启用访问控制时填写。"
-            />
-          </div>
+          <PrefRow
+            title="通知渠道"
+            desc="单选 NTFY 推送或邮件转发。"
+            control={
+              <OptionGroup<'ntfy' | 'email'>
+                value={activeNotifyChannel}
+                onChange={v => patchAdminField('ntfy', 'notify_channel', v)}
+                options={[
+                  { value: 'ntfy', label: 'NTFY 推送' },
+                  { value: 'email', label: '邮件转发' },
+                ]}
+              />
+            }
+          />
+
+          {activeNotifyChannel === 'ntfy' ? (
+            <div className="grid grid-cols-1 md:grid-cols-2 gap-3.5">
+              <Field
+                label="内网直连地址"
+                value={form.ntfy_host || ''}
+                onChange={e => patchAdminField('ntfy', 'ntfy_host', e.target.value)}
+                hint="同网络环境下优先使用的推送服务地址。"
+              />
+              <Field
+                label="公网备用地址"
+                optional
+                value={form.ntfy_base || ''}
+                onChange={e => patchAdminField('ntfy', 'ntfy_base', e.target.value)}
+                hint="内网不可达时自动回退的外部推送地址。"
+              />
+              <Field
+                label="推送目标话题"
+                value={form.ntfy_topic || ''}
+                onChange={e => patchAdminField('ntfy', 'ntfy_topic', e.target.value)}
+                hint="不含空格的订阅主题名称。"
+              />
+              <Field
+                label="访问鉴权令牌"
+                optional
+                passwordToggle
+                value={form.ntfy_token || ''}
+                onChange={e => patchAdminField('ntfy', 'ntfy_token', e.target.value)}
+                hint="服务端启用访问控制时填写。"
+              />
+            </div>
+          ) : (
+            <div className="flex flex-col gap-3">
+              {form.mail_relay_env_configured && (
+                <div className="flex items-center gap-2 flex-wrap">
+                  <span className="ef-tag ok">RELAY READY // 已接入内网邮件中继</span>
+                </div>
+              )}
+              <div
+                className={`grid grid-cols-1 ${
+                  form.mail_relay_env_configured ? '' : 'md:grid-cols-2'
+                } gap-3.5`}
+              >
+                <Field
+                  label="通知接收邮箱"
+                  type="email"
+                  required
+                  placeholder="reader@example.com"
+                  value={form.mail_to || ''}
+                  onChange={e => patchAdminField('ntfy', 'mail_to', e.target.value)}
+                  hint="接收追更与系统通知的目标邮箱地址。"
+                />
+                {!form.mail_relay_env_configured && (
+                  <Field
+                    label="中继 / SMTP 地址"
+                    placeholder="postfix-host:587"
+                    value={form.mail_relay_host || ''}
+                    onChange={e => patchAdminField('ntfy', 'mail_relay_host', e.target.value)}
+                    hint="填写内网邮件中继或外部 SMTP 服务器（host:port）。"
+                  />
+                )}
+              </div>
+
+              <div className="border border-[var(--border)] bg-[var(--surface-2)]">
+                <button
+                  type="button"
+                  onClick={() => setShowAdvancedSmtp(v => !v)}
+                  className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--surface-3)]"
+                >
+                  <span className="ef-mono text-[11px] font-bold text-[var(--text-2)]">
+                    ADVANCED // 高级 SMTP 选项
+                  </span>
+                  <span className="ef-mono text-[11px] text-[var(--text-3)]">
+                    {showAdvancedSmtp ? '▲ 收起' : '▼ 展开'}
+                  </span>
+                </button>
+                {showAdvancedSmtp && (
+                  <div className="p-3 border-t border-[var(--border)] flex flex-col gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      <Field
+                        label="中继 / SMTP 地址覆盖"
+                        optional
+                        placeholder="postfix-host:587"
+                        value={form.mail_relay_host || ''}
+                        onChange={e => patchAdminField('ntfy', 'mail_relay_host', e.target.value)}
+                        hint="留空时优先沿用环境变量配置的邮件中继。"
+                      />
+                      <Field
+                        label="自定义发件人"
+                        optional
+                        placeholder="noreply@example.com"
+                        value={form.mail_from || ''}
+                        onChange={e => patchAdminField('ntfy', 'mail_from', e.target.value)}
+                        hint={
+                          form.mail_from_env_configured
+                            ? '已配置默认发件人环境变量，留空沿用默认值。'
+                            : '发件人邮箱地址。'
+                        }
+                      />
+                    </div>
+
+                    <PrefRow
+                      title="传输加密"
+                      desc="内网 Postfix 中继通常无需加密，外网 SMTP 按服务商要求选择。"
+                      control={
+                        <OptionGroup<'none' | 'starttls' | 'ssl'>
+                          value={form.mail_security || 'none'}
+                          onChange={v => patchAdminField('ntfy', 'mail_security', v)}
+                          options={[
+                            { value: 'none', label: '无加密（内网中继）' },
+                            { value: 'starttls', label: 'STARTTLS' },
+                            { value: 'ssl', label: 'SSL/TLS' },
+                          ]}
+                        />
+                      }
+                    />
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                      <Field
+                        label="SMTP 账号"
+                        optional
+                        value={form.mail_username || ''}
+                        onChange={e => patchAdminField('ntfy', 'mail_username', e.target.value)}
+                      />
+                      <Field
+                        label="SMTP 密码"
+                        optional
+                        passwordToggle
+                        value={form.mail_password || ''}
+                        placeholder={
+                          form.mail_has_password ? '已保存密码，留空保持不变' : '无认证可留空'
+                        }
+                        onChange={e => patchAdminField('ntfy', 'mail_password', e.target.value)}
+                      />
+                      <Field
+                        label="邮件主题前缀"
+                        optional
+                        placeholder="[HUBCORE]"
+                        value={form.mail_subject_prefix || ''}
+                        onChange={e =>
+                          patchAdminField('ntfy', 'mail_subject_prefix', e.target.value)
+                        }
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          )}
+
           <div className="pt-3 border-t border-[var(--border)] flex items-center justify-between gap-2 flex-wrap">
             {dirtyPanel.ntfy ? (
               <span className="ef-mono text-[11px] font-bold text-[var(--warn)]">存在未保存修改</span>
@@ -1847,12 +2289,25 @@ export function SettingsPage({
                 onClick={async () => {
                   setNtfyTest({ kind: '', text: '正在发送测试通知...' });
                   try {
-                    const res = await api.testNtfy({
+                    const draft: Partial<AppSettings> = {
+                      ntfy_enabled: form.ntfy_enabled,
+                      notify_channel: activeNotifyChannel,
                       ntfy_host: form.ntfy_host,
                       ntfy_base: form.ntfy_base,
                       ntfy_topic: form.ntfy_topic,
                       ntfy_token: form.ntfy_token,
-                    });
+                      mail_to: form.mail_to,
+                      mail_relay_host: form.mail_relay_host,
+                      mail_from: form.mail_from,
+                      mail_security: form.mail_security || 'none',
+                      mail_username: form.mail_username,
+                      mail_password:
+                        !String(form.mail_password || '').trim() && form.mail_has_password
+                          ? '__KEEP__'
+                          : form.mail_password,
+                      mail_subject_prefix: form.mail_subject_prefix,
+                    };
+                    const res = await api.testNtfy(draft);
                     setNtfyTest({ kind: res.ok ? 'ok' : 'err', text: res.message || '推送成功' });
                   } catch (e) {
                     setNtfyTest({ kind: 'err', text: e instanceof Error ? e.message : String(e) });
@@ -1864,9 +2319,7 @@ export function SettingsPage({
               <Button
                 variant="accent"
                 disabled={savingPanel === 'ntfy' || !dirtyPanel.ntfy}
-                onClick={() =>
-                  void saveAdminPanel('ntfy', ['ntfy_enabled', 'ntfy_host', 'ntfy_base', 'ntfy_topic', 'ntfy_token'])
-                }
+                onClick={() => void saveAdminPanel('ntfy', ADMIN_PANEL_KEYS.ntfy)}
               >
                 {savingPanel === 'ntfy' ? '保存中...' : 'APPLY // 保存'}
               </Button>
@@ -2049,6 +2502,98 @@ export function SettingsPage({
           </div>
         );
       })()}
+
+      <Modal
+        open={dictImportOpen}
+        onClose={() => !dictImporting && setDictImportOpen(false)}
+        title="DICT // 导入本地权威词典"
+        size="sm"
+        dismissOnBackdrop={false}
+        footer={
+          <>
+            <Button
+              variant="outline"
+              disabled={dictImporting}
+              onClick={() => setDictImportOpen(false)}
+            >
+              取消
+            </Button>
+            <Button
+              variant="accent"
+              disabled={dictImporting || !dictImportFile}
+              type="submit"
+              form="rd-dict-import-form"
+            >
+              {dictImporting ? '导入中...' : 'IMPORT // 开始导入'}
+            </Button>
+          </>
+        }
+      >
+        <form
+          id="rd-dict-import-form"
+          onSubmit={handleDictImportSubmit}
+          className="flex flex-col gap-3"
+        >
+          <div className="p-2.5 bg-[var(--surface-2)] border border-[var(--border)] text-[11.5px] text-[var(--text-2)] leading-relaxed">
+            支持 <span className="font-bold text-[var(--text)]">MDX</span>（.mdx）、
+            <span className="font-bold text-[var(--text)]">StarDict</span>（.ifo / .zip / .tar.gz）、
+            <span className="font-bold text-[var(--text)]">Yomitan</span>（.zip）格式，合规兼容用户自备的《现代汉语词典》、大辞林、牛津等权威词库。
+          </div>
+
+          <div className="flex flex-col gap-1.5">
+            <label className="text-[12.5px] font-bold text-[var(--text)]">
+              选择词典文件 <span className="text-[var(--danger)]">*</span>
+            </label>
+            <input
+              type="file"
+              accept=".mdx,.zip,.tar.gz,.tgz,.ifo"
+              onChange={e => {
+                const file = e.target.files?.[0] || null;
+                setDictImportFile(file);
+                if (dictImportErr) setDictImportErr('');
+              }}
+              className="w-full text-[12px] text-[var(--text)] file:mr-3 file:py-1.5 file:px-3 file:border file:border-[var(--border-strong)] file:bg-[var(--surface-2)] file:text-[var(--text)] file:font-bold file:cursor-pointer"
+            />
+            {dictImportFile && (
+              <span className="ef-mono text-[11px] text-[var(--text-3)]">
+                {dictImportFile.name} · {formatBytes(dictImportFile.size)}
+              </span>
+            )}
+          </div>
+
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+            <Field
+              label="源语言代码"
+              optional
+              placeholder="zh / ja / en / ko / fr"
+              value={dictImportSourceLang}
+              onChange={e => setDictImportSourceLang(e.target.value)}
+              hint="支持任意 ISO 语种代码，留空由系统自动识别。"
+            />
+            <Field
+              label="目标语种"
+              optional
+              placeholder="zh,en"
+              value={dictImportTargetLangs}
+              onChange={e => setDictImportTargetLangs(e.target.value)}
+              hint="多个语种用英文逗号分隔，如 zh,en。"
+            />
+          </div>
+
+          <Field
+            label="自定义词典名称"
+            optional
+            placeholder="例如：现代汉语词典（第7版）"
+            value={dictImportName}
+            onChange={e => setDictImportName(e.target.value)}
+            hint="留空则使用词典元数据或文件名。"
+          />
+
+          {dictImportErr && (
+            <div className="text-[12px] font-bold text-[var(--danger)]">{dictImportErr}</div>
+          )}
+        </form>
+      </Modal>
 
       <Modal
         open={editTarget !== null}

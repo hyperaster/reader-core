@@ -29,11 +29,13 @@ mimetypes.add_type("text/css", ".css")
 
 _MAX_BODY_BYTES = 2 * 1024 * 1024
 _LARGE_BODY_BYTES = 52 * 1024 * 1024
+_DICT_IMPORT_BODY_BYTES = 512 * 1024 * 1024
 _LARGE_BODY_PATHS = {
     "/api/admin/suwayomi/extensions/upload",
-    "/cover",
-    "/api/auth/import",
 }
+_LARGE_BODY_PATTERNS = (
+    re.compile(r"/api/admin/books/\d+/cover"),
+)
 _GZIP_TYPES = {
     "application/json",
     "text/html",
@@ -133,7 +135,9 @@ class ReaderHubHandler(BaseHTTPRequestHandler):
 
     def _body_limit_for_path(self) -> int:
         path = urlparse(self.path).path
-        if path in _LARGE_BODY_PATHS:
+        if path == "/api/admin/dict/import":
+            return _DICT_IMPORT_BODY_BYTES
+        if path in _LARGE_BODY_PATHS or any(p.fullmatch(path) for p in _LARGE_BODY_PATTERNS):
             return _LARGE_BODY_BYTES
         return _MAX_BODY_BYTES
 

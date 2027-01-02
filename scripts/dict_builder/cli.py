@@ -1,4 +1,4 @@
-"""Build, verify, compress, and publish Schema v3 offline dictionaries."""
+"""Build, verify, compress, and publish Schema v4 offline dictionaries."""
 from __future__ import annotations
 
 import argparse
@@ -12,6 +12,8 @@ from pathlib import Path
 from typing import Any, Callable
 
 from scripts.dict_builder.common import (
+    DIRECTIONS_BY_LANG,
+    FEATURES_BY_LANG,
     LANGS,
     SCHEMA_VERSION,
     compress_and_hash_db,
@@ -38,7 +40,14 @@ DEFAULT_RELEASE_BASE = (
 )
 DEFAULT_RELEASE_TAG = "dicts-latest"
 PACK_REQUIRED_FIELDS = (
+    "id",
+    "name",
     "lang",
+    "source_lang",
+    "target_langs",
+    "directions",
+    "features",
+    "coverage_desc",
     "filename",
     "url",
     "sha256",
@@ -53,6 +62,17 @@ PACK_REQUIRED_FIELDS = (
     "warnings",
 )
 SHA256_RE = re.compile(r"^[0-9a-fA-F]{64}$")
+
+_PACK_DISPLAY_NAMES: dict[str, str] = {
+    "zh": "现代汉语多向词典（中中/中英/中日）",
+    "ja": "日语综合多向词典（日中/日日/日英）",
+    "en": "英语综合多向词典（英中/英英/英日）",
+}
+_PACK_COVERAGE_DESC: dict[str, str] = {
+    "zh": "涵盖现代汉语释义、成语、古义考据，以及中英/中日双向释义与双语例句",
+    "ja": "涵盖中日/日日/日英三向释义、完整多读音聚合、Kanjium 声调核与双语例句",
+    "en": "涵盖英中/英英/英日三向释义、英美双音标（UK/US IPA）、短语与双语例句",
+}
 
 _SOURCES_DESC_NAMES = {
     "zh": "ZH_SOURCES_DESC",
@@ -132,6 +152,35 @@ def _is_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool)
 
 
+def _default_pack_metadata(lang: str) -> dict[str, Any]:
+    directions = list(DIRECTIONS_BY_LANG.get(lang, ()))
+    target_langs = _unique_strings([
+        direction.split("-", 1)[1]
+        for direction in directions
+        if "-" in direction
+    ])
+    return {
+        "id": f"dict_{lang}",
+        "name": _PACK_DISPLAY_NAMES.get(lang, f"{lang.upper()} Dictionary"),
+        "source_lang": lang,
+        "target_langs": target_langs,
+        "directions": directions,
+        "features": list(FEATURES_BY_LANG.get(lang, ())),
+        "coverage_desc": _PACK_COVERAGE_DESC.get(lang, _sources_text(lang)),
+    }
+
+
+def _enrich_pack_metadata(raw: Mapping[str, Any]) -> dict[str, Any]:
+    pack = dict(raw)
+    lang = str(pack.get("lang") or "").strip()
+    if lang in LANGS:
+        defaults = _default_pack_metadata(lang)
+        for key, default_val in defaults.items():
+            if key not in pack or pack[key] in (None, "", []):
+                pack[key] = default_val
+    return pack
+
+
 def _validate_pack(
     raw: Any,
     *,
@@ -151,6 +200,27 @@ def _validate_pack(
         raise ValueError(
             f"{origin} declares lang={lang!r}, expected {expected_lang!r}"
         )
+    if not isinstance(raw.get("id"), str) or not str(raw.get("id")).strip():
+        raise ValueError(f"{origin} has invalid id={raw.get('id')!r}")
+    if not isinstance(raw.get("name"), str) or not str(raw.get("name")).strip():
+        raise ValueError(f"{origin} has invalid name={raw.get('name')!r}")
+    if raw.get("source_lang") != lang:
+        raise ValueError(
+            f"{origin} source_lang={raw.get('source_lang')!r}, expected {lang!r}"
+        )
+    for list_field in ("target_langs", "directions", "features"):
+        val = raw.get(list_field)
+        if (
+            not isinstance(val, list)
+            or not val
+            or not all(isinstance(item, str) and item.strip() for item in val)
+        ):
+            raise ValueError(
+                f"{origin} field {list_field} must be a non-empty list of strings"
+            )
+    coverage_desc = raw.get("coverage_desc")
+    if not isinstance(coverage_desc, str) or not coverage_desc.strip():
+        raise ValueError(f"{origin} coverage_desc must be a non-empty string")
 
     expected_filename = f"dict_{lang}.db.gz"
     filename = raw.get("filename")
@@ -217,8 +287,10 @@ def merge_manifest(
             for lang, pack in existing_packs.items():
                 if lang not in LANGS:
                     raise ValueError(f"existing manifest has unknown pack {lang!r}")
+                if not isinstance(pack, Mapping):
+                    raise ValueError(f"existing manifest pack {lang} must be a JSON object")
                 packs[str(lang)] = _validate_pack(
-                    pack,
+                    _enrich_pack_metadata(pack),
                     expected_lang=str(lang),
                     origin=f"existing manifest pack {lang}",
                 )
@@ -227,7 +299,12 @@ def merge_manifest(
         raise ValueError(f"pack directory does not exist: {pack_dir_path}")
     seen_langs: set[str] = set()
     for pack_file in sorted(pack_dir_path.glob("pack_*.json")):
-        pack = _validate_pack(_read_json(pack_file), origin=str(pack_file))
+        raw_pack = _read_json(pack_file)
+        if not isinstance(raw_pack, Mapping):
+            raise ValueError(f"{pack_file} must be a JSON object")
+        pack = _validate_pack(
+            _enrich_pack_metadata(raw_pack), origin=str(pack_file)
+        )
         lang = str(pack["lang"])
         if lang in seen_langs:
             raise ValueError(
@@ -403,6 +480,7 @@ def build_language(
             updated_at = int(time.time())
 
         pack = {
+            **_default_pack_metadata(lang),
             "lang": lang,
             "filename": gz_path.name,
             "url": f"{release_base.rstrip('/')}/{gz_path.name}",
@@ -638,7 +716,7 @@ def _cmd_merge_manifest(args: argparse.Namespace) -> int:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Build and publish Schema v3 offline dictionaries"
+        description="Build and publish Schema v4 offline dictionaries"
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 

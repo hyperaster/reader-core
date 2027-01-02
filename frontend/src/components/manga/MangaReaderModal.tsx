@@ -14,6 +14,12 @@ import {
   type TranscodeQuality,
 } from '../../api/client';
 import { useScrollLock } from '../../hooks/useScrollLock';
+import {
+  applyRubberBand,
+  startTouchInertia,
+  TouchVelocityTracker,
+  type InertiaHandle,
+} from '../../utils/touchInertia';
 import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
 
 type ScaleMode = 'fit_screen' | 'fit_width' | 'fit_height' | 'original';
@@ -313,9 +319,8 @@ export function MangaReaderModal({
   const [isSolidChapter, setIsSolidChapter] = useState(false);
   const [firstPageLoaded, setFirstPageLoaded] = useState(false);
 
-  // Page turn slide animation & mobile touch drag state
+  // Page turn slide animation
   const [turnAnim, setTurnAnim] = useState<'' | 'next' | 'prev'>('');
-  const [dragX, setDragX] = useState(0);
 
   // UI Chrome & Mutually Exclusive Drawers / Popover
   const [chromeVisible, setChromeVisible] = useState(true);
@@ -333,6 +338,7 @@ export function MangaReaderModal({
   const rootRef = useRef<HTMLDivElement>(null);
   const topBarRef = useRef<HTMLDivElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
+  const pageTrackRef = useRef<HTMLDivElement>(null);
   const progBarRef = useRef<HTMLDivElement>(null);
   const tocListRef = useRef<HTMLDivElement>(null);
   const currentChapterBtnRef = useRef<HTMLButtonElement>(null);
@@ -356,7 +362,14 @@ export function MangaReaderModal({
   activeCategoryRef.current = session && session.mode === 'image' ? resolveImageCategory(session) : null;
   const prefSaveTimerRef = useRef<number | null>(null);
   const pendingPrefSavesRef = useRef<ReaderCategoryPrefsMap>({});
-  const webtoonRafRef = useRef<number | null>(null);
+  const velocityTrackerRef = useRef<TouchVelocityTracker | null>(null);
+  if (velocityTrackerRef.current === null) {
+    velocityTrackerRef.current = new TouchVelocityTracker();
+  }
+  const inertiaHandleRef = useRef<InertiaHandle | null>(null);
+  const trackResetTimerRef = useRef<number | null>(null);
+  const pinchMoveCleanupRef = useRef<(() => void) | null>(null);
+  const panScrollRef = useRef({ left: 0, top: 0 });
   const lastTapRef = useRef<{ time: number; x: number; y: number } | null>(null);
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
@@ -427,7 +440,44 @@ export function MangaReaderModal({
     });
   }, []);
 
+  const cancelInertia = useCallback(() => {
+    inertiaHandleRef.current?.cancel();
+    inertiaHandleRef.current = null;
+  }, []);
+
+  const resetPageTrackImmediate = useCallback(() => {
+    if (trackResetTimerRef.current !== null) {
+      window.clearTimeout(trackResetTimerRef.current);
+      trackResetTimerRef.current = null;
+    }
+    const track = pageTrackRef.current;
+    if (track) {
+      track.style.transition = 'none';
+      track.style.transform = '';
+    }
+  }, []);
+
+  const snapBackPageTrack = useCallback(() => {
+    const track = pageTrackRef.current;
+    if (!track) return;
+    if (trackResetTimerRef.current !== null) {
+      window.clearTimeout(trackResetTimerRef.current);
+    }
+    track.style.transition = 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)';
+    track.style.transform = 'translate3d(0px, 0, 0)';
+    trackResetTimerRef.current = window.setTimeout(() => {
+      trackResetTimerRef.current = null;
+      const currentTrack = pageTrackRef.current;
+      if (currentTrack) {
+        currentTrack.style.transition = '';
+        currentTrack.style.transform = '';
+      }
+    }, 230);
+  }, []);
+
   const resetPerPageViewState = useCallback(() => {
+    cancelInertia();
+    resetPageTrackImmediate();
     zoomRef.current = 100;
     setZoom(100);
     setRotate(0);
@@ -436,7 +486,7 @@ export function MangaReaderModal({
       stageRef.current.scrollTop = 0;
       stageRef.current.scrollLeft = 0;
     }
-  }, []);
+  }, [cancelInertia, resetPageTrackImmediate]);
 
   const flushPendingCategoryPrefs = useCallback(() => {
     if (prefSaveTimerRef.current !== null) {
@@ -563,7 +613,8 @@ export function MangaReaderModal({
     setRotate(0);
     setFlipX(false);
     setBookmarkFilterQ('');
-    setDragX(0);
+    cancelInertia();
+    resetPageTrackImmediate();
     setTurnAnim('');
     setChromeVisible(true);
     setDrawerTab(null);
@@ -1353,6 +1404,8 @@ export function MangaReaderModal({
   const jumpToPage = useCallback(
     (targetIdx: number) => {
       const clamped = Math.max(0, Math.min(Math.max(0, pages.length - 1), targetIdx));
+      cancelInertia();
+      resetPageTrackImmediate();
       setTurnAnim('');
       updatePageIndex(clamped);
       if (isWebtoon) {
@@ -1363,7 +1416,7 @@ export function MangaReaderModal({
         resetPerPageViewState();
       }
     },
-    [pages.length, isWebtoon, updatePageIndex, resetPerPageViewState],
+    [pages.length, isWebtoon, updatePageIndex, resetPerPageViewState, cancelInertia, resetPageTrackImmediate],
   );
 
   // Clamp page index when spread wide-page detection changes partner layout / after load
@@ -1372,11 +1425,39 @@ export function MangaReaderModal({
     updatePageIndex(prev => (prev > pages.length - 1 ? pages.length - 1 : Math.max(0, prev)));
   }, [pages.length, updatePageIndex]);
 
-  // Mobile Touch Handlers: pinch zoom, double-tap, swipe paging with strict boundary clamps
+  const attachPinchTouchBlock = useCallback(() => {
+    const el = stageRef.current;
+    if (!el || pinchMoveCleanupRef.current) return;
+    const onPinchTouchMove = (ev: TouchEvent) => {
+      if (ev.touches.length >= 2 && ev.cancelable) {
+        ev.preventDefault();
+      }
+    };
+    const onPinchTouchEnd = (ev: TouchEvent) => {
+      if (ev.touches.length < 2) {
+        pinchMoveCleanupRef.current?.();
+      }
+    };
+    el.addEventListener('touchmove', onPinchTouchMove, { passive: false });
+    el.addEventListener('touchend', onPinchTouchEnd, { passive: true });
+    el.addEventListener('touchcancel', onPinchTouchEnd, { passive: true });
+    pinchMoveCleanupRef.current = () => {
+      el.removeEventListener('touchmove', onPinchTouchMove);
+      el.removeEventListener('touchend', onPinchTouchEnd);
+      el.removeEventListener('touchcancel', onPinchTouchEnd);
+      pinchMoveCleanupRef.current = null;
+    };
+  }, []);
+
+  // Mobile Touch Handlers: pinch zoom, double-tap, 60fps zoomed inertia, zero-rerender swipe paging
   const onTouchStart = (e: React.TouchEvent<HTMLDivElement>) => {
-    if (e.touches.length === 2) {
+    cancelInertia();
+    if (e.touches.length >= 2) {
+      if (zoomRef.current <= 100) {
+        attachPinchTouchBlock();
+      }
       touchRef.current.active = false;
-      setDragX(0);
+      snapBackPageTrack();
       const a = e.touches[0];
       const b = e.touches[1];
       const dist = Math.hypot(a.clientX - b.clientX, a.clientY - b.clientY);
@@ -1403,6 +1484,7 @@ export function MangaReaderModal({
         suppressNextClickRef.current = false;
       }, 320);
       lastTapRef.current = null;
+      resetPageTrackImmediate();
       setZoom(prev => (prev > 100 ? 100 : 180));
       return;
     }
@@ -1415,6 +1497,7 @@ export function MangaReaderModal({
     if (zoomRef.current > 100) {
       // Drag-to-pan in zoomed state; paging is disabled while zoomed
       const el = stageRef.current;
+      velocityTrackerRef.current?.reset(t.clientX, t.clientY);
       touchRef.current.active = true;
       touchRef.current.startX = t.clientX;
       touchRef.current.startY = t.clientY;
@@ -1424,6 +1507,7 @@ export function MangaReaderModal({
       touchRefExtraRef.current.lastX = t.clientX;
       touchRefExtraRef.current.lastY = t.clientY;
       if (el) {
+        panScrollRef.current = { left: el.scrollLeft, top: el.scrollTop };
         mousePanRef.current = {
           active: false,
           moved: false,
@@ -1439,6 +1523,13 @@ export function MangaReaderModal({
       touchRef.current.active = false;
       return;
     }
+    const el = stageRef.current;
+    if (el && el.scrollWidth > el.clientWidth + 2) {
+      touchRef.current.active = false;
+      return;
+    }
+    resetPageTrackImmediate();
+    velocityTrackerRef.current?.reset(t.clientX, t.clientY);
     touchRef.current = {
       active: true,
       startX: t.clientX,
@@ -1447,15 +1538,19 @@ export function MangaReaderModal({
       lockedAxis: '',
       moved: false,
     };
-    setDragX(0);
+    touchRefExtraRef.current.lastX = t.clientX;
+    touchRefExtraRef.current.lastY = t.clientY;
   };
 
   const onTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (e.touches.length === 2) {
       const pinch = touchRefExtraRef.current;
       if (!pinch.pinchActive) {
+        if (zoomRef.current <= 100) {
+          attachPinchTouchBlock();
+        }
         touchRef.current.active = false;
-        setDragX(0);
+        snapBackPageTrack();
         const a = e.touches[0];
         const b = e.touches[1];
         pinch.pinchActive = true;
@@ -1476,12 +1571,10 @@ export function MangaReaderModal({
         touchRefExtraRef.current.pinchActive = false;
       }
       touchRef.current.active = false;
-      setDragX(0);
       return;
     }
     if (!touchRef.current.active || e.touches.length !== 1) {
       touchRef.current.active = false;
-      setDragX(0);
       return;
     }
     const t = e.touches[0];
@@ -1492,19 +1585,23 @@ export function MangaReaderModal({
         const dy = t.clientY - touchRefExtraRef.current.lastY;
         touchRefExtraRef.current.lastX = t.clientX;
         touchRefExtraRef.current.lastY = t.clientY;
-        if (Math.hypot(dx, dy) > 1) {
+        velocityTrackerRef.current?.push(t.clientX, t.clientY);
+        if (Math.hypot(t.clientX - touchRef.current.startX, t.clientY - touchRef.current.startY) > 3) {
           touchRef.current.moved = true;
-          const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
-          const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
-          el.scrollLeft = Math.max(0, Math.min(maxLeft, el.scrollLeft - dx));
-          el.scrollTop = Math.max(0, Math.min(maxTop, el.scrollTop - dy));
-          if (touchRef.current.moved) {
-            suppressNextClickRef.current = true;
-          }
+          suppressNextClickRef.current = true;
         }
+        const maxLeft = Math.max(0, el.scrollWidth - el.clientWidth);
+        const maxTop = Math.max(0, el.scrollHeight - el.clientHeight);
+        panScrollRef.current.left = Math.max(0, Math.min(maxLeft, panScrollRef.current.left - dx));
+        panScrollRef.current.top = Math.max(0, Math.min(maxTop, panScrollRef.current.top - dy));
+        el.scrollLeft = panScrollRef.current.left;
+        el.scrollTop = panScrollRef.current.top;
       }
       return;
     }
+    velocityTrackerRef.current?.push(t.clientX, t.clientY);
+    touchRefExtraRef.current.lastX = t.clientX;
+    touchRefExtraRef.current.lastY = t.clientY;
     const dx = t.clientX - touchRef.current.startX;
     const dy = t.clientY - touchRef.current.startY;
     if (!touchRef.current.lockedAxis) {
@@ -1513,40 +1610,97 @@ export function MangaReaderModal({
     }
     if (touchRef.current.lockedAxis === 'x') {
       touchRef.current.moved = true;
-      setDragX(Math.max(-140, Math.min(140, dx * 0.65)));
+      const curPageIdx = pageIdxRef.current;
+      const curChapterIdx = chapterIdxRef.current;
+      const stepForwardSize = hasSpreadPartner(curPageIdx) ? 2 : 1;
+      const canGoForward = curPageIdx + stepForwardSize < pages.length || curChapterIdx + 1 < chapterCount;
+      const canGoBackward = curPageIdx > 0 || curChapterIdx > 0;
+      const canMoveInDir = dx < 0 ? (isRtl ? canGoBackward : canGoForward) : (isRtl ? canGoForward : canGoBackward);
+      const renderDx = canMoveInDir ? dx : applyRubberBand(dx, 160, 0.55);
+      const track = pageTrackRef.current;
+      if (track) {
+        track.style.transition = 'none';
+        track.style.transform = `translate3d(${renderDx}px, 0, 0)`;
+      }
     }
   };
 
-  const onTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
+  const finishTouch = (e: React.TouchEvent<HTMLDivElement>, cancelled: boolean) => {
     if (touchRefExtraRef.current.pinchActive) {
-      touchRefExtraRef.current.pinchActive = false;
+      if (e.touches.length < 2) {
+        touchRefExtraRef.current.pinchActive = false;
+      }
       touchRef.current.active = false;
-      setDragX(0);
       return;
     }
     if (!touchRef.current.active) return;
-    const { startX, startTime, lockedAxis, moved } = touchRef.current;
+    const { startX, lockedAxis, moved } = touchRef.current;
     touchRef.current.active = false;
-    setDragX(0);
     if (zoomRef.current > 100) {
       if (moved) {
         suppressNextClickRef.current = true;
         window.setTimeout(() => {
           suppressNextClickRef.current = false;
         }, 260);
+        if (!cancelled && stageRef.current && velocityTrackerRef.current) {
+          const { vx, vy } = velocityTrackerRef.current.getVelocity();
+          if (Math.hypot(vx, vy) > 0.04) {
+            const el = stageRef.current;
+            let accLeft = el.scrollLeft;
+            let accTop = el.scrollTop;
+            inertiaHandleRef.current = startTouchInertia({
+              vx: -vx,
+              vy: -vy,
+              onStep(dx, dy) {
+                const target = stageRef.current;
+                if (!target || zoomRef.current <= 100) return false;
+                const maxLeft = Math.max(0, target.scrollWidth - target.clientWidth);
+                const maxTop = Math.max(0, target.scrollHeight - target.clientHeight);
+                const nextLeft = Math.max(0, Math.min(maxLeft, accLeft + dx));
+                const nextTop = Math.max(0, Math.min(maxTop, accTop + dy));
+                const movedX = Math.abs(nextLeft - accLeft) > 0.001;
+                const movedY = Math.abs(nextTop - accTop) > 0.001;
+                accLeft = nextLeft;
+                accTop = nextTop;
+                target.scrollLeft = nextLeft;
+                target.scrollTop = nextTop;
+                return movedX || movedY;
+              },
+            });
+          }
+        }
       }
       return;
     }
-    if (lockedAxis !== 'x' || !moved) return;
-    const endX = e.changedTouches[0]?.clientX ?? startX;
+    if (lockedAxis !== 'x' || !moved) {
+      if (pageTrackRef.current?.style.transform) {
+        snapBackPageTrack();
+      }
+      return;
+    }
+    suppressNextClickRef.current = true;
+    window.setTimeout(() => {
+      suppressNextClickRef.current = false;
+    }, 280);
+    if (cancelled) {
+      snapBackPageTrack();
+      return;
+    }
+    const endX = e.changedTouches[0]?.clientX ?? touchRefExtraRef.current.lastX ?? startX;
     const dx = endX - startX;
-    const dt = Math.max(1, Date.now() - startTime);
-    const velocity = Math.abs(dx) / dt;
-    if (Math.abs(dx) > 46 || velocity > 0.35) {
-      suppressNextClickRef.current = true;
-      window.setTimeout(() => {
-        suppressNextClickRef.current = false;
-      }, 280);
+    const { vx } = velocityTrackerRef.current?.getVelocity() ?? { vx: 0 };
+    const curPageIdx = pageIdxRef.current;
+    const curChapterIdx = chapterIdxRef.current;
+    const stepForwardSize = hasSpreadPartner(curPageIdx) ? 2 : 1;
+    const canGoForward = curPageIdx + stepForwardSize < pages.length || curChapterIdx + 1 < chapterCount;
+    const canGoBackward = curPageIdx > 0 || curChapterIdx > 0;
+    const canMoveInDir = dx < 0 ? (isRtl ? canGoBackward : canGoForward) : (isRtl ? canGoForward : canGoBackward);
+    const sameDirFlick = Math.abs(vx) > 0.35 && Math.sign(vx) === Math.sign(dx) && Math.abs(dx) > 16;
+    const distanceThreshold = Math.min(96, Math.max(48, window.innerWidth * 0.18));
+    const draggedFarEnough =
+      Math.abs(dx) > distanceThreshold && (Math.abs(vx) < 0.2 || Math.sign(vx) === Math.sign(dx));
+    if (canMoveInDir && (sameDirFlick || draggedFarEnough)) {
+      resetPageTrackImmediate();
       if (dx < 0) {
         if (isRtl) stepBackward('next');
         else stepForward('next');
@@ -1554,26 +1708,46 @@ export function MangaReaderModal({
         if (isRtl) stepForward('prev');
         else stepBackward('prev');
       }
+    } else {
+      snapBackPageTrack();
     }
   };
 
-  const handleWebtoonScroll = () => {
-    if (!isWebtoon || !stageRef.current || pages.length === 0) return;
-    if (webtoonRafRef.current !== null) return;
-    webtoonRafRef.current = window.requestAnimationFrame(() => {
-      webtoonRafRef.current = null;
-      const el = stageRef.current;
-      if (!el) return;
-      const nodes = el.querySelectorAll<HTMLElement>('[data-page-idx]');
-      if (nodes.length === 0) return;
-      const stageRect = el.getBoundingClientRect();
-      const probeY = stageRect.top + Math.min(stageRect.height * 0.42, 360);
-      let bestIdx = 0;
+  const onTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => finishTouch(e, false);
+  const onTouchCancel = (e: React.TouchEvent<HTMLDivElement>) => finishTouch(e, true);
+
+  // Track primary webtoon page with IntersectionObserver + throttled rAF & binary-search fallback
+  useEffect(() => {
+    if (!active || !isWebtoon || loading || pages.length === 0) return;
+    const el = stageRef.current;
+    if (!el || typeof IntersectionObserver === 'undefined') return;
+    const nodes = Array.from(el.querySelectorAll<HTMLElement>('[data-page-idx]'));
+    if (nodes.length === 0) return;
+
+    const visibleEntries = new Map<number, IntersectionObserverEntry>();
+    let throttleRaf: number | null = null;
+    let settleTimer: number | null = null;
+
+    const pickPageFromVisible = () => {
+      if (el.scrollTop <= 4) {
+        if (pageIdxRef.current !== 0) updatePageIndex(0);
+        return true;
+      }
+      const maxScroll = Math.max(0, el.scrollHeight - el.clientHeight);
+      if (maxScroll > 8 && el.scrollTop >= maxScroll - 4) {
+        const lastIdx = pages.length - 1;
+        if (pageIdxRef.current !== lastIdx) updatePageIndex(lastIdx);
+        return true;
+      }
+      if (visibleEntries.size === 0) return false;
+      let bestIdx = -1;
       let bestDist = Number.POSITIVE_INFINITY;
-      nodes.forEach(node => {
-        const rect = node.getBoundingClientRect();
-        const idx = Number(node.dataset.pageIdx);
-        if (Number.isNaN(idx)) return;
+      visibleEntries.forEach((entry, idx) => {
+        const rootBounds = entry.rootBounds;
+        const rect = entry.boundingClientRect;
+        const rootTop = rootBounds ? rootBounds.top : 0;
+        const rootHeight = rootBounds ? rootBounds.height : el.clientHeight;
+        const probeY = rootTop + Math.min(rootHeight * 0.42, 360);
         if (probeY >= rect.top && probeY <= rect.bottom) {
           bestIdx = idx;
           bestDist = 0;
@@ -1585,10 +1759,95 @@ export function MangaReaderModal({
           bestIdx = idx;
         }
       });
+      if (bestIdx >= 0) {
+        const clamped = Math.min(pages.length - 1, Math.max(0, bestIdx));
+        if (clamped !== pageIdxRef.current) updatePageIndex(clamped);
+        return true;
+      }
+      return false;
+    };
+
+    const binarySearchFallback = () => {
+      const stageRect = el.getBoundingClientRect();
+      const probeY = stageRect.top + Math.min(stageRect.height * 0.42, 360);
+      let lo = 0;
+      let hi = nodes.length - 1;
+      let bestIdx = 0;
+      let bestDist = Number.POSITIVE_INFINITY;
+      while (lo <= hi) {
+        const mid = (lo + hi) >> 1;
+        const node = nodes[mid];
+        const rect = node.getBoundingClientRect();
+        const idx = Number(node.dataset.pageIdx);
+        if (!Number.isNaN(idx)) {
+          if (probeY >= rect.top && probeY <= rect.bottom) {
+            bestIdx = idx;
+            break;
+          }
+          const dist = Math.abs((rect.top + rect.bottom) / 2 - probeY);
+          if (dist < bestDist) {
+            bestDist = dist;
+            bestIdx = idx;
+          }
+        }
+        if (rect.bottom < probeY) {
+          lo = mid + 1;
+        } else if (rect.top > probeY) {
+          hi = mid - 1;
+        } else {
+          break;
+        }
+      }
       const clamped = Math.min(pages.length - 1, Math.max(0, bestIdx));
       if (clamped !== pageIdxRef.current) updatePageIndex(clamped);
-    });
-  };
+    };
+
+    const observer = new IntersectionObserver(
+      entries => {
+        for (const entry of entries) {
+          const idx = Number((entry.target as HTMLElement).dataset.pageIdx);
+          if (Number.isNaN(idx)) continue;
+          if (entry.isIntersecting) {
+            visibleEntries.set(idx, entry);
+          } else {
+            visibleEntries.delete(idx);
+          }
+        }
+        if (throttleRaf === null) {
+          throttleRaf = window.requestAnimationFrame(() => {
+            throttleRaf = null;
+            if (!pickPageFromVisible()) {
+              binarySearchFallback();
+            }
+          });
+        }
+      },
+      {
+        root: el,
+        threshold: [0, 0.15, 0.5, 0.85],
+      },
+    );
+
+    nodes.forEach(node => observer.observe(node));
+
+    const onScrollSettle = () => {
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+      settleTimer = window.setTimeout(() => {
+        settleTimer = null;
+        if (!pickPageFromVisible()) {
+          binarySearchFallback();
+        }
+      }, 120);
+    };
+    el.addEventListener('scroll', onScrollSettle, { passive: true });
+
+    return () => {
+      observer.disconnect();
+      el.removeEventListener('scroll', onScrollSettle);
+      if (throttleRaf !== null) window.cancelAnimationFrame(throttleRaf);
+      if (settleTimer !== null) window.clearTimeout(settleTimer);
+    };
+  }, [active, isWebtoon, loading, pages, updatePageIndex]);
 
   // Track whether the non-webtoon stage is actually pannable so grab cursors match real overflow
   useLayoutEffect(() => {
@@ -1614,19 +1873,77 @@ export function MangaReaderModal({
     };
   }, [active, isWebtoon, zoom, scaleMode, rotate, flipX, pageIdx, pages.length, widePages, loading]);
 
-  // Prevent native pinch/scroll gestures from fighting custom pinch zoom and zoomed drag-to-pan
+  const isZoomed = zoom > 100;
+
+  // Only attach non-passive touchmove while zoomed (>100%); unzoomed single-finger scroll stays 100% native
   useEffect(() => {
-    if (!active) return;
+    if (!active || !isZoomed) {
+      cancelInertia();
+      return;
+    }
+    pinchMoveCleanupRef.current?.();
     const el = stageRef.current;
     if (!el) return;
     const onNativeTouchMove = (e: TouchEvent) => {
-      if (e.touches.length === 2 || (zoomRef.current > 100 && e.touches.length === 1)) {
+      if ((e.touches.length >= 2 || e.touches.length === 1) && e.cancelable) {
         e.preventDefault();
       }
     };
     el.addEventListener('touchmove', onNativeTouchMove, { passive: false });
     return () => el.removeEventListener('touchmove', onNativeTouchMove);
+  }, [active, isZoomed, cancelInertia]);
+
+  // Android native reader bridge: keep-screen-on & volume-key paging
+  useEffect(() => {
+    if (!active) return;
+    type EfAndroidBridge = {
+      setKeepScreenOn?: (enabled: boolean) => void;
+      setVolumePageTurn?: (enabled: boolean) => void;
+    };
+    const getBridge = () =>
+      (window as unknown as { __EF_ANDROID_BRIDGE__?: EfAndroidBridge }).__EF_ANDROID_BRIDGE__;
+    const bridge = getBridge();
+    try {
+      bridge?.setKeepScreenOn?.(true);
+      bridge?.setVolumePageTurn?.(true);
+    } catch {}
+    return () => {
+      try {
+        const currentBridge = getBridge() ?? bridge;
+        currentBridge?.setKeepScreenOn?.(false);
+        currentBridge?.setVolumePageTurn?.(false);
+      } catch {}
+    };
   }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    const onVolumeKey = (e: Event) => {
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail !== 'down' && detail !== 'up') return;
+      if (isWebtoonRef.current) {
+        const el = stageRef.current;
+        if (!el) return;
+        const step = Math.max(120, Math.round(el.clientHeight * 0.85));
+        el.scrollBy({ top: detail === 'down' ? step : -step, behavior: 'smooth' });
+        return;
+      }
+      if (detail === 'down') {
+        stepForward();
+      } else {
+        stepBackward();
+      }
+    };
+    window.addEventListener('ef-volume-key', onVolumeKey);
+    return () => window.removeEventListener('ef-volume-key', onVolumeKey);
+  }, [active, stepForward, stepBackward]);
+
+  useEffect(() => {
+    if (active) return;
+    pinchMoveCleanupRef.current?.();
+    cancelInertia();
+    resetPageTrackImmediate();
+  }, [active, cancelInertia, resetPageTrackImmediate]);
 
   // Auto-center current chapter button in the TOC before paint when the drawer opens
   useLayoutEffect(() => {
@@ -1639,13 +1956,16 @@ export function MangaReaderModal({
 
   useEffect(() => {
     return () => {
-      if (webtoonRafRef.current !== null) {
-        window.cancelAnimationFrame(webtoonRafRef.current);
+      cancelInertia();
+      pinchMoveCleanupRef.current?.();
+      if (trackResetTimerRef.current !== null) {
+        window.clearTimeout(trackResetTimerRef.current);
+        trackResetTimerRef.current = null;
       }
       clearImagePool(preloadPoolRef.current);
       clearImagePool(nextChapterPreloadRef.current);
     };
-  }, []);
+  }, [cancelInertia]);
 
   if (!active || !session) return null;
 
@@ -1749,13 +2069,11 @@ export function MangaReaderModal({
   const rtlBar = isRtl && !isWebtoon;
 
   const pageAnimCls =
-    dragX !== 0
-      ? ''
-      : turnAnim === 'next'
-        ? 'mg-page-enter-next'
-        : turnAnim === 'prev'
-          ? 'mg-page-enter-prev'
-          : '';
+    turnAnim === 'next'
+      ? 'mg-page-enter-next'
+      : turnAnim === 'prev'
+        ? 'mg-page-enter-prev'
+        : '';
 
   const toolBtnCls = (activeBtn = false) =>
     `ef-pressable px-1.5 sm:px-2 py-1 ef-mono text-[11px] font-bold border whitespace-nowrap cursor-pointer ${
@@ -1854,7 +2172,6 @@ export function MangaReaderModal({
       {/* Main Viewport Stage (with mouse drag-to-pan when zoomed/overflowing #23) */}
       <div
         ref={stageRef}
-        onScroll={handleWebtoonScroll}
         onMouseDown={e => {
           if (e.button !== 0 || (e.target as HTMLElement).closest('button, a, input')) return;
           if (isWebtoon) return;
@@ -1878,16 +2195,15 @@ export function MangaReaderModal({
         onTouchStart={onTouchStart}
         onTouchMove={onTouchMove}
         onTouchEnd={onTouchEnd}
+        onTouchCancel={onTouchCancel}
         onClick={e => handleTapZone(e.clientX)}
-        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto ${!isWebtoon ? 'ef-hide-sb' : ''} ${
-          zoom > 100
-            ? 'touch-none'
-            : isWebtoon || scaleMode === 'fit_screen'
-              ? 'touch-pan-y'
-              : 'touch-auto'
-        } ${
-          mouseDragging ? 'cursor-grabbing' : stagePanAvailable && !isWebtoon ? 'cursor-grab' : ''
-        }`}
+        style={{
+          WebkitOverflowScrolling: 'touch',
+          touchAction: zoom > 100 ? 'none' : isWebtoon ? 'pan-y pinch-zoom' : 'pan-x pan-y pinch-zoom',
+        }}
+        className={`flex-1 w-full h-full overflow-y-auto overflow-x-auto overscroll-contain ${
+          !isWebtoon ? 'ef-hide-sb' : ''
+        } ${mouseDragging ? 'cursor-grabbing' : stagePanAvailable && !isWebtoon ? 'cursor-grab' : ''}`}
       >
         {loading ? (
           <div className="h-full grid place-items-center ef-mono text-[12px] opacity-70">
@@ -1955,11 +2271,8 @@ export function MangaReaderModal({
               </div>
             )}
             <div
+              ref={pageTrackRef}
               className={`m-auto flex items-center justify-center gap-1 ${isRtl ? 'flex-row-reverse' : 'flex-row'} ${pageAnimCls}`}
-              style={{
-                transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
-                transition: dragX !== 0 ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
-              }}
             >
               {pages[pageIdx] &&
                 (failedPages[pageIdx] === -1 ? (

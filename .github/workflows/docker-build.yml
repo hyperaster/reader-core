@@ -9,9 +9,9 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Optional release tag (e.g. v0.3.3)
+        description: Optional release tag (e.g. v0.3.4)
         required: false
-        default: v0.3.3
+        default: v0.3.4
 
 concurrency:
   group: reader-core-docker-build
@@ -130,7 +130,7 @@ jobs:
           # 2. Health & setup
           st, raw = req('GET', '/api/health')
           h = json.loads(raw)
-          assert st == 200 and h['ok'] is True and h['version'] == '0.3.3'
+          assert st == 200 and h['ok'] is True and h['version'] == '0.3.4'
           st, raw = req('GET', '/api/library/books')
           assert st == 401 and json.loads(raw)['setup_required'] is True
           st, raw = req('POST', '/api/auth/setup', {'username': 'admin', 'password': 'strongpassword123'})
@@ -201,6 +201,6 @@ jobs:
           push: true
           tags: |
             ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:latest
-            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.3.3' }}
+            ${{ secrets.DOCKERHUB_USERNAME }}/reader-core:${{ inputs.tag || 'v0.3.4' }}
           cache-from: type=gha
           cache-to: type=gha,mode=max

@@ -123,8 +123,8 @@ jobs:
         run: |
           if ! gh release view dicts-latest >/dev/null 2>&1; then
             gh release create dicts-latest \
-              --title "Offline Dictionaries (Schema v3)" \
-              --notes "Offline dictionary packs built with Schema v3."
+              --title "Offline Dictionaries (Schema v4)" \
+              --notes "Offline dictionary packs built with Schema v4 (multi-reading, 9-direction, UK/US dual IPA)."
           fi
           gh release upload dicts-latest dist/dict_*.db.gz dist/manifest.json --clobber
 
@@ -139,14 +139,13 @@ jobs:
               built_at, tz=dt.timezone.utc
           ).strftime("%Y-%m-%d %H:%M UTC")
           lines = [
-              "Offline dictionary packs built with Schema v3.",
+              "Offline dictionary packs built with Schema v4 (multi-reading, 9-direction, UK/US dual IPA).",
               "",
               f"Manifest updated: {built_text} (`{built_at}`)",
               "",
           ]
           packs = manifest.get("packs") or {}
-          for lang in ("zh", "ja", "en"):
-              pack = packs.get(lang)
+          for lang, pack in packs.items():
               if not pack:
                   continue
               gz_mib = float(pack.get("gz_size_bytes", 0)) / (1024 * 1024)
@@ -160,4 +159,4 @@ jobs:
           print("\n".join(lines))
           PY
 
-          gh release edit dicts-latest --notes-file release-notes.md
+          gh release edit dicts-latest --title "Offline Dictionaries (Schema v4)" --notes-file release-notes.md

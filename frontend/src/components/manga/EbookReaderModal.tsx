@@ -17,6 +17,7 @@ import {
   type DictLang,
   type RectBox,
 } from '../../utils/cjkSegmenter';
+import { applyRubberBand, TouchVelocityTracker } from '../../utils/touchInertia';
 import { Button, CloseRedButton, OptionGroup, SearchBar, Switch, useToast } from '../endfield';
 import { EbookDictPopover, type EbookDictSelection } from './EbookDictPopover';
 import { EbookImageLightbox, type EbookLightboxImage } from './EbookImageLightbox';
@@ -418,7 +419,21 @@ export function EbookReaderModal({
   const loadedChapterKeyRef = useRef('');
   const chapterKeyRef = useRef('');
   const lastAnchorRef = useRef<{ pidx: number; scrollPct: number }>({ pidx: -1, scrollPct: 0 });
-  const [dragX, setDragX] = useState(0);
+  const dragOffsetRef = useRef(0);
+  const touchVelocityTrackerRef = useRef<TouchVelocityTracker | null>(null);
+  if (!touchVelocityTrackerRef.current) {
+    touchVelocityTrackerRef.current = new TouchVelocityTracker({ windowMs: 100, staleMs: 80 });
+  }
+  const applyPageDragTransform = useCallback((offsetX: number, withTransition: boolean) => {
+    dragOffsetRef.current = offsetX;
+    const el = pageContentRef.current;
+    if (!el) return;
+    el.style.transition = withTransition
+      ? 'transform 220ms cubic-bezier(0.22, 1, 0.36, 1)'
+      : 'none';
+    el.style.transform =
+      withTransition || offsetX !== 0 ? `translate3d(${offsetX}px, 0, 0)` : '';
+  }, []);
 
   // PC text-selection guard (Decision 2A)
   const pointerDownRef = useRef({ active: false, x: 0, y: 0, hadSelection: false, pointerType: '' });
@@ -784,7 +799,7 @@ export function EbookReaderModal({
     setSearchedQ('');
     setSearchQ('');
     setBookmarkFilterQ('');
-    setDragX(0);
+    applyPageDragTransform(0, false);
     setScrubVal(null);
     setCurrentVisiblePidx(-1);
     setScrollPct(session.initialScrollPct || 0);
@@ -953,7 +968,7 @@ export function EbookReaderModal({
       setLoading(false);
       setSubPage(0);
       setSubTotalPages(1);
-      setDragX(0);
+      applyPageDragTransform(0, false);
       setCurrentVisiblePidx(-1);
       setScrollPct(0);
       return;
@@ -966,7 +981,7 @@ export function EbookReaderModal({
     setSubPage(0);
     setSubTotalPages(1);
     setScrollPct(0);
-    setDragX(0);
+    applyPageDragTransform(0, false);
     setCurrentVisiblePidx(-1);
     api
       .ebookChapter(session.bookId, chapterIdx, activeVolId || undefined, controller.signal)
@@ -1747,6 +1762,57 @@ export function EbookReaderModal({
     dismissDictLookup,
   ]);
 
+  // Android native reader bridge: keep-screen-on & volume-key paging
+  useEffect(() => {
+    if (!active) return;
+    type EfAndroidBridge = {
+      setKeepScreenOn?: (enabled: boolean) => void;
+      setVolumePageTurn?: (enabled: boolean) => void;
+    };
+    const getBridge = () =>
+      (window as unknown as { __EF_ANDROID_BRIDGE__?: EfAndroidBridge }).__EF_ANDROID_BRIDGE__;
+    const bridge = getBridge();
+    try {
+      bridge?.setKeepScreenOn?.(true);
+      bridge?.setVolumePageTurn?.(true);
+    } catch {}
+    return () => {
+      try {
+        const currentBridge = getBridge() ?? bridge;
+        currentBridge?.setKeepScreenOn?.(false);
+        currentBridge?.setVolumePageTurn?.(false);
+      } catch {}
+    };
+  }, [active]);
+
+  useEffect(() => {
+    if (!active) return;
+    const onVolumeKey = (e: Event) => {
+      if (lightboxState) return;
+      const detail = (e as CustomEvent<string>).detail;
+      if (detail !== 'down' && detail !== 'up') return;
+      if (viewMode === 'paginated' && !verticalMode) {
+        if (detail === 'down') {
+          goNext();
+        } else {
+          goPrev();
+        }
+        return;
+      }
+      const el = scrollerRef.current;
+      if (!el) return;
+      if (verticalMode) {
+        const step = Math.max(120, Math.round(el.clientWidth * 0.85));
+        el.scrollBy({ left: detail === 'down' ? -step : step, behavior: 'smooth' });
+      } else {
+        const step = Math.max(120, Math.round(el.clientHeight * 0.85));
+        el.scrollBy({ top: detail === 'down' ? step : -step, behavior: 'smooth' });
+      }
+    };
+    window.addEventListener('ef-volume-key', onVolumeKey);
+    return () => window.removeEventListener('ef-volume-key', onVolumeKey);
+  }, [active, lightboxState, viewMode, verticalMode, goNext, goPrev]);
+
   // Mouse wheel in paginated mode (Scheme 8A: adaptive mouse notch / trackpad accumulator)
   useEffect(() => {
     const el = paginatedStageRef.current;
@@ -2337,6 +2403,9 @@ export function EbookReaderModal({
       context: hit.context,
       phraseWindow: hit.windowText,
       phraseOffset: hit.windowOffset,
+      sentence: hit.sentence,
+      sentenceOffset: hit.sentenceOffset,
+      rubyReading: hit.rubyReading,
       canAdjustRange: false,
     });
     armSuppressNextClickDismiss();
@@ -2366,6 +2435,9 @@ export function EbookReaderModal({
       context: extracted.context,
       phraseWindow: extracted.windowText,
       phraseOffset: extracted.windowOffset,
+      sentence: extracted.sentence,
+      sentenceOffset: extracted.sentenceOffset,
+      rubyReading: extracted.rubyReading,
       canAdjustRange: false,
     });
     armSuppressNextClickDismiss();
@@ -2501,6 +2573,9 @@ export function EbookReaderModal({
             context: hit.context,
             phraseWindow: hit.windowText,
             phraseOffset: hit.windowOffset,
+            sentence: hit.sentence,
+            sentenceOffset: hit.sentenceOffset,
+            rubyReading: hit.rubyReading,
             canAdjustRange: touchLike,
           });
           return;
@@ -2548,12 +2623,14 @@ export function EbookReaderModal({
       axis: '',
       moved: false,
     };
-    setDragX(0);
+    touchVelocityTrackerRef.current?.reset(t.clientX, t.clientY);
+    applyPageDragTransform(0, false);
   };
 
   const onPaginatedTouchMove = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!touchRef.current.active || e.touches.length !== 1) return;
     const t = e.touches[0];
+    touchVelocityTrackerRef.current?.push(t.clientX, t.clientY);
     const dx = t.clientX - touchRef.current.startX;
     const dy = t.clientY - touchRef.current.startY;
     if (!touchRef.current.axis) {
@@ -2562,20 +2639,36 @@ export function EbookReaderModal({
     }
     if (touchRef.current.axis === 'x') {
       touchRef.current.moved = true;
-      setDragX(Math.max(-160, Math.min(160, dx * 0.72)));
+      const frameWidth = pageFrameRef.current?.clientWidth || window.innerWidth || 360;
+      const atStartEdge = dx > 0 && subPage <= 0;
+      const atEndEdge = dx < 0 && subPage >= subTotalPages - 1;
+      const visualDx =
+        atStartEdge || atEndEdge
+          ? applyRubberBand(dx, Math.min(180, frameWidth * 0.45))
+          : Math.max(-frameWidth, Math.min(frameWidth, dx));
+      applyPageDragTransform(visualDx, false);
     }
   };
 
   const onPaginatedTouchEnd = (e: React.TouchEvent<HTMLDivElement>) => {
     if (!touchRef.current.active) return;
-    const { startX, startTime, axis, moved } = touchRef.current;
+    const { startX, axis, moved } = touchRef.current;
     touchRef.current.active = false;
-    setDragX(0);
-    if (axis !== 'x' || !moved) return;
+    if (axis !== 'x' || !moved) {
+      applyPageDragTransform(0, false);
+      return;
+    }
     const endX = e.changedTouches[0]?.clientX ?? startX;
     const dx = endX - startX;
-    const dt = Math.max(1, Date.now() - startTime);
-    if (Math.abs(dx) > 44 || Math.abs(dx) / dt > 0.34) {
+    const { vx } = touchVelocityTrackerRef.current?.getVelocity() ?? { vx: 0 };
+    const frameWidth = pageFrameRef.current?.clientWidth || window.innerWidth || 360;
+    const distThreshold = Math.min(72, frameWidth * 0.18);
+    const velThreshold = 0.35;
+    const shouldTurn =
+      Math.abs(dx) > distThreshold ||
+      (Math.abs(vx) > velThreshold && Math.sign(vx) === Math.sign(dx) && Math.abs(dx) > 14);
+    applyPageDragTransform(0, true);
+    if (shouldTurn) {
       holdSuppressTap(280);
       if (isRtlLayout) {
         if (dx < 0) goPrev();
@@ -2631,6 +2724,9 @@ export function EbookReaderModal({
         context: hit.context,
         phraseWindow: hit.windowText,
         phraseOffset: hit.windowOffset,
+        sentence: hit.sentence,
+        sentenceOffset: hit.sentenceOffset,
+        rubyReading: hit.rubyReading,
         canAdjustRange: true,
       });
       longPressFiredRef.current = true;
@@ -2670,7 +2766,7 @@ export function EbookReaderModal({
     longPressFiredRef.current = false;
     cancelLongPress();
     touchRef.current.active = false;
-    setDragX(0);
+    applyPageDragTransform(0, true);
   };
 
   const handleStageContextMenu = (e: React.MouseEvent<HTMLDivElement>) => {
@@ -2703,6 +2799,9 @@ export function EbookReaderModal({
         context: adjusted.context,
         phraseWindow: adjusted.windowText,
         phraseOffset: adjusted.windowOffset,
+        sentence: adjusted.sentence,
+        sentenceOffset: adjusted.sentenceOffset,
+        rubyReading: adjusted.rubyReading,
         canAdjustRange: true,
       });
     },
@@ -2976,8 +3075,6 @@ export function EbookReaderModal({
                 fontFamily: FONT_META[fontFamily].family,
                 lineHeight,
                 textAlign: justify ? 'justify' : 'left',
-                transform: dragX !== 0 ? `translateX(${dragX}px)` : undefined,
-                transition: dragX !== 0 ? 'none' : 'transform 180ms cubic-bezier(0.22, 1, 0.36, 1)',
               }}
             >
               <div dangerouslySetInnerHTML={{ __html: htmlContent }} />
@@ -3006,7 +3103,7 @@ export function EbookReaderModal({
           onTouchEnd={handleStageTouchEnd}
           onTouchCancel={handleStageTouchCancel}
           onContextMenu={handleStageContextMenu}
-          className={`flex-1 w-full h-full min-h-0 ${
+          className={`flex-1 w-full h-full min-h-0 overscroll-contain ${
             verticalMode ? 'overflow-x-auto overflow-y-hidden ef-ebook-vertical' : 'overflow-y-auto overflow-x-hidden'
           }`}
           style={{
@@ -3014,6 +3111,7 @@ export function EbookReaderModal({
             paddingBottom: verticalMode ? `${bottomBarH + 12}px` : `${bottomBarH + 24}px`,
             paddingLeft: verticalMode ? '24px' : `${sidePadPx}px`,
             paddingRight: verticalMode ? '24px' : `${sidePadPx}px`,
+            WebkitOverflowScrolling: 'touch',
           }}
         >
           <div

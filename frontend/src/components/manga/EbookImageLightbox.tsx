@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { createPortal } from 'react-dom';
 import { CloseRedButton } from '../endfield';
+import { TouchVelocityTracker, startTouchInertia, type InertiaHandle } from '../../utils/touchInertia';
 
 export interface EbookLightboxImage {
   src: string;
@@ -147,6 +148,23 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
   const lastTouchZoomAtRef = useRef(0);
   const prevStartRef = useRef(startIdx);
   const prevLenRef = useRef(images.length);
+  const velocityTrackerRef = useRef<TouchVelocityTracker | null>(null);
+  if (!velocityTrackerRef.current) {
+    velocityTrackerRef.current = new TouchVelocityTracker();
+  }
+  const inertiaRef = useRef<InertiaHandle | null>(null);
+
+  const cancelInertia = useCallback(() => {
+    inertiaRef.current?.cancel();
+    inertiaRef.current = null;
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      inertiaRef.current?.cancel();
+      inertiaRef.current = null;
+    };
+  }, []);
 
   const panDragRef = useRef<PanDragState>({
     active: false,
@@ -206,6 +224,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
   }, []);
 
   const resetImageTransform = useCallback(() => {
+    cancelInertia();
     zoomRef.current = 100;
     rotateRef.current = 0;
     flipXRef.current = false;
@@ -282,6 +301,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
   }, []);
 
   const triggerSmartZoom = useCallback((clientX: number, clientY: number) => {
+    cancelInertia();
     const stage = stageRef.current;
     if (!stage) return;
     const curZoom = zoomRef.current;
@@ -516,6 +536,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
     const gesture = touchRef.current;
     gesture.startedOnImage = Boolean((e.target as Element | null)?.closest('img'));
     if (e.touches.length === 2) {
+      cancelInertia();
       const a = e.touches[0];
       const b = e.touches[1];
       gesture.mode = 'pinch';
@@ -533,7 +554,9 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
       return;
     }
     if (e.touches.length === 1) {
+      cancelInertia();
       const t = e.touches[0];
+      velocityTrackerRef.current?.reset(t.clientX, t.clientY);
       gesture.mode = 'pan';
       gesture.startX = t.clientX;
       gesture.startY = t.clientY;
@@ -579,6 +602,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
     }
     if (gesture.mode === 'pan' && e.touches.length === 1) {
       const t = e.touches[0];
+      velocityTrackerRef.current?.push(t.clientX, t.clientY);
       const dx = t.clientX - gesture.startX;
       const dy = t.clientY - gesture.startY;
       if (!gesture.moved && Math.hypot(dx, dy) > 5) {
@@ -602,6 +626,7 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
     if (e.touches.length > 0) {
       if (gesture.mode === 'pinch' && e.touches.length === 1) {
         const t = e.touches[0];
+        velocityTrackerRef.current?.reset(t.clientX, t.clientY);
         gesture.mode = 'pan';
         gesture.startX = t.clientX;
         gesture.startY = t.clientY;
@@ -632,6 +657,33 @@ export function EbookImageLightbox({ images, startIdx, onClose }: EbookImageLigh
     }
     if (wasMoved) {
       suppressClickUntilRef.current = Date.now() + 300;
+      const b = boundsRef.current;
+      if (b.maxX > 0.5 || b.maxY > 0.5) {
+        const { vx, vy } = velocityTrackerRef.current?.getVelocity() ?? { vx: 0, vy: 0 };
+        cancelInertia();
+        inertiaRef.current = startTouchInertia({
+          vx,
+          vy,
+          onStep: (dx, dy) => {
+            const curBounds = boundsRef.current;
+            const prev = panRef.current;
+            const next = clampPan(
+              { x: prev.x + dx, y: prev.y + dy },
+              curBounds.maxX,
+              curBounds.maxY,
+            );
+            if (next.x === prev.x && next.y === prev.y) {
+              return false;
+            }
+            panRef.current = next;
+            setPan(next);
+            return true;
+          },
+          onEnd: () => {
+            inertiaRef.current = null;
+          },
+        });
+      }
       return;
     }
     if (!changed) return;

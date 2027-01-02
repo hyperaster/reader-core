@@ -1,4 +1,5 @@
 import json
+import os
 import re
 import sqlite3
 import threading
@@ -30,6 +31,14 @@ DEFAULT_SETTINGS: dict[str, Any] = {
     "ntfy_base": "",
     "ntfy_topic": "",
     "ntfy_token": "",
+    "notify_channel": "ntfy",
+    "mail_to": "",
+    "mail_relay_host": "",
+    "mail_from": "",
+    "mail_security": "none",
+    "mail_username": "",
+    "mail_password": "",
+    "mail_subject_prefix": "[READER HUB]",
     "cloud_poll_hours": 4,
     "cloud_enabled": False,
     "suwayomi_auto_download": True,
@@ -225,6 +234,21 @@ def _sanitize_setting_value(key: str, value: Any) -> Any:
         return value if value in ("standard", "high", "lossless") else "standard"
     if key in ("cloud_enabled", "suwayomi_auto_download"):
         return bool(value)
+    if key == "notify_channel":
+        v = str(value or "").strip().lower()
+        return v if v in ("ntfy", "email") else "ntfy"
+    if key == "mail_security":
+        v = str(value or "").strip().lower()
+        return v if v in ("none", "starttls", "ssl") else "none"
+    if key in (
+        "mail_to",
+        "mail_relay_host",
+        "mail_from",
+        "mail_username",
+        "mail_password",
+        "mail_subject_prefix",
+    ):
+        return str(value).strip() if value is not None else ""
     if key in (
         "suwayomi_external_url",
         "suwayomi_github_mirror",
@@ -840,28 +864,6 @@ def init_db() -> None:
         _migrate_chapters_sort_v2(conn)
         _migrate_chapters_section_v1(conn)
 
-        # Migrate legacy ntfy_url -> ntfy_host if present and ntfy_host not set
-        legacy_ntfy = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_url'").fetchone()
-        if legacy_ntfy:
-            try:
-                val = json.loads(legacy_ntfy["value_json"])
-            except Exception:
-                val = ""
-            if isinstance(val, str) and val.strip():
-                existing_host = conn.execute("SELECT value_json FROM settings WHERE key = 'ntfy_host'").fetchone()
-                cur_h = ""
-                if existing_host:
-                    try:
-                        cur_h = str(json.loads(existing_host["value_json"]) or "").strip()
-                    except Exception:
-                        cur_h = ""
-                if not cur_h:
-                    conn.execute(
-                        "INSERT INTO settings (key, value_json) VALUES ('ntfy_host', ?) "
-                        "ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-                        (json.dumps(val.strip(), ensure_ascii=False),),
-                    )
-
         # Ensure default settings rows exist
         for k, v in DEFAULT_SETTINGS.items():
             conn.execute(
@@ -991,25 +993,26 @@ def set_meta(key: str, value: str) -> None:
         )
 
 
+def _attach_runtime_setting_flags(out: dict[str, Any]) -> dict[str, Any]:
+    out["mail_relay_env_configured"] = bool(os.environ.get("MAIL_RELAY_HOST", "").strip())
+    out["mail_from_env_configured"] = bool(os.environ.get("MAIL_FROM", "").strip())
+    out["mail_has_password"] = bool(out.get("mail_password"))
+    return out
+
+
 def _load_settings(conn: sqlite3.Connection) -> dict[str, Any]:
     out = dict(DEFAULT_SETTINGS)
     rows = conn.execute("SELECT key, value_json FROM settings").fetchall()
-    legacy_ntfy_url = ""
     for r in rows:
         try:
             val = json.loads(r["value_json"])
-            if r["key"] == "ntfy_url" and isinstance(val, str):
-                legacy_ntfy_url = val.strip()
-            elif r["key"] in out:
+            if r["key"] in out:
                 out[r["key"]] = val
         except Exception:
             pass
-    if not str(out.get("ntfy_host") or "").strip() and legacy_ntfy_url:
-        out["ntfy_host"] = legacy_ntfy_url
     for k in list(out.keys()):
-        if k in _INT_SETTING_SPECS or k in ("page_size", "browse_layout", "card_density", "transcode_quality"):
-            out[k] = _sanitize_setting_value(k, out.get(k))
-    return out
+        out[k] = _sanitize_setting_value(k, out.get(k))
+    return _attach_runtime_setting_flags(out)
 
 
 def load_legacy_reader_defaults(conn: sqlite3.Connection) -> dict[str, Any]:
@@ -1056,13 +1059,15 @@ def update_settings(patch: dict[str, Any]) -> dict[str, Any]:
         for k, v in patch.items():
             if k not in DEFAULT_SETTINGS:
                 continue
+            if k == "mail_password" and v in ("__KEEP__", "********"):
+                continue
             v = _sanitize_setting_value(k, v)
             cur[k] = v
             conn.execute(
                 "INSERT INTO settings (key, value_json) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
                 (k, json.dumps(v, ensure_ascii=False)),
             )
-    return cur
+    return _attach_runtime_setting_flags(cur)
 
 
 def ensure_default_shelf(user_id: int, scope: str = "local") -> int:

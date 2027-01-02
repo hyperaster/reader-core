@@ -264,7 +264,36 @@ export interface CloudDetailTarget {
   unreadCount?: number;
 }
 
-export type DictLang = 'zh' | 'en' | 'ja';
+export type DictLang = string;
+
+export interface DictLanguageMeta {
+  code: string;
+  label: string;
+  short_label: string;
+  dict_count?: number;
+  installed_count?: number;
+  enabled_count?: number;
+  target_langs?: string[];
+}
+
+export interface DictReadingItem {
+  reading: string;
+  kana?: string;
+  pitch?: string[];
+  common?: boolean;
+  freq_rank?: number;
+  tags?: string[];
+  senses_hint?: string[];
+}
+
+export interface DictContextReading {
+  reading: string;
+  source: 'ruby' | 'sudachi' | 'heuristic' | 'none' | string;
+  confidence: 'high' | 'medium' | 'low' | string;
+  matched_surface?: string;
+  pos?: string;
+  matched_in_candidates?: boolean;
+}
 
 export interface DictExampleItem {
   text: string;
@@ -275,35 +304,98 @@ export interface DictExampleItem {
 export interface DictSenseItem {
   gloss: string;
   domain?: string;
+  reading?: string;
   examples?: DictExampleItem[];
 }
 
 export interface DictEntrySection {
   label: string;
   pos?: string;
+  target_lang?: string;
   items: Array<string | DictSenseItem>;
 }
 
 export interface DictLookupEntry {
+  dict_id?: string;
+  dict_name?: string;
+  origin?: 'builtin' | 'imported';
+  source_lang?: string;
   headword: string;
   reading?: string;
+  readings?: DictReadingItem[];
   pitch?: string;
+  ipa_uk?: string;
+  ipa_us?: string;
+  ipa_same?: boolean;
+  ipa_generic?: string;
   pos?: string;
   source_name?: string;
   is_phrase?: boolean;
   sections: DictEntrySection[];
+  html_content?: string;
+  context_reading?: DictContextReading | null;
 }
 
 export interface DictLookupResponse {
   ok: boolean;
   query: string;
   lang: DictLang;
+  source_lang?: string;
+  target_langs?: string[];
   installed: boolean;
+  enabled_dict_count?: number;
   matched_word: string;
   matched_phrase?: string;
   lemma: string;
+  context_reading?: DictContextReading | null;
   entries: DictLookupEntry[];
   fallback_entries?: DictLookupEntry[];
+}
+
+export interface DictPackRecord {
+  id: string;
+  name: string;
+  source_lang: string;
+  source_lang_label: string;
+  target_langs: string[];
+  directions: string[];
+  origin: 'builtin' | 'imported';
+  format: string;
+  enabled: boolean;
+  priority: number;
+  installed: boolean;
+  state: 'idle' | 'uninstalled' | 'downloading' | 'building' | 'ready' | 'error';
+  progress_pct: number;
+  stage: string;
+  downloaded_bytes: number;
+  total_bytes: number;
+  error: string;
+  entry_count: number;
+  phrase_count: number;
+  size_bytes: number;
+  schema_version: string;
+  coverage_desc: string;
+  sources: string;
+  features: string[];
+  warnings: string[];
+  updated_at: number;
+  has_mdd?: boolean;
+  mdd_count?: number;
+}
+
+export interface DictRegistryResponse {
+  ok: boolean;
+  catalog_updated_at?: number;
+  languages: DictLanguageMeta[];
+  dicts: DictPackRecord[];
+}
+
+export interface DictCatalogResponse {
+  ok: boolean;
+  languages: DictLanguageMeta[];
+  target_languages: DictLanguageMeta[];
+  directions: string[];
+  dicts: DictPackRecord[];
 }
 
 export interface DictPackStatus {
@@ -315,7 +407,7 @@ export interface DictPackStatus {
   stage: string;
   downloaded_bytes?: number;
   total_bytes?: number;
-  schema_version?: number;
+  schema_version?: number | string;
   entry_count: number;
   size_bytes: number;
   updated_at: number;
@@ -477,6 +569,17 @@ export interface AppSettings {
   ntfy_base: string;
   ntfy_topic: string;
   ntfy_token: string;
+  notify_channel?: 'ntfy' | 'email';
+  mail_to?: string;
+  mail_relay_host?: string;
+  mail_from?: string;
+  mail_security?: 'none' | 'starttls' | 'ssl';
+  mail_username?: string;
+  mail_password?: string;
+  mail_subject_prefix?: string;
+  mail_relay_env_configured?: boolean;
+  mail_from_env_configured?: boolean;
+  mail_has_password?: boolean;
   cloud_poll_hours: number;
   cloud_enabled: boolean;
   suwayomi_auto_download: boolean;
@@ -528,7 +631,7 @@ export function setOnAuthRequired(cb: (() => void) | null) {
 
 async function req<T>(url: string, init?: RequestInit): Promise<T> {
   const headers: Record<string, string> = {};
-  if (init?.body !== undefined) {
+  if (init?.body !== undefined && !(init.body instanceof FormData)) {
     headers['Content-Type'] = 'application/json';
   }
   const resp = await fetch(url, {
@@ -591,6 +694,34 @@ function resolveShelvesArgs(
     signal = signalOrOpts.signal;
   }
   return { signal, query: scope ? `?scope=${encodeURIComponent(scope)}` : '' };
+}
+
+function toLegacyDictStatusMap(records: DictPackRecord[] = []): Record<string, DictPackStatus> {
+  const out: Record<string, DictPackStatus> = {};
+  for (const item of records) {
+    const key = item.source_lang;
+    if (!key) continue;
+    if (!out[key] || item.origin === 'builtin') {
+      out[key] = {
+        lang: key,
+        label: item.source_lang_label || item.name,
+        state: item.state === 'uninstalled' ? 'idle' : item.state,
+        installed: item.installed,
+        progress_pct: item.progress_pct,
+        stage: item.stage,
+        downloaded_bytes: item.downloaded_bytes,
+        total_bytes: item.total_bytes,
+        schema_version: item.schema_version,
+        entry_count: item.entry_count,
+        size_bytes: item.size_bytes,
+        updated_at: item.updated_at,
+        error: item.error,
+        sources: item.sources,
+        warnings: item.warnings,
+      };
+    }
+  }
+  return out;
 }
 
 export const api = {
@@ -694,6 +825,8 @@ export const api = {
     req<{ ok: boolean }>('/api/reader/progress', { method: 'POST', body: JSON.stringify(payload) }),
 
   // EPUB Offline Dictionary
+  getDictCatalog: (signal?: AbortSignal) =>
+    req<DictCatalogResponse>('/api/reader/dict/catalog', { signal }),
   lookupDict: (
     params: {
       word: string;
@@ -701,6 +834,10 @@ export const api = {
       candidates?: string[];
       phrase_window?: string;
       phrase_offset?: number;
+      sentence?: string;
+      sentenceOffset?: number;
+      ruby?: string;
+      targetLangs?: string[];
     },
     signal?: AbortSignal,
   ) => {
@@ -709,6 +846,14 @@ export const api = {
     if (params.candidates && params.candidates.length > 0) sp.set('candidates', params.candidates.join(','));
     if (params.phrase_window !== undefined) sp.set('phrase_window', params.phrase_window);
     if (params.phrase_offset !== undefined) sp.set('phrase_offset', String(params.phrase_offset));
+    if (params.sentence) sp.set('sentence', params.sentence);
+    if (params.sentenceOffset !== undefined && params.sentenceOffset >= 0) {
+      sp.set('sentence_offset', String(params.sentenceOffset));
+    }
+    if (params.ruby) sp.set('ruby', params.ruby);
+    if (params.targetLangs && params.targetLangs.length > 0) {
+      sp.set('target_langs', params.targetLangs.join(','));
+    }
     return req<DictLookupResponse>(`/api/reader/dict/lookup?${sp.toString()}`, { signal });
   },
 
@@ -955,18 +1100,62 @@ export const api = {
       { method: 'PUT', body: JSON.stringify({ position, change }) },
     ),
 
-  // EPUB Offline Dictionary Admin
-  adminDictStatus: (signal?: AbortSignal) =>
-    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/admin/dict/status', { signal }),
-  adminDictDownload: (lang: DictLang | 'all') =>
-    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>('/api/admin/dict/download', {
+  // EPUB Offline Dictionary Admin (Dynamic Registry + Legacy Compat Wrappers)
+  adminDictRegistry: (signal?: AbortSignal) =>
+    req<DictRegistryResponse>('/api/admin/dict/registry', { signal }),
+  adminDictRefreshCatalog: () =>
+    req<DictRegistryResponse>('/api/admin/dict/refresh-catalog', { method: 'POST', body: '{}' }),
+  adminDictInstall: (payload: { dict_id?: string; ids?: string[]; all?: boolean }) =>
+    req<DictRegistryResponse>('/api/admin/dict/install', {
       method: 'POST',
-      body: JSON.stringify({ lang }),
+      body: JSON.stringify(payload),
     }),
-  adminDictDelete: (lang: DictLang) =>
-    req<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }>(`/api/admin/dict/${lang}`, {
+  adminDictPatch: (
+    dictId: string,
+    patch: { enabled?: boolean; priority?: number; name?: string; source_lang?: string; target_langs?: string[] },
+  ) =>
+    req<DictRegistryResponse & { dict?: DictPackRecord | null }>(
+      `/api/admin/dict/${encodeURIComponent(dictId)}`,
+      { method: 'PATCH', body: JSON.stringify(patch) },
+    ),
+  adminDictDeleteById: (dictId: string) =>
+    req<DictRegistryResponse>(`/api/admin/dict/${encodeURIComponent(dictId)}`, {
       method: 'DELETE',
     }),
+  adminDictImport: (
+    file: File,
+    opts?: { source_lang?: string; target_langs?: string[]; custom_name?: string },
+  ) => {
+    const fd = new FormData();
+    fd.append('file', file, file.name);
+    if (opts?.source_lang) fd.append('source_lang', opts.source_lang);
+    if (opts?.target_langs && opts.target_langs.length > 0) {
+      fd.append('target_langs', opts.target_langs.join(','));
+    }
+    if (opts?.custom_name) fd.append('custom_name', opts.custom_name);
+    return req<DictRegistryResponse & { dict?: DictPackRecord }>('/api/admin/dict/import', {
+      method: 'POST',
+      body: fd,
+    });
+  },
+  adminDictScanImports: () =>
+    req<DictRegistryResponse & { imported?: DictPackRecord[]; skipped?: string[]; errors?: string[] }>(
+      '/api/admin/dict/scan-imports',
+      { method: 'POST', body: '{}' },
+    ),
+  adminDictStatus: async (signal?: AbortSignal): Promise<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }> => {
+    const res = await api.adminDictRegistry(signal);
+    return { ok: res.ok, dicts: toLegacyDictStatusMap(res.dicts) };
+  },
+  adminDictDownload: async (lang: DictLang | 'all'): Promise<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }> => {
+    const payload = lang === 'all' ? { all: true } : { dict_id: lang };
+    const res = await api.adminDictInstall(payload);
+    return { ok: res.ok, dicts: toLegacyDictStatusMap(res.dicts) };
+  },
+  adminDictDelete: async (lang: DictLang): Promise<{ ok: boolean; dicts: Record<DictLang, DictPackStatus> }> => {
+    const res = await api.adminDictDeleteById(lang);
+    return { ok: res.ok, dicts: toLegacyDictStatusMap(res.dicts) };
+  },
 
   // Downloads & Admin Tools
   bookDownloadUrl: (bookId: number, chapterId?: number): string =>
@@ -1002,8 +1191,8 @@ export const api = {
       '/api/admin/settings',
       { method: 'PUT', body: JSON.stringify(patch) },
     ),
-  testNtfy: (override: Partial<AppSettings>) =>
-    req<{ ok: boolean; message: string }>('/api/admin/ntfy/test', { method: 'POST', body: JSON.stringify(override) }),
+  testNtfy: (payload: Partial<AppSettings> = {}) =>
+    req<{ ok: boolean; message: string }>('/api/admin/ntfy/test', { method: 'POST', body: JSON.stringify(payload) }),
   clearCache: (thumbs = true, extracted = true) =>
     req<{ ok: boolean; thumbs_cleared: number; extracted_cleared: number; cache: Record<string, number> }>(
       '/api/admin/cache/clear',

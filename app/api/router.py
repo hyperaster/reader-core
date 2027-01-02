@@ -483,6 +483,7 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
         user_prefs = {}
     if is_admin:
         merged = dict(global_s)
+        merged.pop("ntfy_url", None)
     else:
         merged = {
             k: global_s.get(k)
@@ -524,6 +525,18 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
             merged[k] = user_prefs[k]
     merged["stream_mode"] = "NTFY" if global_s.get("ntfy_enabled") else "NONE"
     return merged
+
+
+def _mask_admin_settings(merged: dict[str, Any], source_s: dict[str, Any]) -> None:
+    merged["suwayomi_has_auth_pass"] = bool(source_s.get("suwayomi_auth_pass"))
+    merged["suwayomi_auth_pass"] = ""
+    merged["mail_has_password"] = bool(
+        source_s.get("mail_has_password", bool(source_s.get("mail_password")))
+    )
+    merged["mail_relay_env_configured"] = bool(source_s.get("mail_relay_env_configured"))
+    merged["mail_from_env_configured"] = bool(source_s.get("mail_from_env_configured"))
+    merged["mail_password"] = ""
+    merged.pop("ntfy_url", None)
 
 
 def _build_books_where(
@@ -1855,8 +1868,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
             merged = _merge_user_settings(s, user.get("prefs") or {}, is_admin)
             if not is_admin:
                 return json_resp({"ok": True, "settings": merged, "is_admin": False})
-            merged["suwayomi_has_auth_pass"] = bool(s.get("suwayomi_auth_pass"))
-            merged["suwayomi_auth_pass"] = ""
+            _mask_admin_settings(merged, s)
             return json_resp(
                 {
                     "ok": True,
@@ -1954,8 +1966,17 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "PUT" and path == "/api/admin/settings":
             data = _parse_json(body)
+            data.pop("ntfy_url", None)
             if data.get("suwayomi_auth_pass") == "__KEEP__":
                 data["suwayomi_auth_pass"] = str(db.get_settings().get("suwayomi_auth_pass") or "")
+            if data.get("mail_password") in ("__KEEP__", "********"):
+                data.pop("mail_password", None)
+            if "notify_channel" in data:
+                ch = str(data.get("notify_channel") or "").strip().lower()
+                data["notify_channel"] = ch if ch in ("ntfy", "email") else "ntfy"
+            if "mail_security" in data:
+                sec = str(data.get("mail_security") or "").strip().lower()
+                data["mail_security"] = sec if sec in ("none", "starttls", "ssl") else "none"
             if "proxy_url" in data and str(data["proxy_url"]).strip():
                 http_client.validate_proxy_url(str(data["proxy_url"]))
             if "page_size" in data:
@@ -2006,8 +2027,7 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                 except Exception:
                     pass
             merged = _merge_user_settings(updated, user.get("prefs") or {}, True)
-            merged["suwayomi_has_auth_pass"] = bool(updated.get("suwayomi_auth_pass"))
-            merged["suwayomi_auth_pass"] = ""
+            _mask_admin_settings(merged, updated)
             return json_resp(
                 {
                     "ok": True,
@@ -2018,7 +2038,22 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
 
         if method == "POST" and path == "/api/admin/ntfy/test":
             data = _parse_json(body)
-            ok, msg = notify.test_ntfy(data)
+            draft_keys = (
+                "notify_channel",
+                "ntfy_host",
+                "ntfy_base",
+                "ntfy_topic",
+                "ntfy_token",
+                "mail_to",
+                "mail_relay_host",
+                "mail_from",
+                "mail_security",
+                "mail_username",
+                "mail_password",
+                "mail_subject_prefix",
+            )
+            draft = {k: data[k] for k in draft_keys if k in data}
+            ok, msg = notify.test_ntfy(draft)
             return json_resp({"ok": ok, "message": msg}, status=200 if ok else 400)
 
         if method == "GET" and path == "/api/admin/cache":

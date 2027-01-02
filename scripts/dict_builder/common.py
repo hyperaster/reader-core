@@ -1,4 +1,4 @@
-"""Shared Schema v3 dictionary-builder utilities.
+"""Shared Schema v4 dictionary-builder utilities.
 
 This module intentionally depends only on the Python standard library so the
 CI dictionary builders can run without importing the application package.
@@ -26,6 +26,7 @@ from urllib import request as urlrequest
 __all__ = [
     "SCHEMA_VERSION", "UA", "LANGS", "MAX_EXAMPLES", "MAX_EXAMPLE_CHARS",
     "MAX_PHRASE_WORDS", "CANONICAL_POS", "SECTION_ORDER",
+    "DIRECTIONS_BY_LANG", "FEATURES_BY_LANG",
     "INSERT_ENTRY_SQL", "INSERT_PHRASE_SQL", "INSERT_FORM_SQL",
     "strip_trailing_punct", "normalize_key", "clean_text", "dedupe_strings",
     "normalize_pos", "parse_ecdict_pos", "extract_domain_tag",
@@ -33,13 +34,14 @@ __all__ = [
     "make_rich_section", "merge_senses_into_sections", "order_sections",
     "sections_json", "phrase_parts", "en_phrase_word_count", "open_build_db",
     "create_indexes", "finalize_db", "iter_json_array", "iter_kaikki_jsonl",
-    "kaikki_senses", "kaikki_ipa", "download_url",
+    "kaikki_senses", "kaikki_ipa", "normalize_ipa", "kaikki_ipa_pair",
+    "build_readings_json", "select_primary_reading", "download_url",
     "load_tatoeba_sentences", "load_tatoeba_bilingual",
     "compress_and_hash_db",
 ]
 
-SCHEMA_VERSION = "3"
-UA = "ReaderHub-DictBuilder/3.0"
+SCHEMA_VERSION = "4"
+UA = "ReaderHub-DictBuilder/4.0"
 LANGS = ("zh", "ja", "en")
 MAX_EXAMPLES = 3
 MAX_EXAMPLE_CHARS = 220
@@ -52,15 +54,28 @@ CANONICAL_POS: frozenset[str] = frozenset({
 })
 
 SECTION_ORDER: dict[str, tuple[str, ...]] = {
-    "zh": ("现代释义", "成语释义", "中文释义", "古义考据"),
+    "zh": ("现代释义", "成语释义", "中文释义", "古义考据", "中英释义", "中日释义"),
     "ja": ("中日释义", "日日释义", "日英释义"),
-    "en": ("英中释义", "英英释义"),
+    "en": ("英中释义", "英英释义", "英日释义"),
+}
+
+DIRECTIONS_BY_LANG: dict[str, tuple[str, ...]] = {
+    "zh": ("zh-zh", "zh-en", "zh-ja"),
+    "ja": ("ja-zh", "ja-ja", "ja-en"),
+    "en": ("en-zh", "en-en", "en-ja"),
+}
+
+FEATURES_BY_LANG: dict[str, tuple[str, ...]] = {
+    "zh": ("multi_direction", "pinyin", "idioms", "classical", "examples"),
+    "ja": ("multi_direction", "multi_reading", "pitch_accent", "examples"),
+    "en": ("multi_direction", "dual_ipa", "phrases", "examples"),
 }
 
 INSERT_ENTRY_SQL = (
     "INSERT INTO entries (headword, normalized, reading, pitch, pos, "
-    "source_name, sections_json, freq, is_phrase) "
-    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)"
+    "source_name, sections_json, freq, is_phrase, readings_json, "
+    "ipa_uk, ipa_us, ipa_same) "
+    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)"
 )
 INSERT_PHRASE_SQL = (
     "INSERT INTO phrases (phrase, normalized, first_token, word_count, "
@@ -81,7 +96,11 @@ CREATE TABLE entries (
   source_name TEXT DEFAULT '',
   sections_json TEXT NOT NULL,
   freq INTEGER DEFAULT 0,
-  is_phrase INTEGER DEFAULT 0
+  is_phrase INTEGER DEFAULT 0,
+  readings_json TEXT DEFAULT '[]',
+  ipa_uk TEXT DEFAULT '',
+  ipa_us TEXT DEFAULT '',
+  ipa_same INTEGER DEFAULT 0
 );
 CREATE TABLE forms (
   form TEXT NOT NULL,
@@ -550,6 +569,7 @@ def dedupe_senses(
         gloss, domain = _clean_gloss_and_domain(
             sense.get("gloss"), sense.get("domain") or ""
         )
+        reading = clean_text(sense.get("reading") or "")
         if not gloss or _BARE_NUMBER_GLOSS_RE.fullmatch(gloss):
             continue
         examples = clean_examples(sense.get("examples"), limit=limit)
@@ -558,6 +578,8 @@ def dedupe_senses(
             existing = merged[by_key[key]]
             if domain and not existing.get("domain"):
                 existing["domain"] = domain
+            if reading and not existing.get("reading"):
+                existing["reading"] = reading
             existing["examples"] = clean_examples(
                 [*existing.get("examples", []), *examples], limit=limit
             )
@@ -565,6 +587,8 @@ def dedupe_senses(
         item: dict[str, Any] = {"gloss": gloss}
         if domain:
             item["domain"] = domain
+        if reading:
+            item["reading"] = reading
         item["examples"] = examples
         if key:
             by_key[key] = len(merged)
@@ -579,7 +603,7 @@ def make_rich_section(
     *,
     headword: str = "",
 ) -> dict[str, Any] | None:
-    """Build a Schema v3 section from raw string or dict senses."""
+    """Build a Schema v4 section from raw string or dict senses."""
     merged = dedupe_senses(senses)
     if not merged:
         return None
@@ -631,6 +655,7 @@ def merge_senses_into_sections(
     for sense in clean_senses:
         gloss = clean_text(sense.get("gloss"))
         domain = clean_text(sense.get("domain"))
+        reading = clean_text(sense.get("reading"))
         examples = clean_examples(sense.get("examples"))
         if not gloss and not examples:
             continue
@@ -645,6 +670,9 @@ def merge_senses_into_sections(
             if domain and not match.get("domain"):
                 match["domain"] = domain
                 changed = True
+            if reading and not match.get("reading"):
+                match["reading"] = reading
+                changed = True
             if examples:
                 merged_examples = clean_examples(
                     [*(match.get("examples") or []), *examples]
@@ -657,6 +685,8 @@ def merge_senses_into_sections(
             item: dict[str, Any] = {"gloss": gloss}
             if domain:
                 item["domain"] = domain
+            if reading:
+                item["reading"] = reading
             item["examples"] = examples
             items.append(item)
             changed = True
@@ -721,7 +751,7 @@ def en_phrase_word_count(headword: str) -> int:
 
 
 def open_build_db(db_path: Path) -> sqlite3.Connection:
-    """Create a fresh Schema v3 SQLite build database with fast PRAGMAs."""
+    """Create a fresh Schema v4 SQLite build database with fast PRAGMAs."""
     path = Path(db_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     for candidate in (
@@ -754,11 +784,25 @@ def finalize_db(
     phrase_count: int = 0,
     example_entries: int = 0,
     warnings: list[str] | None = None,
+    *,
+    directions: Iterable[str] | None = None,
+    features: Iterable[str] | None = None,
 ) -> None:
     """Write metadata, add indexes, and vacuum a portable final database."""
     conn.commit()
     create_indexes(conn)
     conn.commit()
+    lang_key = str(lang or "").strip().lower()
+    dir_list = (
+        dedupe_strings(directions)
+        if directions is not None
+        else list(DIRECTIONS_BY_LANG.get(lang_key, ()))
+    )
+    feat_list = (
+        dedupe_strings(features)
+        if features is not None
+        else list(FEATURES_BY_LANG.get(lang_key, ()))
+    )
     meta = (
         ("schema_version", SCHEMA_VERSION),
         ("lang", str(lang or "")),
@@ -770,6 +814,14 @@ def finalize_db(
         (
             "warnings_json",
             json.dumps(list(warnings or []), ensure_ascii=False),
+        ),
+        (
+            "directions_json",
+            json.dumps(dir_list, ensure_ascii=False),
+        ),
+        (
+            "features_json",
+            json.dumps(feat_list, ensure_ascii=False),
         ),
     )
     conn.executemany(
@@ -879,6 +931,89 @@ def kaikki_senses(
     return dedupe_senses(out)
 
 
+_IPA_CHAR_REPLACEMENTS = str.maketrans({
+    "\u04d9": "ə",  # Cyrillic schwa ә -> Latin ə
+    "\u04d8": "ə",  # Cyrillic capital schwa Ә -> Latin ə
+    "\u0430": "a",  # Cyrillic а -> Latin a
+    "\u0435": "e",  # Cyrillic е -> Latin e
+    "\u043e": "o",  # Cyrillic о -> Latin o
+    "\u0456": "i",  # Cyrillic і -> Latin i
+})
+_IPA_STRIP_CHARS = frozenset({
+    "\u200b", "\u200c", "\u200d", "\u200e", "\u200f",
+    "\ufeff", "\u202a", "\u202b", "\u202c", "\u202d", "\u202e", "\u2060",
+})
+_UK_IPA_TAGS = frozenset({
+    "uk", "received-pronunciation", "rp", "british", "england",
+    "southern-british", "british-english", "uk-english",
+})
+_US_IPA_TAGS = frozenset({
+    "us", "general-american", "ga", "american", "north-america",
+    "american-english", "us-english",
+})
+_UNCOMMON_READING_TAGS = frozenset({
+    "archaic", "historical", "obsolete", "dated", "outdated", "rare",
+    "literary", "旧仮名", "古語", "古", "廃用",
+})
+
+
+def normalize_ipa(raw: str) -> str:
+    """Clean legacy IPA symbols, strip control chars, and wrap with ``/.../``."""
+    if raw is None:
+        return ""
+    text = clean_text(raw)
+    if not text:
+        return ""
+    text = "".join(
+        ch for ch in text
+        if ch not in _IPA_STRIP_CHARS and unicodedata.category(ch) != "Cc"
+    )
+    text = text.translate(_IPA_CHAR_REPLACEMENTS)
+    text = re.sub(r"(?<=[^\s/\[])[:]", "ː", text)
+    text = " ".join(text.split())
+    inner = text.strip("/[] \t")
+    if not inner:
+        return ""
+    return f"/{inner}/"
+
+
+def _normalize_ipa_tag(tag: Any) -> str:
+    return re.sub(r"[\s_]+", "-", clean_text(tag).casefold()).strip("-")
+
+
+def kaikki_ipa_pair(record: dict[str, Any]) -> tuple[str, str, str]:
+    """Split Kaikki ``sounds`` strictly by regional tag into ``(uk, us, generic)``."""
+    if not isinstance(record, dict):
+        return ("", "", "")
+    ipa_uk = ""
+    ipa_us = ""
+    untagged_generic = ""
+    fallback_generic = ""
+    for sound in _as_items(record.get("sounds")):
+        if not isinstance(sound, dict):
+            continue
+        ipa = normalize_ipa(sound.get("ipa") or "")
+        if not ipa or len(ipa) > 64:
+            continue
+        tag_set = {
+            normalized
+            for raw_tag in _as_items(sound.get("tags"))
+            if (normalized := _normalize_ipa_tag(raw_tag))
+        }
+        is_uk = bool(tag_set & _UK_IPA_TAGS)
+        is_us = bool(tag_set & _US_IPA_TAGS)
+        if is_uk and not ipa_uk:
+            ipa_uk = ipa
+        if is_us and not ipa_us:
+            ipa_us = ipa
+        if not is_uk and not is_us:
+            if not tag_set and not untagged_generic:
+                untagged_generic = ipa
+            elif not fallback_generic:
+                fallback_generic = ipa
+    return (ipa_uk, ipa_us, untagged_generic or fallback_generic)
+
+
 def kaikki_ipa(record: dict[str, Any]) -> str:
     """Return the first concise IPA pronunciation from a Kaikki record."""
     if not isinstance(record, dict):
@@ -890,6 +1025,136 @@ def kaikki_ipa(record: dict[str, Any]) -> str:
         if ipa and len(ipa) <= 64:
             return ipa
     return ""
+
+
+def _normalize_pitch_list(raw_pitch: Any) -> list[str]:
+    if raw_pitch is None:
+        return []
+    parts: list[str] = []
+    if isinstance(raw_pitch, str):
+        parts.extend(re.split(r"[/,、\s]+", raw_pitch))
+    else:
+        for item in _as_items(raw_pitch):
+            text = clean_text(item)
+            if text:
+                parts.extend(re.split(r"[/,、\s]+", text))
+    return dedupe_strings(parts)
+
+
+def _prefer_hiragana(current: str, candidate: str) -> str:
+    if not current:
+        return candidate
+    if not candidate:
+        return current
+    cur_has_kata = bool(re.search(r"[\u30a1-\u30f6]", current))
+    cand_has_kata = bool(re.search(r"[\u30a1-\u30f6]", candidate))
+    if cur_has_kata and not cand_has_kata:
+        return candidate
+    return current
+
+
+def _reading_sort_key(item: dict[str, Any], index: int) -> tuple[Any, ...]:
+    has_common_flag = 0 if item["common"] else 1
+    rank = int(item["freq_rank"])
+    rank_key = (0, rank) if rank > 0 else (1, 999999999)
+    tag_keys = {str(tag).strip().casefold() for tag in item["tags"]}
+    is_uncommon_tag = 1 if (tag_keys & _UNCOMMON_READING_TAGS) else 0
+    has_senses = 0 if item["senses_hint"] else 1
+    has_pitch = 0 if item["pitch"] else 1
+    reading = item["reading"]
+    is_katakana_only = (
+        1
+        if re.search(r"[\u30a1-\u30f6]", reading)
+        and not re.search(r"[\u3041-\u3096]", reading)
+        else 0
+    )
+    return (
+        has_common_flag,
+        rank_key,
+        is_uncommon_tag,
+        has_senses,
+        has_pitch,
+        is_katakana_only,
+        index,
+    )
+
+
+def _normalize_and_sort_readings(
+    readings: Iterable[dict[str, Any]],
+) -> list[dict[str, Any]]:
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in _as_items(readings):
+        if not isinstance(raw, dict):
+            continue
+        reading = clean_text(raw.get("reading") or raw.get("kana"))
+        kana = clean_text(raw.get("kana"))
+        if not reading and not kana:
+            continue
+        if not kana:
+            kana = normalize_key(reading, "ja")
+        if not reading:
+            reading = kana
+        key = (normalize_key(kana, "ja") or kana or reading).casefold()
+        if not key:
+            continue
+        pitch = _normalize_pitch_list(raw.get("pitch"))
+        tags = dedupe_strings(_as_items(raw.get("tags")))
+        senses_hint = dedupe_strings(_as_items(raw.get("senses_hint")))
+        common = bool(raw.get("common")) or any(
+            t.casefold() == "common" for t in tags
+        )
+        try:
+            freq_rank = max(0, int(raw.get("freq_rank") or 0))
+        except (TypeError, ValueError):
+            freq_rank = 0
+
+        existing = merged.get(key)
+        if existing is None:
+            merged[key] = {
+                "reading": reading,
+                "kana": kana,
+                "pitch": pitch,
+                "common": common,
+                "freq_rank": freq_rank,
+                "tags": tags,
+                "senses_hint": senses_hint,
+            }
+            order.append(key)
+        else:
+            existing["reading"] = _prefer_hiragana(existing["reading"], reading)
+            existing["pitch"] = dedupe_strings([*existing["pitch"], *pitch])
+            existing["common"] = existing["common"] or common
+            if freq_rank > 0:
+                existing["freq_rank"] = (
+                    freq_rank
+                    if existing["freq_rank"] <= 0
+                    else min(existing["freq_rank"], freq_rank)
+                )
+            existing["tags"] = dedupe_strings([*existing["tags"], *tags])
+            existing["senses_hint"] = dedupe_strings(
+                [*existing["senses_hint"], *senses_hint]
+            )
+
+    items = [merged[key] for key in order]
+    indexed = list(enumerate(items))
+    indexed.sort(key=lambda pair: _reading_sort_key(pair[1], pair[0]))
+    return [item for _, item in indexed]
+
+
+def select_primary_reading(readings: list[dict[str, Any]]) -> tuple[str, str]:
+    """Select ``(primary_reading, primary_pitch)`` by common > freq_rank > normal."""
+    sorted_items = _normalize_and_sort_readings(readings)
+    if not sorted_items:
+        return ("", "")
+    primary = sorted_items[0]
+    return (primary["reading"], "/".join(primary["pitch"]))
+
+
+def build_readings_json(readings: list[dict[str, Any]]) -> str:
+    """Serialize deduplicated, priority-ordered readings into compact JSON."""
+    sorted_items = _normalize_and_sort_readings(readings)
+    return json.dumps(sorted_items, ensure_ascii=False, separators=(",", ":"))
 
 
 class _PermanentDownloadError(RuntimeError):
