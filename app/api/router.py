@@ -523,7 +523,12 @@ def _merge_user_settings(global_s: dict[str, Any], user_prefs: dict[str, Any], i
             continue
         if k in user_prefs and user_prefs[k] is not None:
             merged[k] = user_prefs[k]
-    merged["stream_mode"] = "NTFY" if global_s.get("ntfy_enabled") else "NONE"
+    if is_admin:
+        merged["stream_mode"] = (
+            "EMAIL"
+            if str(global_s.get("notify_channel") or "ntfy").strip().lower() == "email"
+            else "NTFY"
+        ) if global_s.get("ntfy_enabled") else "NONE"
     return merged
 
 
@@ -802,7 +807,10 @@ def handle_api(method: str, raw_path: str, req_headers: dict[str, str], body: by
                     filtered["reader_category_prefs"],
                 )
             prefs = auth.update_user_prefs(uid, filtered)
-            merged = _merge_user_settings(db.get_settings(), prefs, is_admin)
+            s = db.get_settings()
+            merged = _merge_user_settings(s, prefs, is_admin)
+            if is_admin:
+                _mask_admin_settings(merged, s)
             return json_resp({"ok": True, "prefs": prefs, "settings": merged})
 
         # 3. Local Library Endpoints

@@ -106,20 +106,21 @@ export function AuthGate({ setupRequired, version, theme, onSuccess }: AuthGateP
 
         <form onSubmit={submit} className="p-5 flex flex-col gap-3.5">
           {hasServerBridge && (
-            <div className="pb-3.5 border-b border-[var(--border)] flex flex-col gap-2">
-              <div className="flex items-end gap-2">
+            <div className="pb-3.5 border-b border-[var(--border)] flex flex-col gap-1.5">
+              <label className="text-[12.5px] font-bold text-[var(--text)]">服务器地址</label>
+              <div className="flex items-center gap-2">
                 <div className="flex-1 min-w-0">
                   <Field
-                    label="SERVER URL // 服务器地址"
+                    aria-label="服务器地址"
                     value={serverUrl}
                     onChange={e => setServerUrl(e.target.value)}
-                    placeholder="https://reader.example.com"
                   />
                 </div>
                 <Button type="button" variant="outline" onClick={handleSwitchServer} className="shrink-0">
                   切换连接
                 </Button>
               </div>
+              <span className="text-[11.5px] text-[var(--text-3)]">填写自托管服务端完整访问地址。</span>
             </div>
           )}
           <div className="text-[12.5px] text-[var(--text-2)] leading-relaxed">

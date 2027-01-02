@@ -885,7 +885,11 @@ export function SettingsPage({
       <HeroBanner
         kicker="SECTOR 04 // SYSTEM CONTROL CENTER"
         title="SETTINGS // 系统设置"
-        desc="统一管理界面显示、阅读转码、网络代理、扫盘刮削、通知推送与账号权限。"
+        desc={
+          isAdmin
+            ? '统一管理界面显示、阅读转码、网络代理、扫盘刮削、通知推送与账号权限。'
+            : '管理个人界面显示、图像转码与阅读器偏好设置，配置跟随账号自动保存。'
+        }
       />
 
       {/* 4-Card KPI Strip */}
@@ -901,38 +905,68 @@ export function SettingsPage({
           tone={tcMode !== 'off' ? 'ok' : 'default'}
         />
         {isAdmin ? (
-          <KpiCard
-            label="PROXY // 网络代理"
-            value={form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
-            sub={form.proxy_enabled ? '出站刮削与云端源走代理' : '当前使用直连网络出口'}
-            tone={form.proxy_enabled ? 'ok' : 'default'}
-          />
+          <>
+            <KpiCard
+              label="PROXY // 网络代理"
+              value={form.proxy_enabled ? 'ENABLED' : 'DIRECT'}
+              sub={form.proxy_enabled ? '出站刮削与云端源走代理' : '当前使用直连网络出口'}
+              tone={form.proxy_enabled ? 'ok' : 'default'}
+            />
+            <KpiCard
+              label="ACCOUNTS // 账号权限"
+              value={users.length || 1}
+              sub="当前已注册账号总数"
+              tone="default"
+            />
+            <KpiCard
+              label="NOTIFY // 推送通知"
+              value={
+                (form.stream_mode && form.stream_mode !== 'NONE') || form.ntfy_enabled
+                  ? 'ENABLED'
+                  : 'OFF'
+              }
+              sub={
+                form.ntfy_enabled
+                  ? form.notify_channel === 'email'
+                    ? '邮件转发追更通知'
+                    : 'NTFY 追更推送'
+                  : '追更推送与邮件通知状态'
+              }
+              tone={
+                (form.stream_mode && form.stream_mode !== 'NONE') || form.ntfy_enabled
+                  ? 'ok'
+                  : 'default'
+              }
+            />
+          </>
         ) : (
-          <KpiCard
-            label="LAYOUT // 浏览布局"
-            value={form.browse_layout === 'waterfall' ? '瀑布流' : '分页模式'}
-            sub={`每页加载 ${Number(form.page_size) || 30} 部`}
-            tone="default"
-          />
+          <>
+            <KpiCard
+              label="LAYOUT // 浏览布局"
+              value={form.browse_layout === 'waterfall' ? '瀑布流' : '分页模式'}
+              sub={`每页加载 ${Number(form.page_size) || 30} 部`}
+              tone="default"
+            />
+            <KpiCard
+              label="DENSITY // 卡片密度"
+              value={
+                form.card_density === 'comfortable'
+                  ? '舒适'
+                  : form.card_density === 'compact'
+                    ? '紧凑'
+                    : '标准'
+              }
+              sub="当前列表封面尺寸预设"
+              tone="default"
+            />
+            <KpiCard
+              label="ACCOUNTS // 账号权限"
+              value="USER"
+              sub="个人偏好跟随账号保存"
+              tone="default"
+            />
+          </>
         )}
-        <KpiCard
-          label="ACCOUNTS // 账号权限"
-          value={isAdmin ? users.length || 1 : 'USER'}
-          sub={isAdmin ? '当前已注册账号总数' : '普通用户个人偏好独立隔离'}
-          tone="default"
-        />
-        <KpiCard
-          label="NOTIFY // 推送通知"
-          value={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ENABLED' : 'OFF'}
-          sub={
-            form.ntfy_enabled
-              ? form.notify_channel === 'email'
-                ? '邮件转发追更通知'
-                : 'NTFY 追更推送'
-              : '追更推送与邮件通知状态'
-          }
-          tone={form.stream_mode === 'NTFY' || form.ntfy_enabled ? 'ok' : 'default'}
-        />
       </div>
 
       {/* 01-07 Settings Panels: single sequential column on half-screen, balanced shortest-column 2-col on fullscreen */}
@@ -2104,7 +2138,7 @@ export function SettingsPage({
           bodyClassName="p-4 flex flex-col gap-3.5"
         >
           <PrefRow
-            title="启用通知"
+            title="启用通知推送"
             desc="开启后在触发云端追更等事件时通过所选渠道推送通知。"
             control={
               <Switch
@@ -2115,7 +2149,7 @@ export function SettingsPage({
           />
           <PrefRow
             title="通知渠道"
-            desc="单选 NTFY 推送或邮件转发。"
+            desc="单选使用 NTFY 推送或邮件转发通知。"
             control={
               <OptionGroup<'ntfy' | 'email'>
                 value={activeNotifyChannel}
@@ -2174,18 +2208,16 @@ export function SettingsPage({
                   label="通知接收邮箱"
                   type="email"
                   required
-                  placeholder="reader@example.com"
                   value={form.mail_to || ''}
                   onChange={e => patchAdminField('ntfy', 'mail_to', e.target.value)}
-                  hint="接收追更与系统通知的目标邮箱地址。"
+                  hint="接收通知的目标邮箱地址，多个地址用英文逗号分隔。"
                 />
                 {!form.mail_relay_env_configured && (
                   <Field
-                    label="中继 / SMTP 地址"
-                    placeholder="postfix-host:587"
+                    label="中继服务地址"
                     value={form.mail_relay_host || ''}
                     onChange={e => patchAdminField('ntfy', 'mail_relay_host', e.target.value)}
-                    hint="填写内网邮件中继或外部 SMTP 服务器（host:port）。"
+                    hint="填写内网邮件中继或外部 SMTP 服务器地址与端口。"
                   />
                 )}
               </div>
@@ -2196,8 +2228,8 @@ export function SettingsPage({
                   onClick={() => setShowAdvancedSmtp(v => !v)}
                   className="w-full px-3 py-2 flex items-center justify-between gap-2 text-left cursor-pointer hover:bg-[var(--surface-3)]"
                 >
-                  <span className="ef-mono text-[11px] font-bold text-[var(--text-2)]">
-                    ADVANCED // 高级 SMTP 选项
+                  <span className="text-[12px] font-bold text-[var(--text-2)]">
+                    高级 SMTP 选项
                   </span>
                   <span className="ef-mono text-[11px] text-[var(--text-3)]">
                     {showAdvancedSmtp ? '▲ 收起' : '▼ 展开'}
@@ -2205,32 +2237,9 @@ export function SettingsPage({
                 </button>
                 {showAdvancedSmtp && (
                   <div className="p-3 border-t border-[var(--border)] flex flex-col gap-3">
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                      <Field
-                        label="中继 / SMTP 地址覆盖"
-                        optional
-                        placeholder="postfix-host:587"
-                        value={form.mail_relay_host || ''}
-                        onChange={e => patchAdminField('ntfy', 'mail_relay_host', e.target.value)}
-                        hint="留空时优先沿用环境变量配置的邮件中继。"
-                      />
-                      <Field
-                        label="自定义发件人"
-                        optional
-                        placeholder="noreply@example.com"
-                        value={form.mail_from || ''}
-                        onChange={e => patchAdminField('ntfy', 'mail_from', e.target.value)}
-                        hint={
-                          form.mail_from_env_configured
-                            ? '已配置默认发件人环境变量，留空沿用默认值。'
-                            : '发件人邮箱地址。'
-                        }
-                      />
-                    </div>
-
                     <PrefRow
-                      title="传输加密"
-                      desc="内网 Postfix 中继通常无需加密，外网 SMTP 按服务商要求选择。"
+                      title="加密模式"
+                      desc="内网邮件中继通常选择无加密，外部 SMTP 按服务商要求选择。"
                       control={
                         <OptionGroup<'none' | 'starttls' | 'ssl'>
                           value={form.mail_security || 'none'}
@@ -2244,30 +2253,53 @@ export function SettingsPage({
                       }
                     />
 
-                    <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                    <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                      {form.mail_relay_env_configured && (
+                        <Field
+                          label="中继地址覆盖"
+                          optional
+                          value={form.mail_relay_host || ''}
+                          onChange={e => patchAdminField('ntfy', 'mail_relay_host', e.target.value)}
+                          hint="留空沿用环境变量配置的内网邮件中继。"
+                        />
+                      )}
+                      <Field
+                        label="自定义发件人"
+                        optional
+                        value={form.mail_from || ''}
+                        onChange={e => patchAdminField('ntfy', 'mail_from', e.target.value)}
+                        hint={
+                          form.mail_from_env_configured
+                            ? '已配置默认发件人环境变量，留空沿用默认值。'
+                            : '通知邮件显示的发件人邮箱地址。'
+                        }
+                      />
+                      <Field
+                        label="主题前缀"
+                        optional
+                        value={form.mail_subject_prefix || ''}
+                        onChange={e =>
+                          patchAdminField('ntfy', 'mail_subject_prefix', e.target.value)
+                        }
+                        hint="附加在通知邮件标题最前方的标识前缀。"
+                      />
                       <Field
                         label="SMTP 账号"
                         optional
                         value={form.mail_username || ''}
                         onChange={e => patchAdminField('ntfy', 'mail_username', e.target.value)}
+                        hint="仅外部 SMTP 服务器需要鉴权时填写。"
                       />
                       <Field
                         label="SMTP 密码"
                         optional
                         passwordToggle
                         value={form.mail_password || ''}
-                        placeholder={
-                          form.mail_has_password ? '已保存密码，留空保持不变' : '无认证可留空'
-                        }
                         onChange={e => patchAdminField('ntfy', 'mail_password', e.target.value)}
-                      />
-                      <Field
-                        label="邮件主题前缀"
-                        optional
-                        placeholder="[HUBCORE]"
-                        value={form.mail_subject_prefix || ''}
-                        onChange={e =>
-                          patchAdminField('ntfy', 'mail_subject_prefix', e.target.value)
+                        hint={
+                          form.mail_has_password
+                            ? '已保存密码，留空保持不变。'
+                            : '对应 SMTP 登录密码或授权码。'
                         }
                       />
                     </div>
@@ -2565,28 +2597,25 @@ export function SettingsPage({
             <Field
               label="源语言代码"
               optional
-              placeholder="zh / ja / en / ko / fr"
               value={dictImportSourceLang}
               onChange={e => setDictImportSourceLang(e.target.value)}
-              hint="支持任意 ISO 语种代码，留空由系统自动识别。"
+              hint="填写标准 ISO 语种代码，留空由系统自动识别。"
             />
             <Field
               label="目标语种"
               optional
-              placeholder="zh,en"
               value={dictImportTargetLangs}
               onChange={e => setDictImportTargetLangs(e.target.value)}
-              hint="多个语种用英文逗号分隔，如 zh,en。"
+              hint="多个目标语种代码请使用英文逗号分隔。"
             />
           </div>
 
           <Field
             label="自定义词典名称"
             optional
-            placeholder="例如：现代汉语词典（第7版）"
             value={dictImportName}
             onChange={e => setDictImportName(e.target.value)}
-            hint="留空则使用词典元数据或文件名。"
+            hint="留空则自动使用词典元数据或文件名。"
           />
 
           {dictImportErr && (

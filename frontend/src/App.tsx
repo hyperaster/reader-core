@@ -139,7 +139,7 @@ function ReaderHubApp() {
 
   const [booting, setBooting] = useState(true);
   const [setupRequired, setSetupRequired] = useState(false);
-  const [version, setVersion] = useState('0.3.3');
+  const [version, setVersion] = useState('0.3.5');
   const [user, setUser] = useState<User | null>(null);
   const [settings, setSettings] = useState<Partial<AppSettings>>({
     browse_layout: 'pagination',
@@ -199,7 +199,7 @@ function ReaderHubApp() {
   const fetchSession = useCallback(async () => {
     try {
       const res = await api.me();
-      setVersion(res.version || '0.3.3');
+      setVersion(res.version || '0.3.5');
       setSetupRequired(res.setup_required);
       if (res.authenticated && res.user) {
         setUser(res.user);
@@ -415,7 +415,18 @@ function ReaderHubApp() {
         sysMeta={[
           { label: 'ENGINE', value: 'PYTHON 3.12' },
           { label: 'UI', value: 'REACT 19' },
-          { label: 'STREAM', value: settings.stream_mode || (settings.ntfy_enabled ? 'NTFY' : 'NONE') },
+          user.is_admin
+            ? {
+                label: 'STREAM',
+                value:
+                  settings.stream_mode ||
+                  (settings.ntfy_enabled
+                    ? settings.notify_channel === 'email'
+                      ? 'EMAIL'
+                      : 'NTFY'
+                    : 'NONE'),
+              }
+            : { label: 'ROLE', value: 'USER' },
         ]}
       >
         {activeTab === 'library' && (
