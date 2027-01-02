@@ -765,6 +765,75 @@ def _priority_rank_from_tags(
     return common, rank
 
 
+# High-frequency Japanese homographs where JMdict marks multiple readings as
+# ``common: true`` without numeric frequency ranks; boost the everyday primary
+# reading to ``freq_rank = 1`` ONLY when that reading already exists in source data.
+_JA_PREFERRED_PRIMARY_READINGS: dict[str, str] = {
+    "今日": "きょう",
+    "明日": "あした",
+    "昨日": "きのう",
+    "今年": "ことし",
+    "去年": "きょねん",
+    "今朝": "けさ",
+    "今夜": "こんや",
+    "日本": "にほん",
+    "人気": "にんき",
+    "上手": "じょうず",
+    "下手": "へた",
+    "行く": "いく",
+    "行う": "おこなう",
+    "一日": "いちにち",
+    "大人": "おとな",
+    "一人": "ひとり",
+    "二人": "ふたり",
+    "人間": "にんげん",
+    "十分": "じゅうぶん",
+    "何": "なに",
+    "開く": "ひらく",
+    "辛い": "からい",
+    "市場": "いちば",
+    "生物": "せいぶつ",
+    "大家": "おおや",
+    "一時": "いちじ",
+    "本当": "ほんとう",
+    "風": "かぜ",
+    "方": "かた",
+    "中": "なか",
+    "間": "あいだ",
+    "上": "うえ",
+    "下": "した",
+    "前": "まえ",
+    "後": "あと",
+    "私": "わたし",
+    "彼": "かれ",
+    "角": "かど",
+    "表": "おもて",
+    "裏": "うら",
+    "空": "そら",
+    "月": "つき",
+    "日": "ひ",
+    "年": "とし",
+    "時": "とき",
+    "人": "ひと",
+    "物": "もの",
+    "事": "こと",
+    "所": "ところ",
+    "家": "いえ",
+    "国": "くに",
+    "道": "みち",
+    "手": "て",
+    "目": "め",
+    "口": "くち",
+    "足": "あし",
+    "心": "こころ",
+    "体": "からだ",
+    "声": "こえ",
+    "音": "おと",
+    "色": "いろ",
+    "力": "ちから",
+}
+
+
 def _add_reading_to_map(
     readings_map: dict[str, dict[str, Any]],
     headword: str,
@@ -787,6 +856,10 @@ def _add_reading_to_map(
     eff_common, eff_rank = _priority_rank_from_tags(
         clean_tags, explicit_common=common, explicit_rank=freq_rank
     )
+    preferred = _JA_PREFERRED_PRIMARY_READINGS.get(clean_text(headword))
+    if preferred and kana == normalize_key(preferred, "ja"):
+        eff_common = True
+        eff_rank = 1
     pitch_list = dedupe_strings(pitch)
     if accents is not None:
         matched_pitch = _pitches_for_reading(headword, clean_r, accents)
